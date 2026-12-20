@@ -366,22 +366,3 @@ fn default_flags_ssr_looks_and_version_come_from_the_client() {
     let r = s.run(&["--version"], &[("INTOXICATED_PROFILE", "../x")]);
     assert_eq!(r.status, 0, "{}", r.stderr);
 }
-
-#[test]
-fn unlock_fps_keeps_the_profile_cap_and_overrides_vsync_for_one_launch() {
-    let s = Scratch::new("unlock-fps");
-    s.settings("INTOXICATED_PRESENT_MODE=fifo\n");
-    let file = s.flags_of("alt");
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let saved = r#"{"DFIntTaskSchedulerTargetFps":60}"#;
-    fs::write(&file, saved).unwrap();
-    let run = s.run(&["--profile", "alt", "--unlock-fps", "189707"], &[]);
-    assert_eq!(run.status, 0, "{}", run.stderr);
-    assert_eq!(run.env["INTOXICATED_UNLOCK_FPS"], "1");
-    assert_eq!(run.env["INTOXICATED_PRESENT_MODE"], "uncapped");
-    assert!(run.args.unwrap().iter().any(|arg| arg.ends_with("placeId=189707")));
-    assert_eq!(fs::read_to_string(file).unwrap(), saved);
-    let next = s.run(&["--profile", "alt"], &[]);
-    assert!(!next.env.contains_key("INTOXICATED_UNLOCK_FPS"));
-    assert_eq!(next.env["INTOXICATED_PRESENT_MODE"], "fifo");
-}

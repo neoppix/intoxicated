@@ -142,7 +142,6 @@ elsewhere.
 
 ```sh
 intoxicated              # home page
-intoxicated --unlock-fps # ignore the saved frame cap for this run
 intoxicated <placeId>    # straight into a game
 intoxicated '<link>'     # a roblox:// link, roblox.com's Play link, or a
                          # https://www.roblox.com/games/<id> page link
@@ -240,18 +239,6 @@ the CA bundle, in `~/.cache/intoxicated/assets`.
 The engine looks for Android system fonts under `/system/fonts`; the client
 answers from `~/.cache/intoxicated/system`, a tree of links to the fonts in
 `/usr/local/share/fonts`, `~/.local/share/fonts` and `~/.fonts`.
-
-### Unlock FPS
-
-Run `intoxicated --unlock-fps` or `intoxicated --profile alt --unlock-fps 189707`.
-This overrides a saved frame cap for one launch and requests Vulkan MAILBOX
-or IMMEDIATE when available. Start normally to use the saved cap again.
-For every launch, put `INTOXICATED_UNLOCK_FPS=1` in
-`~/.config/intoxicated/settings.conf`.
-
-The client requests a target of 9999 FPS. The engine can still limit the
-frame rate. Earlier tests with Roblox 2.748 reached 240 FPS. Your driver,
-compositor and GPU can also limit the result.
 
 The launcher also keeps two flags in your profile's `flags.json`, adding each
 only if it is missing so a value you set by hand wins:

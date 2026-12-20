@@ -35,7 +35,7 @@
 
 usage() {
   cat <<'EOF'
-usage: intoxicated [--profile <name>] [--unlock-fps] [<place id> | <link>]
+usage: intoxicated [--profile <name>] [<place id> | <link>]
        intoxicated [--profile <name>] --update-apk | --update | --default-flags
                    | --ssr-looks | --shader-looks | --version | --help
 
@@ -47,7 +47,6 @@ usage: intoxicated [--profile <name>] [--unlock-fps] [<place id> | <link>]
                        also --profile=<name>. Each profile has its own Roblox
                        account, storage and flags.json; one client runs per
                        profile, so different profiles can run at the same time
-  --unlock-fps         override the saved FPS cap for this launch only
   --update-apk         download the newest Roblox build, then exit
   --update             update Intoxicated (install.sh pulls, builds, reinstalls)
   --default-flags      print the client's built-in flags as JSON
@@ -85,12 +84,6 @@ if [ "$PROFILE_FROM" = --profile ]; then
     exit 2
   fi
   export INTOXICATED_PROFILE
-fi
-
-# Export the override so a rewritten browser link keeps it on re-entry.
-if [ "${1:-}" = --unlock-fps ]; then
-  export INTOXICATED_UNLOCK_FPS=1
-  shift
 fi
 
 # Client options from settings.conf (Intoxicated Settings writes it; it can be
@@ -271,12 +264,7 @@ ensure_flag() {
 ensure_flags() {
   # Roblox's TaskScheduler defaults to 60 fps, the Android handheld target.
   # INTOXICATED_FPS sets the value written; =off skips it.
-  if [ "${INTOXICATED_UNLOCK_FPS:-}" = 1 ]; then
-    export INTOXICATED_PRESENT_MODE=uncapped
-    echo "intoxicated: requesting uncapped FPS for this launch" >&2
-  else
-    ensure_flag DFIntTaskSchedulerTargetFps "${INTOXICATED_FPS:-9999}" "fps target"
-  fi
+  ensure_flag DFIntTaskSchedulerTargetFps "${INTOXICATED_FPS:-9999}" "fps unlocked"
   # The Android build sets caps.videoMemory to a constant 64 MB whatever the GPU
   # has -- real Android logs the same 67108864 against 12 GB of device memory.
   # Phones render full meshes under that same budget, so it is NOT established
