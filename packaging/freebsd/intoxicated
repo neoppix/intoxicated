@@ -150,10 +150,16 @@ fetch_apk() {
     (cd "$REPO" && cargo build --release -q -p intoxicated-fetch) || return 1
   fi
 
-  # mkdir is atomic, so it doubles as a lock against two launches downloading at once.
+  # On first launch the cache directory may not exist. Only its parent
+  # can be created with -p: mkdir on the lock itself must be exclusive.
+  mkdir -p "${APKDIR%/*}" || return 1
   lock="$APKDIR.lock"
-  if ! mkdir "$lock" 2>/dev/null; then
-    echo "intoxicated: another download is running (remove $lock if it is not)" >&2
+  if ! lock_error=$(mkdir "$lock" 2>&1); then
+    if [ -d "$lock" ]; then
+      echo "intoxicated: another download is running (remove $lock if it is not)" >&2
+    else
+      echo "intoxicated: $lock_error" >&2
+    fi
     return 1
   fi
   tmp="$APKDIR.new.$$"
