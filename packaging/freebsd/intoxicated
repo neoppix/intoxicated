@@ -144,27 +144,46 @@ export INTOXICATED_SET_BASE_URL='https://www.roblox.com,https://apis.roblox.com'
 # APKDIR, unpack its x86-64 libraries, then swap it into place. intoxicated-fetch
 # refuses anything whose v2, v3 and v3.1 signatures do not verify against one of
 # Roblox's pinned certificates, so a bad or tampered download never reaches APKDIR.
-fetch_apk() {
+fetch_apk() (
+  # Create the parent first. The lock itself must be exclusive.
+  mkdir -p "${APKDIR%/*}" || return 1
+  lock="$APKDIR.lock"
+  waited=0
+  while ! lock_error=$(mkdir "$lock" 2>&1); do
+    if [ "${1:-}" = missing ] && [ -f "$APK" ] && [ -f "$ENGINE" ]; then
+      return 0
+    fi
+    if [ "${1:-}" = missing ] && [ "$waited" -lt 600 ] && [ -d "$lock" ]; then
+      [ "$waited" -eq 0 ] && echo "intoxicated: waiting for another launch to download the Roblox build..." >&2
+      sleep 1
+      waited=$((waited+1))
+    elif [ -d "$lock" ]; then
+      echo "intoxicated: another download is running (remove $lock if it is not)" >&2
+      return 1
+    else
+      echo "intoxicated: $lock_error" >&2
+      return 1
+    fi
+  done
+  tmp=""
+  trap 'if [ -n "$tmp" ]; then rm -rf "$tmp"; fi; rmdir "$lock"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  # Recover the previous build if an earlier swap was interrupted.
+  if [ ! -e "$APKDIR" ] && [ -d "$APKDIR.old" ]; then
+    mv "$APKDIR.old" "$APKDIR" || return 1
+  fi
+  # The previous owner may have finished between the first check and mkdir.
+  if [ "${1:-}" = missing ] && [ -f "$APK" ] && [ -f "$ENGINE" ]; then
+    return 0
+  fi
+
   if [ ! -x "$FETCH" ]; then
     echo "intoxicated: building the APK fetcher..." >&2
     (cd "$REPO" && cargo build --release -q -p intoxicated-fetch) || return 1
   fi
 
-  # On first launch the cache directory may not exist. Only its parent
-  # can be created with -p: mkdir on the lock itself must be exclusive.
-  mkdir -p "${APKDIR%/*}" || return 1
-  lock="$APKDIR.lock"
-  if ! lock_error=$(mkdir "$lock" 2>&1); then
-    if [ -d "$lock" ]; then
-      echo "intoxicated: another download is running (remove $lock if it is not)" >&2
-    else
-      echo "intoxicated: $lock_error" >&2
-    fi
-    return 1
-  fi
-  tmp="$APKDIR.new.$$"
-  trap 'rm -rf "$tmp" "$lock"' EXIT INT TERM
-
+  tmp=$(mktemp -d "$APKDIR.new.XXXXXXXX") || return 1
   echo "intoxicated: downloading the Roblox build from APKPure..." >&2
   "$FETCH" "$tmp" >&2 || { echo "intoxicated: download failed" >&2; return 1; }
   if [ ! -f "$tmp/candidate-0.apk" ]; then
@@ -174,22 +193,32 @@ fetch_apk() {
 
   # The monolithic APK carries every ABI; only x86_64 is loaded. Check every
   # candidate in case the mirror ever hands back a split build instead.
-  mkdir -p "$tmp/lib/x86_64"
+  mkdir -p "$tmp/lib/x86_64" || return 1
   for candidate in "$tmp"/candidate-*.apk; do
-    unzip -o -j -q "$candidate" 'lib/x86_64/*.so' -d "$tmp/lib/x86_64" 2>/dev/null
+    tar -tf "$candidate" > "$tmp/entries" || return 1
+    if grep -q '^lib/x86_64/.*[.]so$' "$tmp/entries"; then
+      unzip -o -j -q "$candidate" 'lib/x86_64/*.so' -d "$tmp/lib/x86_64" || return 1
+    fi
   done
-  if [ ! -f "$tmp/lib/x86_64/libroblox.so" ]; then
-    echo "intoxicated: no lib/x86_64/libroblox.so in the download" >&2
+  rm -f "$tmp/entries"
+  if [ ! -s "$tmp/lib/x86_64/libroblox.so" ]; then
+    echo "intoxicated: no usable lib/x86_64/libroblox.so in the download" >&2
     return 1
   fi
 
+  rm -rf "$APKDIR.old" || return 1
+  if [ -e "$APKDIR" ]; then
+    mv "$APKDIR" "$APKDIR.old" || return 1
+  fi
+  if ! mv "$tmp" "$APKDIR"; then
+    if [ -d "$APKDIR.old" ] && ! mv "$APKDIR.old" "$APKDIR"; then
+      echo "intoxicated: could not restore the previous build from $APKDIR.old" >&2
+    fi
+    return 1
+  fi
   rm -rf "$APKDIR.old"
-  [ -d "$APKDIR" ] && mv "$APKDIR" "$APKDIR.old"
-  mv "$tmp" "$APKDIR" || { [ -d "$APKDIR.old" ] && mv "$APKDIR.old" "$APKDIR"; return 1; }
-  rm -rf "$APKDIR.old" "$lock"
-  trap - EXIT INT TERM
   echo "intoxicated: build installed in $APKDIR" >&2
-}
+)
 
 # Flags the launcher keeps in the profile's flags.json. Each is put back on every
 # launch, but only when its key is absent, so a value chosen by hand is left
@@ -302,20 +331,9 @@ if [ -n "$1" ]; then
 fi
 unset INTOXICATED_LINK_REWRITTEN
 
-# Several profiles started together on a machine with no build yet: the first
-# launch downloads it, the others wait for that download (at most ten
-# minutes) instead of failing on its lock.
-if [ ! -f "$APK" ] || [ ! -f "$ENGINE" ]; then
-  waited=0
-  while [ -d "$APKDIR.lock" ] && [ $waited -lt 600 ]; do
-    [ $waited -eq 0 ] && echo "intoxicated: another launch is downloading the Roblox build; waiting for it..." >&2
-    sleep 1
-    waited=$((waited+1))
-  done
-fi
 if [ ! -f "$APK" ] || [ ! -f "$ENGINE" ]; then
   echo "intoxicated: no Roblox build in $APKDIR" >&2
-  fetch_apk || { echo "intoxicated: could not get a Roblox build" >&2; exit 1; }
+  fetch_apk missing || { echo "intoxicated: could not get a Roblox build" >&2; exit 1; }
 fi
 
 ensure_flags
