@@ -640,6 +640,7 @@ extern "C" {
     fn intoxicated_legacy_fprintf();
     fn intoxicated_legacy_vfprintf();
     fn intoxicated_legacy_fputc();
+    fn intoxicated_legacy_fgetc();
     fn intoxicated_legacy_fgets();
     fn intoxicated_legacy_ferror();
     fn intoxicated_legacy_feof();
@@ -676,6 +677,7 @@ pub fn generic() -> Vec<(&'static str, *mut c_void)> {
         f!("fprintf", intoxicated_legacy_fprintf),
         f!("vfprintf", intoxicated_legacy_vfprintf),
         f!("fputc", intoxicated_legacy_fputc),
+        f!("fgetc", intoxicated_legacy_fgetc),
         f!("fgets", intoxicated_legacy_fgets),
         f!("ferror", intoxicated_legacy_ferror),
         f!("feof", intoxicated_legacy_feof),

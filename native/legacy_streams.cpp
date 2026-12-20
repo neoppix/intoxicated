@@ -14,7 +14,7 @@
 // other arguments. Nothing else is interpreted, and no FILE is emulated.
 //
 // Wrapped: fflush, fclose, fseek, ftell, fputs, setvbuf, fread, fwrite,
-// fprintf, vfprintf, fputc, fgets, ferror, feof and fileno, all imported by
+// fprintf, vfprintf, fgetc, fputc, fgets, ferror, feof and fileno, all imported by
 // libroblox.so. It also imports clearerr, fputwc, fscanf, fseeko, ftello, getc
 // and ungetc, which take a FILE too and are not wrapped; no call with an
 // `__sF` pointer has been seen through those or through the last five above.
@@ -103,6 +103,10 @@ int intoxicated_legacy_fprintf(FILE* f, const char* format, ...) {
 
 int intoxicated_legacy_fputc(int c, FILE* f) {
     return fputc(c, host(f));
+}
+
+int intoxicated_legacy_fgetc(FILE* f) {
+    return fgetc(host(f));
 }
 
 char* intoxicated_legacy_fgets(char* s, int n, FILE* f) {

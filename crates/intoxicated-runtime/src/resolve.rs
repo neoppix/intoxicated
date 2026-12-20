@@ -470,6 +470,8 @@ mod tests {
         let src = |soname: &str, symbol: &str| t.find(soname, symbol).map(|e| e.source);
         assert_eq!(src("libGLESv2.so", "glClearStencil"), Some(Source::Host));
         assert_eq!(src("libEGL.so", "eglCreateWindowSurface"), Some(Source::Intoxicated));
+        assert_eq!(src("libandroid.so", "ALooper_wake"), Some(Source::Intoxicated));
+        assert_eq!(src("libc.so", "fgetc"), Some(Source::Intoxicated));
         assert_eq!(src("libc.so", "memset"), Some(Source::Host));
         assert_eq!(src("libc.so", "pthread_mutex_lock"), Some(Source::Intoxicated));
         for name in ["pthread_once", "pthread_key_create", "pthread_key_delete", "pthread_getspecific"] {

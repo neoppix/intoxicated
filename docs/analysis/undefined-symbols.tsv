@@ -29,6 +29,7 @@ libroblox.so	ALooper_pollOnce
 libroblox.so	ALooper_prepare
 libroblox.so	ALooper_release
 libroblox.so	ALooper_removeFd
+libroblox.so	ALooper_wake
 libroblox.so	AMEDIAFORMAT_KEY_BIT_RATE
 libroblox.so	AMEDIAFORMAT_KEY_CHANNEL_COUNT
 libroblox.so	AMEDIAFORMAT_KEY_COLOR_FORMAT
@@ -203,6 +204,7 @@ libroblox.so	fdopen
 libroblox.so	feof
 libroblox.so	ferror
 libroblox.so	fflush
+libroblox.so	fgetc
 libroblox.so	fgets
 libroblox.so	fileno
 libroblox.so	finitef
