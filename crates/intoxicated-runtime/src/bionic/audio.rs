@@ -273,7 +273,6 @@ mod tests {
 
     const OK: i32 = 0;
     const ERR_INVALID_STATE: i32 = -895;
-    const ERR_UNIMPLEMENTED: i32 = -890;
     const ERR_DISCONNECTED: i32 = -899;
     const ERR_TIMEOUT: i32 = -885;
     const ERR_INVALID_FORMAT: i32 = -883;
@@ -360,8 +359,15 @@ mod tests {
     static API_FOR_CB: std::sync::OnceLock<Api> = std::sync::OnceLock::new();
 
     extern "C" fn data_cb(stream: P, _user: P, buf: P, frames: i32) -> i32 {
-        // Interleaved stereo float, one burst.
         unsafe { std::ptr::write_bytes(buf as *mut f32, 0, frames as usize * 2) };
+        count_callback(stream, frames)
+    }
+
+    extern "C" fn input_cb(stream: P, _user: P, _buf: P, frames: i32) -> i32 {
+        count_callback(stream, frames)
+    }
+
+    fn count_callback(stream: P, frames: i32) -> i32 {
         let n = CALLS.fetch_add(1, Ordering::SeqCst) + 1;
         FRAMES.fetch_add(frames as u64, Ordering::SeqCst);
         if n == ACT_AT.load(Ordering::SeqCst) {
@@ -400,7 +406,7 @@ mod tests {
             (api.set_direction)(b, direction);
             (api.set_format)(b, format);
             if cb {
-                (api.set_data_cb)(b, Some(data_cb), std::ptr::null_mut());
+                (api.set_data_cb)(b, Some(if direction == 1 { input_cb } else { data_cb }), std::ptr::null_mut());
                 (api.set_err_cb)(b, Some(err_cb), std::ptr::null_mut());
             }
             let mut s: P = std::ptr::null_mut();
@@ -574,9 +580,42 @@ mod tests {
             assert_eq!(r, OK);
             assert_eq!((api.format)(s), 1);
             assert_eq!((api.close)(s), OK);
-            // Callback-driven capture is not a shape the engine uses.
-            let (r, _) = open(&api, 1, 0, true);
-            assert_eq!(r, ERR_UNIMPLEMENTED);
+            let (r, _) = open(&api, 1, 2, true);
+            assert_eq!(r, ERR_INVALID_FORMAT);
+        }
+    }
+
+    #[test]
+    fn voice_callbacks_start_stop_and_restart() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let api = api();
+        let limit = Duration::from_secs(2);
+        unsafe {
+            let (r, s) = open(&api, 1, 1, true);
+            assert_eq!(r, OK);
+            assert_eq!((api.channels)(s), 1);
+            assert_eq!((api.rate)(s), 48000);
+            assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+            for action in [1, 2, 3] {
+                let before = CALLS.load(Ordering::SeqCst);
+                ACT_AT.store(before + 3, Ordering::SeqCst);
+                BEHAVIOUR.store(action, Ordering::SeqCst);
+                INSIDE_RESULT.store(1, Ordering::SeqCst);
+                assert_eq!((api.start)(s), OK);
+                if action == 3 {
+                    assert!(wait_until(|| INSIDE_RESULT.load(Ordering::SeqCst) == ERR_INVALID_STATE, limit));
+                    assert_eq!((api.pause)(s), OK);
+                } else {
+                    assert!(wait_until(|| (api.state)(s) == STOPPED, limit));
+                }
+                let paused = CALLS.load(Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                assert_eq!(CALLS.load(Ordering::SeqCst), paused);
+                assert_eq!(FRAMES.load(Ordering::SeqCst), paused * 480);
+            }
+            assert_eq!((api.start)(s), OK);
+            assert_eq!((api.close)(s), OK);
         }
     }
 

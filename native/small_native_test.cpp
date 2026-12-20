@@ -52,6 +52,7 @@
 
 #include "jni_values.h"
 #include "jni_world.h"
+#include "oss_device.h"
 #include "jnivm_logger/log.h"
 #include "os_compat.h"
 #include "symbol_table.h"
@@ -1286,7 +1287,43 @@ static std::string static_string(JNIEnv* env, const char* cls, const char* name)
     return text_of(env, static_cast<jstring>(env->CallStaticObjectMethod(c, m)));
 }
 
+extern "C" int intoxicated_messagebus_async(void*, void*, void*, const char*, const char*,
+                                             int (*)(const char*, const char*, char*, size_t));
+
+static int replies = 0;
+static int permission_reply(const char* method, const char* request, char* out, size_t size) {
+    CHECK_EQ_STR(method, "HasPermissions");
+    CHECK_EQ_STR(request, "{}");
+    snprintf(out, size, "{\"status\":\"DENIED\"}");
+    return 1;
+}
+
+static void publish_reply(JNIEnv* env, jclass, jstring protocol, jstring method, jstring data, jint code, jstring meta) {
+    CHECK(replies++ == 0);
+    CHECK_EQ_STR(text_of(env, protocol), "PermissionsProtocol");
+    CHECK_EQ_STR(text_of(env, method), "HasPermissions");
+    CHECK_EQ_STR(text_of(env, data), "{\"status\":\"DENIED\"}");
+    CHECK(code == 0);
+    CHECK_EQ_STR(text_of(env, meta), "{}");
+}
+
+static void resolve_reply(JNIEnv* env, jclass, jstring id, jstring data) {
+    CHECK(replies++ == 1);
+    CHECK_EQ_STR(text_of(env, id), "request-1");
+    CHECK_EQ_STR(text_of(env, data), "{\"status\":\"DENIED\"}");
+}
+
+static void bind_reply(JNIEnv* env, jclass, jstring, jstring, jobject handler) {
+    auto cls = env->FindClass("com/roblox/universalapp/messagebus/RequestHandlerAsyncRaw");
+    auto run = env->GetMethodID(cls, "run", "(Ljava/lang/String;Ljava/lang/String;)V");
+    env->CallVoidMethod(handler, run, env->NewStringUTF("{}"), env->NewStringUTF("request-1"));
+}
+
 static void check_platform(JNIEnv* env) {
+    CHECK(intoxicated_messagebus_async(reinterpret_cast<void*>(&bind_reply), reinterpret_cast<void*>(&publish_reply),
+                                      reinterpret_cast<void*>(&resolve_reply), "PermissionsProtocol",
+                                      "HasPermissions", permission_reply) == 0);
+    CHECK(replies == 2);
     struct Hooked {
         const char* cls;
         int kind;
@@ -1368,6 +1405,11 @@ static void check_platform(JNIEnv* env) {
     auto device = intoxicated::java::instance_of(intoxicated::process_env(), wrapper);
     jobject dev = intoxicated::java::to_jni(intoxicated::process_env(), device);
     CHECK(env->CallBooleanMethod(dev, env->GetMethodID(wrapper, "isValid", "()Z")) == JNI_FALSE);
+
+    env->CallVoidMethod(dev, env->GetMethodID(wrapper, "wrapSetCommunicationMute", "(Z)V"), JNI_TRUE);
+    CHECK(intoxicated::audio::microphone_muted());
+    env->CallVoidMethod(dev, env->GetMethodID(wrapper, "wrapStopCommunication", "()V"));
+    CHECK(!intoxicated::audio::microphone_muted());
 
     const intoxicated::DeviceRecord& d = intoxicated::device_record();
     auto s = [](const char* p) { return std::string(p ? p : ""); };

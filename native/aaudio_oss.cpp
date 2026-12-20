@@ -2,7 +2,7 @@
 // implemented straight over FreeBSD sound(4).
 //
 // Written from the behavioural spec of the engine's use (open, read getters,
-// start, callback-driven playback, close; blocking read for capture) and the
+// start, callback-driven playback, close; blocking or callback capture) and the
 // public AAudio reference. The guest reaches these through dlopen/dlsym on a
 // virtual library the runtime registers; nothing here is an ELF export.
 //
@@ -229,9 +229,9 @@ struct Stream {
     std::atomic<int32_t> xruns{0};
     std::atomic<int> waiters{0};
 
-    // Output.
+    // The worker is a reader for callback input and a writer for playback.
     std::unique_ptr<Sink> sink;
-    // `ctl_m` guards creating and reaping the writer thread and nothing else.
+    // For output, `ctl_m` guards creating and reaping the writer thread.
     // The writer never takes it, and a control call made from the writer
     // (start, pause or stop inside the callback) never needs to.
     std::mutex ctl_m;
@@ -245,6 +245,7 @@ struct Stream {
     // Input. `io_m` serialises read() against the device being opened or
     // closed underneath it; nothing on the output path takes it.
     std::mutex io_m;
+    std::atomic<uint64_t> input_epoch{0};
     int in_fd = -1;
     int in_dev_channels = 0;
     PacedNullSink* in_test = nullptr;
@@ -496,16 +497,14 @@ aaudio_result_t open_output_stream(const Builder& b, Stream** out) {
 }
 
 aaudio_result_t open_input_stream(const Builder& b, Stream** out) {
-    if (b.data_cb) {
-        // Not a shape the engine uses; a callback-driven microphone nobody
-        // pulls would be a capture handle held for nothing.
-        fprintf(stderr, "[audio] openStream(INPUT) with a data callback refused -> ERROR_UNIMPLEMENTED\n");
-        return kErrUnimplemented;
-    }
     if (b.format != kFmtUnspecified && b.format != kFmtI16) return kErrInvalidFormat;
     auto* s = new (std::nothrow) Stream;
     if (!s) return kErrNoMemory;
     s->direction = kInput;
+    s->data_cb = b.data_cb;
+    s->data_user = b.data_user;
+    s->error_cb = b.error_cb;
+    s->error_user = b.error_user;
     s->app_format = kFmtI16;
     s->channels = kInputChannels;
     s->rate = kInputRate;
@@ -616,14 +615,30 @@ extern "C" aaudio_result_t ix_openStream(Builder* b, Stream** out) {
 
 // ------------------------------------------------------------- API: stream
 
+void reader_main(Stream* s);
+
 extern "C" aaudio_result_t ix_requestStart(Stream* s) {
     if (!valid(s)) return kErrInvalidState;
     if (s->state.load() == kDisconnected) return kErrDisconnected;
     if (s->direction == kInput) {
+        std::lock_guard<std::mutex> control(s->ctl_m);
+        if (s->closing.load()) return kErrInvalidState;
+        if (s->state.load() == kStarted) return kOk;
         std::lock_guard<std::mutex> lock(s->io_m);
+        if (s->state.load() == kDisconnected) return kErrDisconnected;
         const aaudio_result_t r = input_open_device(s);
         if (r != kOk) return r;
+        if (s->data_cb && !s->writer.joinable()) {
+            try {
+                s->writer = std::thread(reader_main, s);
+            } catch (const std::system_error&) {
+                input_close_device(s);
+                return kErrUnavailable;
+            }
+        }
+        s->input_epoch.fetch_add(1);
         s->state.store(kStarted);
+        wake(s);
         return kOk;
     }
     for (;;) {
@@ -651,6 +666,8 @@ aaudio_result_t request_halt(Stream* s, aaudio_stream_state_t transient, aaudio_
     if (s->direction == kInput) {
         // The microphone is released on pause as well as stop: a held but
         // paused capture is indistinguishable from recording to the user.
+        std::lock_guard<std::mutex> control(s->ctl_m);
+        if (s->closing.load()) return kErrInvalidState;
         if (s->state.load() == kDisconnected) return kOk;
         s->state.store(final_state);
         std::lock_guard<std::mutex> lock(s->io_m);
@@ -761,7 +778,7 @@ extern "C" aaudio_result_t ix_waitForStateChange(Stream* s, aaudio_stream_state_
 
 /// Blocking capture. Reads S16 from the device, downmixing a stereo device to
 /// the declared mono. timeout <= 0 returns what is there now.
-extern "C" int32_t ix_read(Stream* s, void* buffer, int32_t num_frames, int64_t timeout_ns) {
+int32_t read_input(Stream* s, void* buffer, int32_t num_frames, int64_t timeout_ns) {
     if (!s || !buffer) return kErrNull;
     if (s->direction != kInput) return kErrUnimplemented;
     if (num_frames < 0) return kErrIllegalArgument;
@@ -792,8 +809,10 @@ extern "C" int32_t ix_read(Stream* s, void* buffer, int32_t num_frames, int64_t 
             continue;
         }
         if (n < 0 && errno != EAGAIN && errno != EINTR) {
-            s->state.store(kDisconnected);
-            return got > 0 ? got : kErrDisconnected;
+            input_close_device(s);
+            auto expected = kStarted;
+            s->state.compare_exchange_strong(expected, kDisconnected);
+            return kErrDisconnected;
         }
         if (timeout_ns <= 0) break;
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
@@ -804,6 +823,47 @@ extern "C" int32_t ix_read(Stream* s, void* buffer, int32_t num_frames, int64_t 
     }
     return got;
 }
+
+extern "C" int32_t ix_read(Stream* s, void* buffer, int32_t num_frames, int64_t timeout_ns) {
+    if (s && s->direction == kInput && s->data_cb) return kErrInvalidState;
+    const int n = read_input(s, buffer, num_frames, timeout_ns);
+    if (n > 0 && microphone_muted()) memset(buffer, 0, static_cast<size_t>(n) * sizeof(int16_t));
+    return n;
+}
+
+// INFERRED for live voice. Reuse the blocking reader and its stereo downmix.
+// Never hold either control or device locks across a guest callback.
+void reader_main(Stream* s) {
+    t_writer_of = s;
+    int16_t block[kInputBurst];
+    while (!s->closing.load()) {
+        {
+            std::unique_lock<std::mutex> lock(s->wake_m);
+            s->wake_cv.wait(lock, [&] { return s->closing.load() || s->state.load() == kStarted; });
+        }
+        if (s->closing.load()) break;
+        const auto epoch = s->input_epoch.load();
+        int frames = 0;
+        while (frames < kInputBurst && s->state.load() == kStarted && s->input_epoch.load() == epoch) {
+            const int n = read_input(s, block + frames, kInputBurst - frames, 50000000);
+            if (n < 0) {
+                if (n == kErrDisconnected && s->error_cb) s->error_cb(s, s->error_user, n);
+                break;
+            }
+            frames += n;
+        }
+        if (frames != kInputBurst || s->state.load() != kStarted || s->input_epoch.load() != epoch) continue;
+        if (microphone_muted()) memset(block, 0, sizeof block);
+        if (s->data_cb(s, s->data_user, block, frames) != 0) {
+            std::lock_guard<std::mutex> control(s->ctl_m);
+            if (s->input_epoch.load() != epoch || s->state.load() != kStarted) continue;
+            std::lock_guard<std::mutex> lock(s->io_m);
+            input_close_device(s);
+            s->state.store(kStopped);
+        }
+    }
+}
+
 
 // -------------------------------------------------------------- table
 

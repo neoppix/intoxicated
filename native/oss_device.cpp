@@ -23,6 +23,7 @@
 // a wide margin. `INTOXICATED_AUDIO_FRAGMENT=COUNTxFRAMES` overrides it.
 #include "oss_device.h"
 
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -195,6 +196,11 @@ std::string device_path() {
     if (env && *env) return env;
     return kDefaultNode;
 }
+
+static std::atomic<bool> muted{false};
+
+void set_microphone_muted(bool value) { muted.store(value); }
+bool microphone_muted() { return muted.load(); }
 
 std::string microphone_path() {
     const char* value = getenv("INTOXICATED_MICROPHONE");

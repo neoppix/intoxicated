@@ -12,7 +12,7 @@
 // Not registered on purpose, until a run shows the engine asking:
 // PackageManager, PackageInfo, Signature and SigningInfo (if that chain is
 // ever answered, the certificate is read from the supplied APK at call time,
-// never written down here), the five driving methods of AppRtcDeviceWrapper,
+// never written down here),
 // and the memstorage `Connection` constructor, which takes the engine's own
 // native handle.
 //
@@ -23,6 +23,8 @@
 // since a typed receiver of the wrong type raises inside libjnivm.
 
 #include "jni_world.h"
+#include "oss_device.h"
+#include <unistd.h>
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -118,13 +120,14 @@ public:
     }
 };
 
-/// WebRTC's Android audio-device wrapper, used for voice chat routing. There is
-/// no Android audio routing here at all: audio goes out through FMOD's AAudio
-/// output to one OSS node (`native/aaudio_oss.cpp`), and there is no
-/// `AudioManager`, no communication mode and no selectable device behind any
-/// of this. So the one answer is `isValid() == false`: there is no valid
-/// device to wrap.
-class AppRtcDeviceWrapper final : public Object {};
+// INFERRED: Android's speaker route represents the selected desktop output.
+// Routing only describes the device. AAudio starts and stops capture.
+class AppRtcDeviceWrapper final : public Object {
+public:
+    static std::shared_ptr<AppRtcDeviceWrapper> create(ENV* env, Class*, jlong) {
+        return java::make<AppRtcDeviceWrapper>(env);
+    }
+};
 
 /// `com.roblox.engine.jni.memstorage.Connection`: the class exists, nothing
 /// on it is answered.
@@ -164,7 +167,21 @@ void register_network_utils(ENV* env) {
 void register_webrtc(ENV* env) {
     env->GetClass<AppRtcDeviceWrapper>(kAppRtcDeviceWrapper);
     auto wrapper = env->GetClass(kAppRtcDeviceWrapper);
-    wrapper->HookInstanceFunction(env, "isValid", [](ENV*, Object*) -> jboolean { return JNI_FALSE; });
+    wrapper->Hook(env, "<init>", &AppRtcDeviceWrapper::create);
+    wrapper->HookInstanceFunction(env, "isValid", [](ENV*, Object*) -> jboolean {
+        const auto input = audio::microphone_path();
+        return !input.empty() && access(input.c_str(), R_OK) == 0 &&
+               access(audio::device_path().c_str(), W_OK) == 0;
+    });
+    wrapper->HookInstanceFunction(env, "getSelectedAudioDeviceAsInt", [](ENV*, Object*) -> jint { return 0; });
+    wrapper->HookInstanceFunction(env, "getSelectedAudioDeviceName", [](ENV*, Object*) { return S("SPEAKER_PHONE"); });
+    wrapper->HookInstanceFunction(env, "wrapStartCommunication", [](ENV*, Object*) {});
+    wrapper->HookInstanceFunction(env, "wrapSetCommunicationMute", [](ENV*, Object*, jboolean mute) {
+        audio::set_microphone_muted(mute != JNI_FALSE);
+    });
+    wrapper->HookInstanceFunction(env, "wrapStopCommunication", [](ENV*, Object*) {
+        audio::set_microphone_muted(false);
+    });
     expect(wrapper, Member::Method, "isValid", "()Z");
 
     env->GetClass<BuildInfo>(kBuildInfo);

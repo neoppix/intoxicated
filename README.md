@@ -282,8 +282,10 @@ use a numbered node such as `/dev/dsp5` listed with `rec` in `/dev/sndstat`.
 The client opens the microphone when the engine starts recording and closes
 it on pause, stop or close. Use Roblox's mute control during play.
 
-WebRTC startup and the local capture interface have been tested separately.
-Two-way voice in an eligible experience remains unverified.
+The client answers Roblox microphone permission requests using this setting.
+It supports both blocking input and 10 ms mono audio callbacks at 48 kHz.
+Permission replies and callback delivery have been tested with simulated
+requests and audio. Two-way voice in a live experience remains unverified.
 
 ## Visual effects
 

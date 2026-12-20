@@ -50,6 +50,8 @@ std::string device_path();
 
 /// Empty unless the user selected an OSS recording node.
 std::string microphone_path();
+void set_microphone_muted(bool muted);
+bool microphone_muted();
 
 /// One human line describing `path`: the unit, its /dev/sndstat description,
 /// and why it was chosen. Never empty.
