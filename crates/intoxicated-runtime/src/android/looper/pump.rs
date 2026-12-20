@@ -447,7 +447,7 @@ pub(crate) fn run(host: &mut dyn Host, duration: Duration, handle: Option<i64>) 
         if let Some(h) = handle {
             host.input(h);
         }
-        let timeout = if host.input_backlog() { 0 } else { wait_ms };
+        let timeout = if host.input_backlog() { 0 } else { crate::macros::wait_ms(wait_ms) };
         wait(looper, timeout);
         host.housekeeping();
     }

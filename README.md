@@ -436,9 +436,13 @@ object whose macros carry a `name`, a `trigger` (a `key` evdev code and
 optional `ctrl`/`shift`/`alt`), optional `enabled`, `swallow` and `repeat`, and
 a `steps` array. A macro that cannot be read is skipped and the rest kept.
 Macros are off by default: only `INTOXICATED_MACROS=1` (the page's "Run
-macros" switch) turns them on. The in-game trigger and playback are not covered by the automated
-tests (they need a running client); the file's parsing, the step model and the
-settings app's editor are.
+macros" switch) turns them on.
+
+A single run plays to the end even if you release its trigger early. A repeating run
+stops on release and lets go of keys and buttons it still holds. Losing
+window focus cancels all runs, including queued ones. Repeats start at
+least 8 ms apart. Up to 32 runs can be pending, including the active
+one. Further triggers are ignored until space is available.
 
 When the disk holding the profile's Roblox data runs short, the client says so:
 below 2 GiB free as it hands Roblox its window, below 512 MiB again when the

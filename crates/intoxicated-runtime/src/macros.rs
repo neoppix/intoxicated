@@ -12,22 +12,14 @@
 //! called from `input::host_key` for every real key the window delivers, so a
 //! macro only ever fires while the Roblox window has the keyboard: nothing is
 //! read from the X server and nothing fires on the desktop. A matched press
-//! hands the steps to one player thread.
-//!
-//! The steps are the same events the dev socket queues (`Cmd`): taps, key
-//! holds, pointer moves, clicks, scrolls, typed text and waits. The player
-//! thread never calls the engine itself. It sleeps out a step's wait, then
-//! pushes the step into [`READY`] and wakes the pump; the pump drains READY in
-//! [`apply_due`] and applies each step through [`crate::devctl::apply_cmd`], on
-//! the thread that owns the engine's input, exactly as a queued dev-socket
-//! command is applied.
+//! queues one run. The pump delivers a bounded batch of steps and shortens
+//! its next wait to the time of the next step.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::devctl::Cmd;
 
@@ -326,7 +318,7 @@ pub fn intercept(down: bool, x_keycode: u32, x_state: u32, box_focused: bool) ->
     if !down {
         if let Some(pos) = held.iter().position(|&(e, _)| e == evdev) {
             let (_, swallowed) = held.remove(pos);
-            release(evdev);
+            player().release(evdev);
             return swallowed;
         }
         return false;
@@ -351,7 +343,7 @@ pub fn intercept(down: bool, x_keycode: u32, x_state: u32, box_focused: bool) ->
     held.push((evdev, swallow));
     drop(held);
     if let Some(m) = found {
-        fire(m, evdev);
+        player().enqueue(&m);
     }
     swallow
 }
@@ -364,22 +356,6 @@ enum Beat {
     Wait(u64),
     Emit(Cmd),
 }
-
-/// One run handed to the player thread: the resolved beats, whether to loop,
-/// and a flag the trigger's release clears to stop a looping run.
-struct Job {
-    beats: Vec<Beat>,
-    repeat: bool,
-    keep_going: Arc<AtomicBool>,
-}
-
-/// Commands the player has made due; the pump drains them in [`apply_due`].
-static READY: Mutex<VecDeque<Cmd>> = Mutex::new(VecDeque::new());
-
-/// The player thread's inbox, and the loop flag of each trigger key still held,
-/// so a release can stop a repeating run.
-static PLAYER: OnceLock<Sender<Job>> = OnceLock::new();
-static RUNNING: Mutex<Option<HashMap<i32, Arc<AtomicBool>>>> = Mutex::new(None);
 
 fn resolve(steps: &[Step]) -> Vec<Beat> {
     let mut beats = Vec::new();
@@ -417,67 +393,149 @@ fn push_button(beats: &mut Vec<Beat>, edge: Edge, x: f32, y: f32, button: i32) {
     }
 }
 
-fn fire(m: Macro, evdev: i32) {
-    let keep_going = Arc::new(AtomicBool::new(true));
-    {
-        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-        running.get_or_insert_with(HashMap::new).insert(evdev, keep_going.clone());
-    }
-    let job = Job { beats: resolve(&m.steps), repeat: m.repeat, keep_going };
-    let tx = PLAYER.get_or_init(start_player);
-    // A full inbox (a storm of triggers) drops the run rather than blocking the
-    // input path; the key is still held, so the next press plays again.
-    let _ = tx.send(job);
+// The pump owns playback. There is no producer running ahead of the engine.
+const MAX_JOBS: usize = 32;
+const MAX_BEATS: usize = 64;
+const MIN_REPEAT: Duration = Duration::from_millis(8);
+
+struct Job {
+    beats: Vec<Beat>,
+    trigger: Option<i32>,
+    next: usize,
+    due: Option<Instant>,
+    cycle_start: Option<Instant>,
 }
 
-fn release(evdev: i32) {
-    let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = running.as_mut() {
-        if let Some(flag) = map.remove(&evdev) {
-            flag.store(false, Ordering::Relaxed);
+#[derive(Default)]
+struct Player {
+    jobs: VecDeque<Job>,
+    // A one-shot may leave a button down for another macro to release.
+    releases: Vec<(Option<i32>, Cmd)>,
+    cleanup: Vec<Cmd>,
+}
+
+impl Player {
+    fn enqueue(&mut self, m: &Macro) {
+        if self.jobs.len() < MAX_JOBS {
+            self.jobs.push_back(Job {
+                beats: resolve(&m.steps),
+                trigger: m.repeat.then_some(m.trigger.evdev),
+                next: 0,
+                due: None,
+                cycle_start: None,
+            });
         }
     }
-}
 
-fn start_player() -> Sender<Job> {
-    let (tx, rx) = std::sync::mpsc::channel::<Job>();
-    let _ = std::thread::Builder::new().name("intoxicated-macros".into()).spawn(move || player(rx));
-    tx
-}
-
-/// The player thread: one run at a time, sleeping out each wait, pushing each
-/// command to READY and waking the pump. The engine is never touched here.
-fn player(rx: Receiver<Job>) {
-    while let Ok(job) = rx.recv() {
-        loop {
-            for beat in &job.beats {
-                if !job.keep_going.load(Ordering::Relaxed) {
-                    break;
-                }
-                match beat {
-                    Beat::Wait(ms) => std::thread::sleep(Duration::from_millis(*ms)),
-                    Beat::Emit(cmd) => {
-                        READY.lock().unwrap_or_else(|e| e.into_inner()).push_back(cmd.clone());
-                        crate::android::looper::wake_pump();
-                    }
-                }
+    fn release(&mut self, key: i32) {
+        self.releases.retain(|(trigger, up)| {
+            if *trigger == Some(key) {
+                self.cleanup.push(up.clone());
+                return false;
             }
-            if !job.repeat || !job.keep_going.load(Ordering::Relaxed) {
+            true
+        });
+        self.jobs.retain(|job| job.trigger != Some(key));
+    }
+
+    fn cancel(&mut self) -> Vec<Cmd> {
+        self.jobs.clear();
+        self.cleanup.extend(self.releases.drain(..).map(|(_, up)| up));
+        std::mem::take(&mut self.cleanup)
+    }
+
+    fn due(&mut self, now: Instant) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for _ in 0..MAX_BEATS {
+            if let Some(up) = self.cleanup.pop() {
+                out.push(up);
+                continue;
+            }
+            let Some(job) = self.jobs.front_mut() else { break };
+            if job.due.is_some_and(|at| at > now) {
                 break;
             }
+            job.due = None;
+            if job.next == job.beats.len() {
+                if job.trigger.is_none() {
+                    self.jobs.pop_front();
+                    continue;
+                }
+                job.next = 0;
+                job.due = job.cycle_start.take().map(|start| start + MIN_REPEAT);
+                continue;
+            }
+            job.cycle_start.get_or_insert(now);
+            let beat = &job.beats[job.next];
+            job.next += 1;
+            match beat {
+                Beat::Wait(ms) => job.due = Some(now + Duration::from_millis(*ms)),
+                Beat::Emit(cmd) => {
+                    track_press(&mut self.releases, job.trigger, cmd);
+                    out.push(cmd.clone());
+                }
+            }
         }
+        out
+    }
+
+    fn timeout(&self, now: Instant, idle_ms: i32) -> i32 {
+        if !self.cleanup.is_empty() {
+            return 0;
+        }
+        let Some(job) = self.jobs.front() else { return idle_ms };
+        let Some(at) = job.due else { return 0 };
+        let remaining = at.saturating_duration_since(now);
+        remaining.as_nanos().div_ceil(1_000_000).min(idle_ms as u128) as i32
     }
 }
 
-/// Apply every command the player has made due, on the pump thread, through the
-/// same path a queued dev-socket command takes. Called from the looper pump.
-pub fn apply_due(handle: i64) {
-    loop {
-        let next = READY.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match next {
-            Some(cmd) => crate::devctl::apply_cmd(handle, cmd),
-            None => break,
+fn track_press(releases: &mut Vec<(Option<i32>, Cmd)>, trigger: Option<i32>, cmd: &Cmd) {
+    match *cmd {
+        Cmd::Key { evdev, down, modifiers } => {
+            releases.retain(|(_, c)| !matches!(c, Cmd::Key { evdev: k, .. } if *k == evdev));
+            if down {
+                releases.push((trigger, Cmd::Key { evdev, down: false, modifiers }));
+            }
         }
+        Cmd::Button { button, down, x, y } => {
+            releases.retain(|(_, c)| !matches!(c, Cmd::Button { button: b, .. } if *b == button));
+            if down {
+                releases.push((trigger, Cmd::Button { button, down: false, x, y }));
+            }
+        }
+        _ => {}
+    }
+}
+
+static PLAYER: std::sync::LazyLock<Mutex<Player>> = std::sync::LazyLock::new(Default::default);
+
+fn player() -> std::sync::MutexGuard<'static, Player> {
+    PLAYER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn focus_lost(handle: i64) {
+    HELD.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let releases = player().cancel();
+    for up in releases.into_iter().rev() {
+        crate::devctl::apply_cmd(handle, up);
+    }
+}
+
+pub fn wait_ms(idle_ms: i32) -> i32 {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return idle_ms;
+    }
+    player().timeout(Instant::now(), idle_ms)
+}
+
+pub fn apply_due(handle: i64) {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return;
+    }
+    let commands = player().due(Instant::now());
+    for cmd in commands {
+        crate::devctl::apply_cmd(handle, cmd);
     }
 }
 
@@ -565,5 +623,72 @@ mod tests {
             .unwrap();
         assert!(list.is_empty());
         assert_eq!(skipped.len(), 1);
+    }
+
+    #[test]
+    fn early_trigger_release_does_not_skip_the_end_of_a_single_run() {
+        let m = one(r#"{"macros":[{"name":"hold","trigger":{"key":33},"steps":[
+            {"type":"keydown","key":17},{"type":"wait","ms":600},{"type":"keyup","key":17}
+        ]}]}"#);
+        let mut p = Player::default();
+        let now = Instant::now();
+        p.enqueue(&m);
+        assert!(matches!(p.due(now).as_slice(), [Cmd::Key { down: true, evdev: 17, .. }]));
+        p.release(33);
+        assert!(p.due(now + Duration::from_millis(599)).is_empty());
+        assert!(matches!(p.due(now + Duration::from_millis(600)).as_slice(),
+            [Cmd::Key { down: false, evdev: 17, .. }]));
+        assert!(p.cancel().is_empty());
+    }
+
+    #[test]
+    fn cancelling_a_repeat_releases_only_delivered_presses_and_discards_waits() {
+        let m = one(r#"{"macros":[{"name":"hold","trigger":{"key":33},"repeat":true,"steps":[
+            {"type":"keydown","key":17},{"type":"buttondown","x":1,"y":2},
+            {"type":"wait","ms":600},{"type":"tap","key":30}
+        ]}]}"#);
+        let now = Instant::now();
+        for focus_lost in [false, true] {
+            let mut p = Player::default();
+            p.enqueue(&m);
+            assert_eq!(p.due(now).len(), 2);
+            let ups = if focus_lost {
+                let mut other = m.clone();
+                other.repeat = false;
+                p.enqueue(&other);
+                p.cancel()
+            } else {
+                p.release(33);
+                p.due(now)
+            };
+            assert_eq!(ups.len(), 2);
+            assert!(ups.contains(&Cmd::Key { down: false, evdev: 17, modifiers: 0 }));
+            assert!(ups.contains(&Cmd::Button { down: false, button: 1, x: 1.0, y: 2.0 }));
+            assert!(p.due(now + Duration::from_secs(2)).is_empty());
+            assert!(p.cancel().is_empty());
+        }
+    }
+
+    #[test]
+    fn no_wait_repeats_are_paced_and_work_per_pump_is_bounded() {
+        let mut m = one(r#"{"macros":[{"name":"repeat","trigger":{"key":33},"repeat":true,
+            "steps":[{"type":"tap","key":17}]}]}"#);
+        let mut p = Player::default();
+        let now = Instant::now();
+        p.enqueue(&m);
+        assert_eq!(p.due(now).len(), 2);
+        assert!(p.due(now).is_empty());
+        assert_eq!(p.timeout(now, 50), 8);
+        assert_eq!(p.due(now + MIN_REPEAT).len(), 2);
+        p.release(33);
+        assert!(p.due(now + Duration::from_secs(1)).is_empty());
+        m.steps.resize(MAX_BEATS, m.steps[0].clone());
+        m.repeat = false;
+        for _ in 0..1000 {
+            p.enqueue(&m);
+        }
+        assert_eq!(p.jobs.len(), MAX_JOBS);
+        assert_eq!(p.due(now).len(), MAX_BEATS);
+        assert_eq!(p.timeout(now, 50), 0);
     }
 }

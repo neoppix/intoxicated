@@ -1151,6 +1151,7 @@ impl HostWindow {
             self.focused.store(1, Ordering::Release);
         } else {
             self.focused.store(2, Ordering::Release);
+            crate::macros::focus_lost(handle);
             self.lose_focus(handle);
         }
         super::input::report_window_focus(handle, focus_in);
