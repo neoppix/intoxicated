@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "intoxicated-fetch"
-version = "0.13.2"
+version = "0.1.0-alpha.1"
 dependencies = [
  "rand_core",
  "ring",
@@ -188,14 +188,14 @@ dependencies = [
 
 [[package]]
 name = "intoxicated-linker-sys"
-version = "0.13.2"
+version = "0.1.0-alpha.1"
 dependencies = [
  "cmake",
 ]
 
 [[package]]
 name = "intoxicated-runtime"
-version = "0.13.2"
+version = "0.1.0-alpha.1"
 dependencies = [
  "crc32fast",
  "iced-x86",

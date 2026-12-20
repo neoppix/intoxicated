@@ -15,7 +15,8 @@
   <a href="https://github.com/neoppix/intoxicated/issues">this repo's issues</a>.
 </p>
 
-<p align="center"><em>A hobby project, not a commercial one. Please don't DMCA it.</em></p>
+**[v0.1.0-alpha.1](CHANGELOG.md)** is the first source pre-release.
+Use the [tagged build instructions](#build-the-alpha) for this exact version.
 
 ## What it is
 
@@ -24,23 +25,10 @@ through its own runtime: the AOSP bionic linker, a bionic-to-FreeBSD libc shim, 
 JNI VM (libjnivm) in place of Android's, and a framework layer that answers the
 engine's calls into Android.
 
-**It runs native, all the way down.** The `intoxicated-run` binary is a native
-FreeBSD ELF, not a linuxulator program. The graphics go through native FreeBSD
-Vulkan or GLES2. The input goes through native X11. And `libroblox.so` itself, the
-Linux/Android engine, is loaded and executed by the AOSP bionic linker as
-native FreeBSD code, with FreeBSD-specific shims wherever the two ABIs disagree
-(syscalls, `pthread`, `environ`, `/proc`, futexes). Nothing emulates Roblox and
-nothing runs it under the Linux ABI. It talks to your GPU the way any native app
-does.
-
-The headline port work: Roblox's anticheat kicks for **reason 304** on FreeBSD,
-because `libroblox.so` makes raw kernel-ABI syscalls the bionic setup can't route
-cleanly. Intoxicated patches every raw syscall site in the engine to `ud2` (16 in
-Roblox 2.748.1527; the sites are found automatically at load by disassembling the
-library, and cached per build in `~/.cache/intoxicated/syscall-sites/`) and catches
-the resulting `SIGILL`, routing each through `bionic_syscall`, so the anticheat
-stops seeing the thing it was killing the client for. That fix is what makes any
-of the rest matter.
+The native FreeBSD client uses X11 for input, Vulkan for graphics on the
+tested setup and OSS for audio. It translates Android system calls and
+library interfaces to FreeBSD. Roblox is downloaded separately on first
+launch. No Roblox APK or engine binary is included.
 
 On top of that it can draw its own [visual effects](#visual-effects) under the
 HUD: reflections, depth of field, bloom, lens effects and sharpening, with a
@@ -48,18 +36,18 @@ competitive and a cinematic mode, all optional.
 
 ## Get it running
 
-This is a **build-from-source hobby port** on FreeBSD, tested on FreeBSD
-14.4-RELEASE with an NVIDIA GPU (RTX 40-series), native X11, and native Vulkan.
+### Supported platform
 
-**Zero `/compat/linux` at runtime.** The engine reads Linux `/proc` and `/sys`;
-every one of those reads (`meminfo`, `cpuinfo`, the process list the anticheat
-scans, `self/{fd,auxv,status,maps}`, and the rest) is answered from FreeBSD's own
-`sysctl`/`elf_aux_info`, not from linprocfs. There is no linuxulator and no
-Linux-compat filesystem mount to set up. Verified with `ktrace` over a full
-session (sign-in, join, deploy, play): **0** of 52,352 path lookups were under
-`/compat/linux`.
+The alpha targets **FreeBSD 14.4-RELEASE on amd64** with X11 and a working
+Vulkan driver. Earlier gameplay tests used an NVIDIA RTX 40-series GPU.
+Release validation covers installation and engine loading. FreeBSD 15,
+GhostBSD, Wayland sessions and other GPU configurations are unverified for
+this release. See [known limitations](#known-limitations).
 
-**Quick install.** Paste this into a terminal, as your own user:
+### Install the development branch
+
+The installer tracks `freebsd-port` and may include changes newer than the
+alpha. Run it as your own user.
 
 ```sh
 fetch -qo - https://raw.githubusercontent.com/neoppix/intoxicated/freebsd-port/install.sh | sh
@@ -107,6 +95,11 @@ With it the client is built with `cargo build --release --features rt`;
 without it none of its code or shaders is in the client, `INTOXICATED_RT=1`
 is ignored (the log says so once) and devctl `rt` answers `err not built`.
 
+### Build the alpha
+
+GitHub's automatic archives omit the submodules. Use a recursive clone
+for this version. Start with a new checkout directory.
+
 **1. Prerequisites** (as root):
 
 ```sh
@@ -128,10 +121,10 @@ You also need a running X11 session. That is the whole list, no linuxulator.
 **2. Build:**
 
 ```sh
-git clone --recursive https://github.com/neoppix/intoxicated ~/intoxicated
+git clone --recursive --branch v0.1.0-alpha.1 https://github.com/neoppix/intoxicated ~/intoxicated
 cd ~/intoxicated
-cargo build -p intoxicated-runtime --release
-# produces target/release/intoxicated-run, a native FreeBSD binary
+cargo build --release --locked
+# builds both intoxicated-run and intoxicated-fetch
 # (add --no-default-features to leave the visual effects out, or
 # --features rt to add the experimental ray tracing)
 ```
@@ -168,7 +161,11 @@ intoxicated --profile alt [<placeId> | '<link>']
 INTOXICATED_PROFILE=alt intoxicated   # the same, from the environment
 ```
 
-To update Intoxicated itself, run `intoxicated --update` (the installer, from
+The tagged clone has a detached HEAD. To move to another release, fetch
+the tags, check out the desired tag, run `git submodule update --init --recursive`,
+rebuild and reinstall the launcher.
+
+For a checkout tracking the development branch, run `intoxicated --update` (the installer, from
 the checkout), or by hand pull and rebuild, then install the launcher again as
 in step 3:
 
@@ -798,34 +795,15 @@ What clients on different profiles share, and how it is kept safe:
   for an instant; a client starting just then waits up to 0.3 s for it
   rather than refusing.
 
-## Status: playable
+## Known limitations
 
-Intoxicated is used for everyday play: full matches, long sessions and fast
-competitive games run start to finish. Reason-304 is solved, so the client
-stays in the game. Sign-in, loading a game,
-moving around, mouse and keyboard (including shift-lock, Ctrl+A/C/X/V and real
-clipboard), uncapped framerate, held-key input, and audio all work. Keys reach
-the game by their position on any keyboard layout, with any modifiers held
-(sprint plus a number key, Shift+Tab, the keypad), and chat takes accented
-letters and dead keys. Meshes load at
-full detail, and on NVIDIA, whose Vulkan driver has no ETC2 textures, Intoxicated
-decodes them itself so the textures the engine would otherwise drop are drawn.
-
-The ETC2 decode runs across several cores (a 50 MB burst while a map loads
-decodes in about 60 ms), and the memory it decodes into is reused rather than
-allocated again for every frame, which on NVIDIA is a slow kernel call. In
-Frontlines, the seconds after deploying used to bring 15 to 18 frames of 100
-to 800 ms and once a 3.3 s freeze; now 3 to 6 frames of up to about 150 ms,
-and 2.5 minutes in game afterwards had 9 frames over 40 ms, none over 250 ms.
-`intoxicated <placeId>` joins the place directly.
-Game audio goes straight to OSS with about 10 ms of device latency, so it works
-without PulseAudio and sounds land in time with what is on screen.
-Keys reach the game by their physical position, so Shift plus a number switches
-weapons while sprinting and non-US layouts work, and mouse motion always
-arrives before the click that follows it, so a flick and a shot land in order.
-
-Known problems:
-
+- A new Roblox build can change engine imports or behavior. The verified
+  build for this alpha was 2.749.1427. Future builds may fail to load.
+- The launcher supports a separate engine archive and one asset archive.
+  Split layouts were tested with fixtures. The live download used one APK.
+- The X11 client checks for missed key releases. Movement during gameplay
+  on KDE Plasma has not been verified.
+- Experimental ray tracing is off by default. See the hardware notes above.
 - Sun shadows use the 1024-pixel shadow maps the Android build picks and look
   blocky in the distance; no setting that raises them has been found yet.
 - Joining a server still stalls for about 2 s in all while the map loads,
