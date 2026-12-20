@@ -253,7 +253,8 @@ void ClientPage::reload() {
     m_audio->addItem(QStringLiteral("System default (/dev/dsp)"), QString());
     m_microphone->clear();
     m_microphone->addItem(QStringLiteral("Disabled"), QString());
-    m_microphone->addItem(QStringLiteral("System default (/dev/dsp)"), QStringLiteral("/dev/dsp"));
+    m_microphone->addItem(QStringLiteral("Automatic (desktop input)"), QStringLiteral("auto"));
+    m_microphone->addItem(QStringLiteral("FreeBSD default (/dev/dsp)"), QStringLiteral("/dev/dsp"));
     for (const SoundDevice &d : soundDevices()) {
         // Long names (a USB headset's vendor string) are cut short so the
         // box stays the width of the others; the whole name is its tooltip.

@@ -31,6 +31,7 @@ mod bringup;
 mod cli;
 mod disk;
 mod engine;
+mod microphone;
 mod startup;
 mod switches;
 mod teardown;
@@ -65,6 +66,9 @@ fn main() -> ExitCode {
         return code;
     }
 
+    if opt.game_activity {
+        microphone::resolve_auto();
+    }
     let prepared = match startup::prepare(&mut opt) {
         Ok(prepared) => prepared,
         Err(code) => return code,

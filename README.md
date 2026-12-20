@@ -269,7 +269,11 @@ settings are always sent, so `INTOXICATED_EARLY_SETTINGS` is no longer needed.
 ## Voice chat microphone (experimental)
 
 In Intoxicated Settings, open **Client > Audio > Voice chat microphone**.
-Choose a recording device and restart the client. The speaker and microphone
+Choose **Automatic (desktop input)** and restart the client. At each launch,
+`INTOXICATED_MICROPHONE=auto` checks the default PulseAudio OSS input with
+`pactl`. Without that service it uses the FreeBSD default if it can record,
+then the only recording device if there is just one. If the desktop source
+is virtual, missing or ambiguous, select a recording device manually. The speaker and microphone
 can use different devices. To turn off microphone access, select **Disabled**
 and restart. The setting applies to all profiles and defaults to disabled.
 
