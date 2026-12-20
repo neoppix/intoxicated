@@ -1,12 +1,12 @@
 //! Flag overrides: where they come from and which one wins.
 //!
-//! Two layers, lowest precedence first:
+//! Layers, lowest precedence first:
 //!
 //! 1. [`Source::BuiltIn`]: [`BUILT_IN`].
 //! 2. [`Source::User`]: the profile's `flags.json` (see [`crate::flag_file`]).
+//! 3. [`Source::Launch`]: the optional FPS override for this run.
 //!
-//! A later layer replaces an earlier one's value for the same key, so the user
-//! always wins, and the values it replaced are kept in reading order so a
+//! A later layer wins. The values it replaced are kept in reading order so a
 //! conflict can be reported. Nothing is cached: [`collect`] rereads
 //! `flags.json` on every call, because a launch asks several times (graphics
 //! backend, present mode, each settings load) and each answer has to reflect
@@ -71,6 +71,7 @@ pub const BUILT_IN: [(&str, &str); 5] = [
 pub enum Source {
     BuiltIn,
     User,
+    Launch,
 }
 
 impl Source {
@@ -79,6 +80,7 @@ impl Source {
         match self {
             Source::BuiltIn => "built-in",
             Source::User => "user",
+            Source::Launch => "launch",
         }
         .to_string()
     }
@@ -113,7 +115,18 @@ pub fn user_file() -> PathBuf {
 
 /// Every layer, lowest precedence first, read now.
 pub fn collect() -> Vec<Layer> {
-    collect_from(&user_file())
+    launch_layers(&user_file(), std::env::var("INTOXICATED_UNLOCK_FPS").as_deref() == Ok("1"))
+}
+
+fn launch_layers(path: &Path, unlock: bool) -> Vec<Layer> {
+    let mut layers = collect_from(path);
+    if unlock {
+        layers.push(Layer {
+            source: Source::Launch,
+            values: vec![("DFIntTaskSchedulerTargetFps".into(), "9999".into())],
+        });
+    }
+    layers
 }
 
 /// [`collect`] against an explicit user file.
@@ -250,6 +263,10 @@ mod tests {
         std::fs::write(&file, "{\n  \"DFIntTaskSchedulerTargetFps\": 144,\n  \"FFlagX\": true\n}").unwrap();
         let resolved = resolve(collect_from(&file));
         assert_eq!(resolved["DFIntTaskSchedulerTargetFps"].value, "144");
+        let unlocked = resolve(launch_layers(&file, true));
+        assert_eq!(unlocked["DFIntTaskSchedulerTargetFps"].value, "9999");
+        assert_eq!(unlocked["DFIntTaskSchedulerTargetFps"].overridden, [(Source::User, "144".into())]);
+        assert_eq!(resolve(launch_layers(&file, false)), resolved);
         assert_eq!(resolved["FFlagX"].value, "true");
         let _ = std::fs::remove_dir_all(&dir);
     }
