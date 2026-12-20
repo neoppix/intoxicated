@@ -190,6 +190,10 @@ fn fetch(dir: &Path) -> Result<(), Failure> {
         )));
     }
 
+    if !landed.iter().any(|l| l.3) {
+        return Err(Failure::Other(format!("no assets in the archives for {}", plan.version_name)));
+    }
+
     let pins = Pins::load();
     let mut signer: Option<String> = None;
     let mut reports = Vec::new();

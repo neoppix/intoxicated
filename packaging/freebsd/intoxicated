@@ -194,13 +194,28 @@ fetch_apk() (
   # The monolithic APK carries every ABI; only x86_64 is loaded. Check every
   # candidate in case the mirror ever hands back a split build instead.
   mkdir -p "$tmp/lib/x86_64" || return 1
+  assets=""
   for candidate in "$tmp"/candidate-*.apk; do
     tar -tf "$candidate" > "$tmp/entries" || return 1
+    if [ -z "$assets" ] && grep -q '^assets/.*[^/]$' "$tmp/entries"; then
+      assets="$candidate"
+    fi
     if grep -q '^lib/x86_64/.*[.]so$' "$tmp/entries"; then
       unzip -o -j -q "$candidate" 'lib/x86_64/*.so' -d "$tmp/lib/x86_64" || return 1
     fi
   done
   rm -f "$tmp/entries"
+  if [ -z "$assets" ]; then
+    echo "intoxicated: no assets in the download" >&2
+    return 1
+  fi
+  # The runtime and existing tools read assets from candidate-0.apk.
+  # Keep both verified archives when the engine split arrived first.
+  if [ "$assets" != "$tmp/candidate-0.apk" ]; then
+    mv "$tmp/candidate-0.apk" "$tmp/first.apk" || return 1
+    mv "$assets" "$tmp/candidate-0.apk" || return 1
+    mv "$tmp/first.apk" "$assets" || return 1
+  fi
   if [ ! -s "$tmp/lib/x86_64/libroblox.so" ]; then
     echo "intoxicated: no usable lib/x86_64/libroblox.so in the download" >&2
     return 1

@@ -104,6 +104,6 @@ pub fn classify(file: &mut File) -> io::Result<(bool, bool)> {
     let names = entry_names(file)?;
     Ok((
         names.iter().any(|n| n == ENGINE_ENTRY),
-        names.iter().any(|n| n.starts_with("assets/")),
+        names.iter().any(|n| n.starts_with("assets/") && !n.ends_with('/')),
     ))
 }

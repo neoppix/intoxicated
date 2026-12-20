@@ -348,3 +348,11 @@ fn engine_classification() {
     std::fs::remove_file(p).unwrap();
     assert_eq!(r, (true, true));
 }
+
+#[test]
+fn an_empty_asset_directory_is_not_an_asset_archive() {
+    let p = write_temp("empty-assets.zip", &common::tiny_zip(&[("assets/", b"")]));
+    let result = intoxicated_fetch::zipdir::classify(&mut std::fs::File::open(&p).unwrap()).unwrap();
+    std::fs::remove_file(p).unwrap();
+    assert_eq!(result, (false, false));
+}
