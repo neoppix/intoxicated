@@ -5,7 +5,7 @@
 // inside libroblox.so: a subscriber hands the engine a callback object, a
 // request handler hands it a handler object, and the engine calls those
 // objects back on whichever of its threads published or asked. On Android the
-// objects are Roblox's own Java; here they are the three classes below, and
+// objects are Roblox's own Java; here they are the classes below, and
 // the C entry points at the end are what `crates/intoxicated-runtime/src/bus.rs`
 // declares. Nothing else in Rust calls them: bus.rs is the only path to a
 // subscription (one per message id, fanned out to every listener) and to a
@@ -168,6 +168,38 @@ public:
     }
 };
 
+// A request has two consumers. Notify protocol observers before resolving
+// the caller on this same thread. Neither the payload nor its id is logged.
+constexpr const char* kAsyncClass = "com/roblox/universalapp/messagebus/RequestHandlerAsyncRaw";
+using Answer = int (*)(const char*, const char*, char*, size_t);
+using Publish = void (*)(JNIEnv*, jclass, jstring, jstring, jstring, jint, jstring);
+using Resolve = void (*)(JNIEnv*, jclass, jstring, jstring);
+
+class AsyncHandler : public Object {
+public:
+    std::string protocol, method;
+    Answer answer;
+    Publish publish;
+    Resolve resolve;
+
+    void run(ENV* env, std::shared_ptr<String> request, std::shared_ptr<String> id) {
+        if (!id) return;
+        char json[4096] = {};
+        bool ok = answer(method.c_str(), request ? request->c_str() : "", json, sizeof json);
+        JNIEnv* jni = env->GetJNIEnv();
+        LocalFrame frame(jni);
+        auto bus = (jclass)to_jni(env, env->GetClass(kMessageBusClass));
+        auto reply = jni->NewStringUTF(ok ? json : kNoAnswer);
+        publish(jni, bus, jni->NewStringUTF(protocol.c_str()), jni->NewStringUTF(method.c_str()), reply,
+                0, jni->NewStringUTF("{}"));
+        if (cleared_exception(jni, "publishProtocolMethodResponseRaw", nullptr, 0))
+            fprintf(stderr, "[messagebus] %s response publication failed\n", method.c_str());
+        resolve(jni, bus, (jstring)to_jni(env, id), reply);
+        if (cleared_exception(jni, "callResponseHandlerRaw", nullptr, 0))
+            fprintf(stderr, "[messagebus] %s callback failed\n", method.c_str());
+    }
+};
+
 /// One message id's subscription as the engine last answered it.
 struct Subscription {
     std::shared_ptr<RawCallback> callback;
@@ -204,6 +236,9 @@ void register_message_bus_classes(jnivm::ENV* env) {
 
     env->GetClass<Connection>(kConnectionClass);
     env->GetClass(kConnectionClass)->Hook(env, "<init>", &Connection::ctor);
+
+    env->GetClass<AsyncHandler>(kAsyncClass);
+    env->GetClass(kAsyncClass)->HookInstanceFunction(env, "run", &AsyncHandler::run);
 
     env->GetClass<RequestHandlerRaw>(kRequestHandlerClass);
     env->GetClass(kRequestHandlerClass)->HookInstanceFunction(env, "run", &RequestHandlerRaw::run);
@@ -368,6 +403,31 @@ int intoxicated_messagebus_set_request_handler(void* fn, const char* protocol, c
         return -1;
     } catch (...) {
         fail(err, err_len, "non-standard C++ exception");
+        return -1;
+    }
+}
+
+int intoxicated_messagebus_async(void* bind, void* publish, void* resolve, const char* protocol,
+                                 const char* method, int (*answer)(const char*, const char*, char*, size_t)) {
+    using namespace intoxicated;
+    auto* env = process_env();
+    if (!env || !bind || !publish || !resolve || !protocol || !method || !answer) return -1;
+    try {
+        auto handler = std::make_shared<AsyncHandler>();
+        handler->protocol = protocol;
+        handler->method = method;
+        handler->answer = answer;
+        handler->publish = reinterpret_cast<Publish>(publish);
+        handler->resolve = reinterpret_cast<Resolve>(resolve);
+        keep(handler);
+        JNIEnv* jni = env->GetJNIEnv();
+        LocalFrame frame(jni);
+        using Bind = void (*)(JNIEnv*, jclass, jstring, jstring, jobject);
+        reinterpret_cast<Bind>(bind)(jni, (jclass)to_jni(env, env->GetClass(kMessageBusClass)),
+                                     jni->NewStringUTF(protocol), jni->NewStringUTF(method),
+                                     (jobject)to_jni(env, handler));
+        return cleared_exception(jni, "setRequestHandlerAsyncRaw", nullptr, 0) ? -1 : 0;
+    } catch (...) {
         return -1;
     }
 }

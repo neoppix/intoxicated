@@ -51,6 +51,11 @@ pub const SINKS_PER_TOPIC: usize = 8;
 
 // `native/message_bus.cpp`.
 unsafe extern "C" {
+    fn intoxicated_messagebus_async(
+        bind: *mut c_void, publish: *mut c_void, resolve: *mut c_void,
+        protocol: *const c_char, method: *const c_char,
+        answer: extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int,
+    ) -> c_int;
     fn intoxicated_messagebus_subscribe(
         f: *mut c_void,
         message_id: *const c_char,
@@ -74,6 +79,25 @@ unsafe extern "C" {
         err: *mut c_char,
         n: usize,
     ) -> c_int;
+}
+
+/// Bind only when both reply channels exist in this build.
+pub(crate) fn bind_async(
+    symbol: impl Fn(&str) -> Option<*mut c_void>, protocol: &str, method: &str,
+    answer: extern "C" fn(*const c_char, *const c_char, *mut c_char, usize) -> c_int,
+) -> Result<(), String> {
+    let get = |name: &str| symbol(&format!("Java_com_roblox_universalapp_messagebus_MessageBus_{name}"))
+        .ok_or_else(|| format!("{name} unavailable"));
+    let protocol = CString::new(protocol).map_err(|e| e.to_string())?;
+    let method = CString::new(method).map_err(|e| e.to_string())?;
+    // SAFETY: the handler copies both names and retains the static callback.
+    let rc = unsafe {
+        intoxicated_messagebus_async(
+            get("setRequestHandlerAsyncRaw")?, get("publishProtocolMethodResponseRaw")?,
+            get("callResponseHandlerRaw")?, protocol.as_ptr(), method.as_ptr(), answer,
+        )
+    };
+    if rc == 0 { Ok(()) } else { Err("handler registration failed".into()) }
 }
 
 /// One message id's sinks, as function addresses; 0 is an empty place.

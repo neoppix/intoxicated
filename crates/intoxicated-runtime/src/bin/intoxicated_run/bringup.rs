@@ -368,6 +368,9 @@ pub fn run(lib: linker::Library, opt: &Options, asset_root: &str, data_root: &Pa
         }
     }
 
+    // Register before the app can ask for its initial permission state.
+    intoxicated_runtime::permissions::arm(|name| lib.symbol(name));
+
     // WebRtcLoader.initialize(String) is the native overload in the APK.
     // INFERRED: use the profile cache as its working directory. Returning
     // from the loader does not establish a voice connection.
