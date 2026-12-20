@@ -35,7 +35,8 @@
 //!
 //! * a pass with a depth attachment the size of a live swapchain image that
 //!   clears it starts the scene; a later pass that loads the same depth
-//!   continues it;
+//!   continues it. A single-sample scene can also finish in one pass if
+//!   it stores both images and makes the colour available for sampling;
 //! * a resolve from a colour attachment of those passes into a single-sample
 //!   image of the same size is the scene colour (a single-sample scene's own
 //!   colour attachment is that image, with nothing to resolve);
@@ -1171,6 +1172,7 @@ pub(crate) struct Att {
     pub usage: u32,
     pub swapchain: bool,
     pub load: u32,
+    pub stored: bool,
     /// The layout the pass leaves it in.
     pub layout: u32,
 }
@@ -1186,8 +1188,9 @@ pub(crate) struct PassDesc {
     pub resolves: Vec<Att>,
 }
 
-fn att_of(image: u64, info: &registry::Image, load: u32, layout: u32) -> Att {
+fn att_of(image: u64, info: &registry::Image, load: u32, layout: u32, stored: bool) -> Att {
     Att {
+        stored,
         image,
         device: info.device,
         format: info.format,
@@ -1210,7 +1213,7 @@ pub(crate) fn describe(pass: &Pass, reg: &Registry) -> PassDesc {
             let Some(rp) = reg.render_passes.get(render_pass) else { return d };
             let known = |i: u32| {
                 let a = atts.get(i as usize)?;
-                Some(att_of(a.image, a.info.as_ref()?, a.desc.load, a.desc.final_layout))
+                Some(att_of(a.image, a.info.as_ref()?, a.desc.load, a.desc.final_layout, a.desc.store == 0))
             };
             let mut seen = HashSet::new();
             for s in &rp.subpasses {
@@ -1233,19 +1236,19 @@ pub(crate) fn describe(pass: &Pass, reg: &Registry) -> PassDesc {
             }
         }
         Target::Dynamic { colors, depth, .. } => {
-            let known = |view: u64, load: u32, layout: u32| {
+            let known = |view: u64, load: u32, layout: u32, stored: bool| {
                 let (image, info) = reg.image_of_view(view);
-                Some(att_of(image, info?, load, layout))
+                Some(att_of(image, info?, load, layout, stored))
             };
             for c in colors {
-                d.colors.extend(known(c.view, c.load, c.layout));
+                d.colors.extend(known(c.view, c.load, c.layout, c.store == 0));
                 if c.resolve_view != 0 {
-                    d.resolves.extend(known(c.resolve_view, LOAD_OP_LOAD, c.resolve_layout));
+                    d.resolves.extend(known(c.resolve_view, LOAD_OP_LOAD, c.resolve_layout, true));
                 }
             }
             if let Some(z) = depth.filter(|z| z.view != 0) {
                 d.has_depth = true;
-                d.depth = known(z.view, z.load, z.layout);
+                d.depth = known(z.view, z.load, z.layout, z.store == 0);
             }
         }
     }
@@ -1410,7 +1413,13 @@ impl History {
         let Some(depth) = &self.depth else {
             return Err("no pass cleared a depth attachment of the swapchain's size before the swapchain pass".into());
         };
-        if !self.loaded {
+        // The quality 9, MSAA 1 trace has no separate transparency pass.
+        // Only accept a stored offscreen pair ready for the final composite.
+        let single_pass = depth.att.samples == 1 && depth.att.stored && self.resolved.is_none()
+            && self.scene_colors.len() == 1 && self.scene_color.as_ref().is_some_and(|c| {
+                c.att.stored && !c.att.swapchain && c.att.load == LOAD_OP_CLEAR && c.layout == LAYOUT_SHADER_READ_ONLY
+            });
+        if !self.loaded && !single_pass {
             return Err("the scene depth was cleared but no later pass loaded it again (no transparent pass)".into());
         }
         let (color, resolved) = match (&self.resolved, &self.scene_color) {
@@ -1515,6 +1524,8 @@ const USAGE_TRANSFER_DST: u32 = 0x2;
 const USAGE_SAMPLED: u32 = 0x4;
 const USAGE_STORAGE: u32 = 0x8;
 const USAGE_COLOR_ATTACHMENT: u32 = 0x10;
+const USAGE_DEPTH_ATTACHMENT: u32 = 0x20;
+const USAGE_TRANSIENT_ATTACHMENT: u32 = 0x40;
 const FEATURE_SAMPLED_IMAGE: u32 = 0x1;
 const FEATURE_SAMPLED_LINEAR: u32 = 0x1000;
 const FEATURE_STORAGE_IMAGE: u32 = 0x2;
@@ -2989,7 +3000,7 @@ pub(crate) fn pass_begun(pass: &Pass) {
 
 /// A resolve from `src` into `dst` (in `dst_layout`) was recorded in `cmd`.
 pub(crate) fn resolved(cmd: *mut c_void, src: u64, dst: u64, dst_layout: u32) {
-    let described = passes::registry().images.get(&dst).map(|i| att_of(dst, i, LOAD_OP_LOAD, dst_layout));
+    let described = passes::registry().images.get(&dst).map(|i| att_of(dst, i, LOAD_OP_LOAD, dst_layout, true));
     if let Some(h) = state().cmds.get_mut(&(cmd as usize)) {
         h.resolve(src, described);
     }
@@ -3067,10 +3078,10 @@ pub(crate) fn device_destroying(device: *mut c_void) {
 /// How many images have had usage added, for the log.
 static WIDENED: AtomicU32 = AtomicU32::new(0);
 
-/// The usage a candidate for the scene colour needs and lacks, given its
-/// create info's fields, or 0. A candidate is a single-sample 2D colour
+/// The usage a candidate for the scene colour or depth lacks, given its
+/// create info's fields, or 0. A candidate is a single-sample 2D
 /// attachment with one mip and one layer, of the swapchain's size, in a
-/// format the shader can write.
+/// format the shader can use.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn missing_usage(image_type: u32, format: u32, extent: [u32; 3], mips: u32, layers: u32, samples: u32, usage: u32, full: &[[u32; 2]]) -> u32 {
     let candidate = image_type == IMAGE_TYPE_2D
@@ -3078,10 +3089,14 @@ pub(crate) fn missing_usage(image_type: u32, format: u32, extent: [u32; 3], mips
         && mips == 1
         && layers == 1
         && extent[2] == 1
-        && usage & USAGE_COLOR_ATTACHMENT != 0
-        && pack_mode(format).is_some()
+        && usage & USAGE_TRANSIENT_ATTACHMENT == 0
         && full.contains(&[extent[0], extent[1]]);
-    if candidate {
+    if !candidate {
+        return 0;
+    }
+    if usage & USAGE_DEPTH_ATTACHMENT != 0 && format == 126 { // D32_SFLOAT
+        USAGE_SAMPLED & !usage
+    } else if usage & USAGE_COLOR_ATTACHMENT != 0 && pack_mode(format).is_some() {
         (USAGE_SAMPLED | USAGE_TRANSFER_DST) & !usage
     } else {
         0
@@ -3143,7 +3158,7 @@ pub(crate) fn copy_opaque(cmd: *mut c_void, src: &Att) -> bool {
 
 /// From `vkCreateImage`, with SSR on: the engine's create info with
 /// `SAMPLED` and `TRANSFER_DST` added when it is a candidate for the scene
-/// colour that lacks them and its format supports them, or `None` to pass
+/// colour, or just `SAMPLED` for compatible D32 depth. Return `None` to pass
 /// the engine's own through unchanged.
 pub(crate) fn widen_usage(device: *mut c_void, info: *const c_void) -> Option<[u64; 11]> {
     if !EFFECTS.iter().any(|fx| fx.is_on()) || info.is_null() {
@@ -3181,8 +3196,8 @@ pub(crate) fn widen_usage(device: *mut c_void, info: *const c_void) -> Option<[u
     unsafe { std::ptr::write_unaligned((copy.as_mut_ptr() as *mut u8).add(56) as *mut u32, usage | missing) };
     if WIDENED.fetch_add(1, Relaxed) < 8 {
         println!(
-            "[android] vulkan: ssr: image {} {}x{} created with usage 0x{usage:x} | 0x{missing:x}, so the reflections \
-             can read and write it",
+            "[android] vulkan: ssr: image {} {}x{} created with usage 0x{usage:x} | 0x{missing:x}, so the effects \
+             can use it",
             registry::format_name(format),
             extent[0],
             extent[1]
@@ -3204,7 +3219,7 @@ mod tests {
     const SRO: u32 = 5;
 
     fn att(image: u64, format: u32, samples: u32, extent: [u32; 2], load: u32, layout: u32) -> Att {
-        Att { image, device: 1, format, samples, extent, usage: 0x17, swapchain: image == SWAPCHAIN, load, layout }
+        Att { stored: true, image, device: 1, format, samples, extent, usage: 0x17, swapchain: image == SWAPCHAIN, load, layout }
     }
 
     fn scene(load: u32, samples: u32) -> PassDesc {
@@ -3261,6 +3276,23 @@ mod tests {
         assert!(h.done);
         assert!(h.pass(&swapchain_pass(), &[FULL]).is_none(), "once per recording");
         assert_eq!(usable(&f), Ok(0));
+    }
+
+    #[test]
+    fn single_pass_needs_stored_depth_and_composite_ready_colour() {
+        for (depth, colour, ready) in [(true, true, true), (false, true, true), (true, false, true), (true, true, false)] {
+            let mut h = History::new(0);
+            let mut p = scene(LOAD_OP_CLEAR, 1);
+            p.depth.as_mut().unwrap().stored = depth;
+            p.colors[0].stored = colour;
+            if ready { p.colors[0].layout = SRO; }
+            h.pass(&p, &[FULL]);
+            assert_eq!(h.pass(&swapchain_pass(), &[FULL]).unwrap().is_ok(), depth && colour && ready);
+        }
+        let missing = |usage| missing_usage(1, 126, [FULL[0], FULL[1], 1], 1, 1, 1, usage, &[FULL]);
+        assert_eq!(missing(0x23), USAGE_SAMPLED);
+        assert_eq!(missing(0x27), 0);
+        assert_eq!(missing(0x60), 0);
     }
 
     #[test]
