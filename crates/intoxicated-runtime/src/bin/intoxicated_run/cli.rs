@@ -502,7 +502,7 @@ env:
   INTOXICATED_SSR_KEEP_COLOUR=<0..1> 0 the reflection has the colours it
                                      reflects, 1 their brightness in the hue
                                      of the wet surface, so water stays blue
-                                     (0.5)
+                                     (0)
   INTOXICATED_DOF=1                  depth of field (experimental): what is
                                      far from the focus is blurred, like a
                                      camera lens, before the HUD is drawn, so

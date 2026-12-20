@@ -346,21 +346,36 @@ int cell(ivec2 p) {
     return (p.x & 1) * 2 + ((p.x ^ p.y) & 1);
 }
 
-// The scene colour around `at`: one tap, or four on a disc that grows with
-// roughness and with how far the ray went, turned by the pixel's cell.
-vec3 reflected_color(vec2 at, float pixels, int cell) {
+// A rough sky reflection should average sky, never nearby foreground.
+// INFERRED: keeping the central sample and bounding the angular footprint
+// preserves cloud contrast on long rays without sharpening geometry.
+vec3 reflected_color(sampler2D source, vec2 at, float pixels, int cell, bool sky_hit) {
     vec2 inv = 1.0 / vec2(pc.size);
     if (pc.roughness <= 0.0) {
-        return textureLod(color_tex, at * inv, 0.0).rgb;
+        return textureLod(source, at * inv, 0.0).rgb;
     }
     float radius = min(pc.roughness * (1.0 + 0.06 * pixels), 32.0);
     vec3 c = vec3(0.0);
+    float count = 0.0;
+    if (sky_hit) {
+        radius = min(radius, pc.roughness * 0.01 * float(min(pc.size.x, pc.size.y)));
+        c = texelFetch(source, ivec2(at), 0).rgb;
+        count = 1.0;
+    }
     for (int i = 0; i < 4; ++i) {
         float a = 0.3926991 * float(cell) + 1.5707963 * float(i);
         float r = radius * (i % 2 == 0 ? 0.5 : 1.0);
-        c += textureLod(color_tex, (at + r * vec2(cos(a), sin(a))) * inv, 0.0).rgb;
+        vec2 tap = at + r * vec2(cos(a), sin(a));
+        if (sky_hit) {
+            if (any(lessThan(tap, vec2(0.0))) || any(greaterThanEqual(tap, vec2(pc.size))) ||
+                depth_at(ivec2(tap)) > 0.0) continue;
+            c += texelFetch(source, ivec2(tap), 0).rgb;
+        } else {
+            c += textureLod(source, tap * inv, 0.0).rgb;
+        }
+        count += 1.0;
     }
-    return 0.25 * c;
+    return c / count;
 }
 
 // The reflection at pixel `p` (view position P, normal N): its colour
@@ -475,7 +490,7 @@ vec4 reflection(ivec2 p, vec3 P, vec3 N, float wet) {
     float edge = smoothstep(0.0, 1.0, clamp(min(margin.x, margin.y), 0.0, 1.0));
     float facing = smoothstep(-0.25, 0.05, R.z);
     w = clamp(w * sure * edge * facing, 0.0, 1.0);
-    vec3 c = reflected_color(at, length(at - s0), k);
+    vec3 c = reflected_color(color_tex, at, length(at - s0), k, t_hit < 0.0);
     return vec4(c * w, w);
 }
 
@@ -704,23 +719,6 @@ vec3 to_view_space(vec3 W) {
 
 vec3 tri_world(uint v) {
     return tris[TRI_VEC4 * (v / 3u) + v % 3u].xyz;
-}
-
-// The scene colour of the opaque world around `at`, as `reflected_color`
-// takes it from the finished scene.
-vec3 opaque_color(vec2 at, float pixels, int cell) {
-    vec2 inv = 1.0 / vec2(pc.size);
-    if (pc.roughness <= 0.0) {
-        return textureLod(opaque_tex, at * inv, 0.0).rgb;
-    }
-    float radius = min(pc.roughness * (1.0 + 0.06 * pixels), 32.0);
-    vec3 c = vec3(0.0);
-    for (int i = 0; i < 4; ++i) {
-        float a = 0.3926991 * float(cell) + 1.5707963 * float(i);
-        float r = radius * (i % 2 == 0 ? 0.5 : 1.0);
-        c += textureLod(opaque_tex, (at + r * vec2(cos(a), sin(a))) * inv, 0.0).rgb;
-    }
-    return 0.25 * c;
 }
 
 // Moller-Trumbore, both faces: t (or -1) and the barycentrics of B and C.
@@ -1296,7 +1294,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, float wet) {
         if (opaque && R.z > 1e-4) {
             vec2 s1 = to_pixel(R);
             if (all(greaterThanEqual(s1, vec2(0.5))) && all(lessThan(s1, vec2(pc.size) - 0.5)) && depth_at(ivec2(s1)) <= 0.0) {
-                return vec4(opaque_color(s1, length(s1 - vec2(p)), k) * w, w);
+                return vec4(reflected_color(opaque_tex, s1, length(s1 - vec2(p)), k, true) * w, w);
             }
         }
         vec4 env = environment(Rw);
@@ -1320,7 +1318,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, float wet) {
             vec2 margin = min(at, vec2(pc.size) - at) / (0.04 * float(min(pc.size.x, pc.size.y)));
             on_screen = (1.0 - smoothstep(0.01, 0.03, gap)) * smoothstep(0.0, 1.0, clamp(min(margin.x, margin.y), 0.0, 1.0));
             if (on_screen > 0.0) {
-                screen = opaque_color(at, length(at - vec2(p)), k);
+                screen = reflected_color(opaque_tex, at, length(at - vec2(p)), k, false);
             }
         }
     }

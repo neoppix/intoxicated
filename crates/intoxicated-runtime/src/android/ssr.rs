@@ -241,7 +241,9 @@ const ROUGHNESS: f32 = 0.4;
 const FRESNEL: f32 = 0.9;
 const UP_THRESHOLD: f32 = 0.6;
 const EDGE_FADE: f32 = 0.1;
-const KEEP_COLOUR: f32 = 0.5;
+// On a grey floor, mixing in its hue loses the same fraction of the
+// reflected sky's saturation. Leave tinting to looks that request it.
+const KEEP_COLOUR: f32 = 0.0;
 
 const SLOTS: usize = 15;
 
@@ -3604,6 +3606,8 @@ mod tests {
         let defaults: Vec<Option<[f32; 3]>> =
             KNOBS.iter().map(|k| (!NOT_A_LOOK.contains(&k.name)).then_some(k.default)).collect();
         assert_eq!(look_values("competitive").unwrap(), defaults);
+        assert_eq!(defaults[at("keep_colour")], Some([0.0; 3]));
+        assert_eq!(look_values("glossy").unwrap()[at("keep_colour")], Some([0.7; 3]));
         assert!(look_values("shiny").is_none());
 
         // From the environment: the look, then the knobs' own variables.

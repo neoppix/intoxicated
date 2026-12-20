@@ -315,7 +315,10 @@ into the 3D scene before the HUD, with compute passes of its own recorded into
 the engine's command buffer through Vulkan; nothing of the game itself is read
 or changed. The default look, tuned on Timebomb Duels, is meant for
 competitive play: faint, slightly blurred reflections on floors only, never a
-sharp mirror. `INTOXICATED_SSR_LOOK` starts from another named look
+sharp mirror. Competitive keeps the reflected colours. Set
+`INTOXICATED_SSR_KEEP_COLOUR=0.5` for the previous surface tint. Both SSR
+and RT exclude foreground samples when blurring visible sky reflections.
+`INTOXICATED_SSR_LOOK` starts from another named look
 (`competitive`, `wet_road`, `clean_mirror`, `puddles` or `glossy`), and every
 look is a switch of its own (`INTOXICATED_SSR_INTENSITY`, `_ROUGHNESS`,
 `_FRESNEL`, `_UP_ONLY`, `_UP_THRESHOLD`, `_MAX_DISTANCE`, `_EDGE_FADE`,
