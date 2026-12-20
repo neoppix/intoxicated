@@ -266,6 +266,21 @@ performance (the setting did not hold on FreeBSD's driver and cost about 0.1 s
 of every start), so `INTOXICATED_GPU_MAXPERF` is gone, and the early client
 settings are always sent, so `INTOXICATED_EARLY_SETTINGS` is no longer needed.
 
+## Voice chat microphone (experimental)
+
+In Intoxicated Settings, open **Client > Audio > Voice chat microphone**.
+Choose a recording device and restart the client. The speaker and microphone
+can use different devices. To turn off microphone access, select **Disabled**
+and restart. The setting applies to all profiles and defaults to disabled.
+
+You can also set `INTOXICATED_MICROPHONE=/dev/dsp` for the system default or
+use a numbered node such as `/dev/dsp5` listed with `rec` in `/dev/sndstat`.
+The client opens the microphone when the engine starts recording and closes
+it on pause, stop or close. Use Roblox's mute control during play.
+
+WebRTC startup and the local capture interface have been tested separately.
+Two-way voice in an eligible experience remains unverified.
+
 ## Visual effects
 
 Intoxicated can draw its own effects into the game's picture, before the HUD is
@@ -812,7 +827,8 @@ What clients on different profiles share, and how it is kept safe:
   100 to 130 ms.
 - Now and then, once in a match, a frame freezes for up to about 3 s shortly
   after deploying or at the first death; the cause is not found yet.
-- Voice chat is unimplemented. Game controllers are not supported yet: the old
+- Microphone support is experimental. Two-way voice remains unverified.
+- Game controllers are not supported yet: the old
   support read Linux-only joystick paths and never found a device on FreeBSD,
   so it was removed; native FreeBSD (evdev) support is still to be written.
 

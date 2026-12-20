@@ -48,6 +48,9 @@ struct FragmentPlan {
 /// otherwise `/dev/dsp` (which sound(4) aliases to hw.snd.default_unit).
 std::string device_path();
 
+/// Empty unless the user selected an OSS recording node.
+std::string microphone_path();
+
 /// One human line describing `path`: the unit, its /dev/sndstat description,
 /// and why it was chosen. Never empty.
 std::string describe_device(const std::string& path);

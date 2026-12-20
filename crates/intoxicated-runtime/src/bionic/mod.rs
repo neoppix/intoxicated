@@ -32,7 +32,7 @@ pub mod overrides;
 pub mod signals;
 pub mod threads;
 
-pub use audio::{aaudio_overrides, announce_audio_backend, opensles_overrides};
+pub use audio::{aaudio_overrides, announce_audio_backend, microphone_enabled, opensles_overrides};
 /// The names the rest of the crate knew these modules by.
 pub use signals as signal;
 pub use threads as pthread;

@@ -205,6 +205,7 @@ private:
     Combo *m_present;
     Combo *m_renderer;
     Combo *m_audio;
+    Combo *m_microphone;
     Switch *m_closeOnLeave;
     bool m_filling = false;
 };

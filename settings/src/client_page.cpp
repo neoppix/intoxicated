@@ -30,6 +30,7 @@ const QString kWheel = QStringLiteral("INTOXICATED_WHEEL_SCALE");
 const QString kNoDragLock = QStringLiteral("INTOXICATED_NO_DRAG_LOCK");
 const QString kPresent = QStringLiteral("INTOXICATED_PRESENT_MODE");
 const QString kNoVulkan = QStringLiteral("INTOXICATED_NO_VULKAN");
+const QString kMicrophone = QStringLiteral("INTOXICATED_MICROPHONE");
 const QString kAudio = QStringLiteral("INTOXICATED_AUDIO_DEVICE");
 const QString kCloseOnLeave = QStringLiteral("INTOXICATED_CLOSE_ON_LEAVE");
 
@@ -119,6 +120,11 @@ ClientPage::ClientPage(AppState *state) : m_state(state) {
     rows->addWidget(settingRow(QStringLiteral("Output device"),
                                QStringLiteral("The system default follows hw.snd.default_unit"), m_audio));
 
+    rows->addWidget(separator());
+    m_microphone = new Combo;
+    rows->addWidget(settingRow(QStringLiteral("Voice chat microphone (experimental)"),
+                               QStringLiteral("Allow Roblox to record from this device on the next launch"), m_microphone));
+
     group(b, QStringLiteral("Session"), &rows);
     m_closeOnLeave = new Switch;
     rows->addWidget(settingRow(QStringLiteral("Close Intoxicated when leaving a game"),
@@ -145,7 +151,8 @@ ClientPage::ClientPage(AppState *state) : m_state(state) {
     }
     // Combos whose item data is the value; an empty value removes the key.
     const QList<QPair<Combo *, QString>> combos = {
-        {m_monitor, kMonitor}, {m_scale, kScale}, {m_present, kPresent}, {m_renderer, kNoVulkan}, {m_audio, kAudio}};
+        {m_monitor, kMonitor}, {m_scale, kScale}, {m_present, kPresent}, {m_renderer, kNoVulkan}, {m_audio, kAudio},
+        {m_microphone, kMicrophone}};
     for (const auto &[combo, key] : combos) {
         const QString k = key;
         Combo *c = combo;
@@ -244,17 +251,23 @@ void ClientPage::reload() {
 
     m_audio->clear();
     m_audio->addItem(QStringLiteral("System default (/dev/dsp)"), QString());
+    m_microphone->clear();
+    m_microphone->addItem(QStringLiteral("Disabled"), QString());
+    m_microphone->addItem(QStringLiteral("System default (/dev/dsp)"), QStringLiteral("/dev/dsp"));
     for (const SoundDevice &d : soundDevices()) {
-        if (!d.play)
-            continue;
         // Long names (a USB headset's vendor string) are cut short so the
         // box stays the width of the others; the whole name is its tooltip.
         const QString full = QStringLiteral("pcm%1: %2%3").arg(d.unit).arg(d.name, d.isDefault ? QStringLiteral(" (default)")
                                                                                                : QString());
         const QString shown = full.size() > 40 ? full.left(37).trimmed() + QStringLiteral("...") : full;
-        m_audio->addItem(shown, d.node());
-        m_audio->setItemData(m_audio->count() - 1, full, Qt::ToolTipRole);
+        auto addDevice = [&](Combo *combo) {
+            combo->addItem(shown, d.node());
+            combo->setItemData(combo->count() - 1, full, Qt::ToolTipRole);
+        };
+        if (d.play) addDevice(m_audio);
+        if (d.record) addDevice(m_microphone);
     }
+    selectValue(m_microphone, get(kMicrophone), QStringLiteral("%1 (not found)").arg(get(kMicrophone)));
     selectValue(m_audio, get(kAudio), QStringLiteral("%1 (not found)").arg(get(kAudio)));
     m_filling = false;
 }

@@ -12,6 +12,7 @@
 // the query elided).
 
 #include "jni_world.h"
+#include "oss_device.h"
 
 #include <sys/statvfs.h>
 #include <sys/stat.h>
@@ -686,10 +687,10 @@ void register_preferences_and_permissions(ENV* env) {
         auto c = env->GetClass(name);
         c->HookInstanceFunction(env, "getSharedPreferences",
                                 [](ENV*, Object*, std::shared_ptr<String> file, jint) { return preferences(file); });
-        // Every permission is granted here; the audio module is what keeps
-        // the microphone honest.
-        c->HookInstanceFunction(env, "checkSelfPermission",
-                                [](ENV*, Object*, std::shared_ptr<String>) -> jint { return 0; });
+        c->HookInstanceFunction(env, "checkSelfPermission", [](ENV*, Object*, std::shared_ptr<String> name) -> jint {
+            if (text_of(name) == "android.permission.RECORD_AUDIO" && audio::microphone_path().empty()) return -1;
+            return 0;
+        });
         expect(c, Member::Method, "getSharedPreferences",
                "(Ljava/lang/String;I)Landroid/content/SharedPreferences;");
     }

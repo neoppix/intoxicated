@@ -196,6 +196,16 @@ std::string device_path() {
     return kDefaultNode;
 }
 
+std::string microphone_path() {
+    const char* value = getenv("INTOXICATED_MICROPHONE");
+    if (!value) return {};
+    const std::string path(value);
+    const std::string prefix(kDefaultNode);
+    if (path.compare(0, prefix.size(), prefix) != 0 ||
+        path.find_first_not_of("0123456789", prefix.size()) != std::string::npos) return {};
+    return path;
+}
+
 std::string describe_device(const std::string& path) {
     const int unit = unit_of(path);
     const char* env = getenv("INTOXICATED_AUDIO_DEVICE");

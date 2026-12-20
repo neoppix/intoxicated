@@ -1347,6 +1347,16 @@ static void check_platform(JNIEnv* env) {
     jclass app = env->FindClass("android/app/Application");
     CHECK(a1 && a2 && env->IsSameObject(a1, a2));
     CHECK(a1 && env->IsSameObject(env->GetObjectClass(a1), app));
+    jmethodID permission = env->GetMethodID(app, "checkSelfPermission", "(Ljava/lang/String;)I");
+    auto mic = env->NewStringUTF("android.permission.RECORD_AUDIO");
+    unsetenv("INTOXICATED_MICROPHONE");
+    CHECK(env->CallIntMethod(a1, permission, mic) == -1);
+    setenv("INTOXICATED_MICROPHONE", "/dev/dsp5", 1);
+    CHECK(env->CallIntMethod(a1, permission, mic) == 0);
+    setenv("INTOXICATED_MICROPHONE", "/dev/dsp/../other", 1);
+    CHECK(env->CallIntMethod(a1, permission, mic) == -1);
+    CHECK(env->CallIntMethod(a1, permission, env->NewStringUTF("android.permission.INTERNET")) == 0);
+    unsetenv("INTOXICATED_MICROPHONE");
     jmethodID process_name = env->GetMethodID(app, "getProcessName", "()Ljava/lang/String;");
     CHECK_EQ_STR(text_of(env, static_cast<jstring>(env->CallObjectMethod(a1, process_name))), "com.roblox.client");
 

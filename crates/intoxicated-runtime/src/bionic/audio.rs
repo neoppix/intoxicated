@@ -39,6 +39,7 @@ extern "C" {
     fn intoxicated_opensl_symbols(count: *mut usize) -> *const Symbol;
     fn intoxicated_aaudio_symbols(count: *mut usize) -> *const Symbol;
     fn intoxicated_audio_announce();
+    fn intoxicated_microphone_enabled() -> std::ffi::c_int;
 }
 
 /// The `libOpenSLES.so` names, for the override table.
@@ -55,6 +56,12 @@ pub fn aaudio_overrides() -> Vec<(&'static str, *mut c_void)> {
     // SAFETY: returns a static table and writes its length.
     let table = unsafe { intoxicated_aaudio_symbols(&mut count) };
     collect(table, count)
+}
+
+/// Use the same opt-in check as Android permissions and OSS capture.
+pub fn microphone_enabled() -> bool {
+    // SAFETY: reads the launch setting without opening a device.
+    unsafe { intoxicated_microphone_enabled() != 0 }
 }
 
 /// Prints the output node, its /dev/sndstat description and the probe result,
@@ -570,6 +577,28 @@ mod tests {
             // Callback-driven capture is not a shape the engine uses.
             let (r, _) = open(&api, 1, 0, true);
             assert_eq!(r, ERR_UNIMPLEMENTED);
+        }
+    }
+
+    #[test]
+    fn disabled_microphone_refuses_start() {
+        // A fresh process has no test sink and no inherited microphone.
+        if std::env::var_os("INTOXICATED_TEST_MIC_DISABLED").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "bionic::audio::tests::disabled_microphone_refuses_start"])
+                .env_remove("INTOXICATED_MICROPHONE")
+                .env("INTOXICATED_TEST_MIC_DISABLED", "1")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(!microphone_enabled());
+        let api = api();
+        let (r, s) = open(&api, 1, 0, false);
+        assert_eq!(r, OK);
+        unsafe {
+            assert_eq!((api.start)(s), -889); // AAUDIO_ERROR_UNAVAILABLE
+            assert_eq!((api.close)(s), OK);
         }
     }
 

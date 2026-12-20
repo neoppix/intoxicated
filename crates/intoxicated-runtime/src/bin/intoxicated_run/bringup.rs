@@ -368,6 +368,19 @@ pub fn run(lib: linker::Library, opt: &Options, asset_root: &str, data_root: &Pa
         }
     }
 
+    // WebRtcLoader.initialize(String) is the native overload in the APK.
+    // INFERRED: use the profile cache as its working directory. Returning
+    // from the loader does not establish a voice connection.
+    if intoxicated_runtime::bionic::microphone_enabled() {
+        call_strings(
+            lib,
+            "Java_com_roblox_universalapp_webrtc_WebRtcLoader_initialize",
+            "com/roblox/universalapp/webrtc/WebRtcLoader",
+            &[&text(&dirs.cache)],
+            " (WebRTC)",
+        );
+    }
+
     // The session: a marker cookie set and read straight
     // back at four
     // points of the bring-up was in the engine only after the bridge.

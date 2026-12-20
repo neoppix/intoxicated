@@ -512,7 +512,7 @@ aaudio_result_t open_input_stream(const Builder& b, Stream** out) {
     s->burst = kInputBurst;
     s->capacity = kInputCapacity;
     s->id = g_next_id.fetch_add(1);
-    s->path = device_path();
+    s->path = microphone_path();
     *out = s;
     return kOk;
 }
@@ -526,6 +526,10 @@ aaudio_result_t input_open_device(Stream* s) {
     }
     Negotiated n;
     std::string why;
+    if (s->path.empty()) {
+        fprintf(stderr, "[audio] microphone disabled in Client settings\n");
+        return kErrUnavailable;
+    }
     if (!open_input(s->path, kInputChannels, kInputRate, &n, &why)) {
         fprintf(stderr, "[audio] stream %d: capture open failed: %s\n", s->id, why.c_str());
         return kErrUnavailable;
@@ -842,6 +846,10 @@ const SymbolEntry kSymbols[] = {
 } // namespace
 
 extern "C" {
+
+int intoxicated_microphone_enabled() {
+    return !intoxicated::audio::microphone_path().empty();
+}
 
 /// The libaaudio.so table the runtime registers as a virtual library.
 const SymbolEntry* intoxicated_aaudio_symbols(size_t* count) {
