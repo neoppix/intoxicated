@@ -101,6 +101,7 @@ fn lock_switches() -> &'static LockSwitches {
 
 /// Mouse state the AGDK events are built from.
 struct InputState {
+    next_key_check_ms: i64,
     /// Android button bits held, as far as this window knows.
     buttons: i32,
     /// When the current gesture's first button went down, on [`Self::clock`].
@@ -467,6 +468,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static HostWindow,
         geometry: SurfaceGeometry::new(place.width, place.height),
         origin: (place.x, place.y),
         input: Mutex::new(InputState {
+            next_key_check_ms: 0,
             buttons: 0,
             down_time_ms: 0,
             clock: Instant::now(),
@@ -1227,7 +1229,7 @@ impl HostWindow {
                 &mut wy, &mut mask,
             ) != 0
         };
-        let keys_up = keys_released_elsewhere(&super::input::held_keys(), &keymap);
+        let keys_up = keys_released_elsewhere(&super::input::server_keys(), &keymap);
         let (buttons, (x, y)) = {
             let state = self.input.lock().unwrap_or_else(|e| e.into_inner());
             (state.buttons, state.last_pos)
@@ -1278,10 +1280,10 @@ impl HostWindow {
             )
         };
         let bytes = &bytes[..(n.max(0) as usize).min(bytes.len())];
-        let (keycode, state, time) = {
+        let (keycode, state, time, from_server) = {
             // SAFETY: as above.
             let ev = unsafe { &*(buf.as_ptr() as *const XInputEvent) };
-            (ev.detail, ev.state, ev.time)
+            (ev.detail, ev.state, ev.time, ev.send_event == 0)
         };
         // Keycode 0 is the input method handing back a composed result: text,
         // and never a key.
@@ -1317,6 +1319,7 @@ impl HostWindow {
             super::input::host_key(
                 handle,
                 &super::input::HostKey {
+                    from_server,
                     down,
                     x_keycode: keycode,
                     state,
@@ -1358,7 +1361,41 @@ impl HostWindow {
         super::input::host_text(handle, which, keysym as u64, meta, &typed);
     }
 
-    /// Drain and deliver whatever X has queued, without ever blocking.
+    // INFERRED: a missed release without a focus change can leave movement
+    // held. Check even on an idle pump, when no more events may arrive.
+    fn recover_key_releases(&self, handle: i64) {
+        let now = {
+            let mut state = self.input.lock().unwrap_or_else(|e| e.into_inner());
+            let now = state.clock.elapsed().as_millis() as i64;
+            if now < state.next_key_check_ms {
+                return;
+            }
+            state.next_key_check_ms = now + 100;
+            now
+        };
+        let held = super::input::server_keys();
+        if held.is_empty() {
+            return;
+        }
+        let mut keymap = [0u8; 32];
+        // SAFETY: the display is live and XQueryKeymap writes 32 bytes.
+        let ok = unsafe { (self.xlib.query_keymap)(self.display, keymap.as_mut_ptr().cast()) };
+        // The round trip can queue a real release. Let it carry its own
+        // timestamp and modifiers through the normal dispatch path.
+        if ok == 0 || self.input_backlog() {
+            return;
+        }
+        let up = keys_released_elsewhere(&held, &keymap);
+        if !up.is_empty() {
+            let codes: Vec<_> = up.iter().map(|&(_, x)| x).collect();
+            if super::input::trace_text() {
+                eprintln!("[input] X11 recovered missing releases for {codes:?}");
+            }
+            super::input::release_keys(handle, &codes, now);
+        }
+    }
+
+    /// Drain and deliver whatever X has queued.
     pub fn pump_input_events(&self, handle: i64) {
         self.sync_pointer_lock();
         if super::input::keyboard_report_enabled() {
@@ -1379,6 +1416,7 @@ impl HostWindow {
         // SAFETY: `self.display` is open.
         let buffered = unsafe { (self.xlib.events_queued)(self.display, 0) };
         if ready <= 0 && buffered <= 0 {
+            self.recover_key_releases(handle);
             return;
         }
 
@@ -1406,6 +1444,7 @@ impl HostWindow {
         }
         super::input::clear_input_origin();
         self.flush_locked_motion(handle);
+        self.recover_key_releases(handle);
         self.sync_pointer_lock();
     }
 

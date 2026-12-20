@@ -33,7 +33,7 @@ fn keys(c: &mut Core) -> Vec<(bool, i32, i32)> {
 }
 
 fn key(down: bool, x_keycode: u32, keysym0: u64, state: u32) -> HostKey {
-    HostKey { down, x_keycode, state, keysym0, unicode: 0, time: 10 }
+    HostKey { from_server: true, down, x_keycode, state, keysym0, unicode: 0, time: 10 }
 }
 
 // ------------------------------------------------------------------ ordering

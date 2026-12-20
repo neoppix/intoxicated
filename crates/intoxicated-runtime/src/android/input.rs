@@ -314,6 +314,7 @@ struct PendingContext {
 /// withheld it), by physical code.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct HeldKey {
+    from_server: bool,
     evdev: i32,
     /// The Android keycode the AGDK press carried, 0 when none was sent.
     akey: i32,
@@ -328,6 +329,8 @@ struct HeldKey {
 /// One X `KeyPress` or `KeyRelease`, as `x11_window.rs` read it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HostKey {
+    /// Only server events have corresponding bits in XQueryKeymap.
+    pub from_server: bool,
     pub down: bool,
     /// The X keycode, which is the physical key. Below 8 is not a key (the
     /// input method puts composed text back as keycode 0).
@@ -1105,7 +1108,7 @@ impl Core {
             } else {
                 self.flush_motion();
             }
-            self.keys.push(HeldKey { evdev, akey, forwarded, agdk: self.cfg.agdk_key, down_time: k.time });
+            self.keys.push(HeldKey { from_server: k.from_server, evdev, akey, forwarded, agdk: self.cfg.agdk_key, down_time: k.time });
         } else {
             match self.keys.iter().position(|h| h.evdev == evdev) {
                 Some(i) => {
@@ -1152,7 +1155,7 @@ impl Core {
             }
             match self.keys.iter_mut().find(|h| h.evdev == evdev) {
                 Some(h) => h.forwarded |= forwarded,
-                None => self.keys.push(HeldKey { evdev, akey: 0, forwarded, agdk: false, down_time: 0 }),
+                None => self.keys.push(HeldKey { from_server: false, evdev, akey: 0, forwarded, agdk: false, down_time: 0 }),
             }
         } else {
             match self.keys.iter().position(|h| h.evdev == evdev) {
@@ -1191,6 +1194,10 @@ impl Core {
     /// The held keys as (Android keycode, X keycode).
     pub(crate) fn held_keys(&self) -> Vec<(i32, i32)> {
         self.keys.iter().map(|h| (h.akey, h.evdev + 8)).collect()
+    }
+
+    pub(super) fn server_keys(&self) -> Vec<(i32, i32)> {
+        self.keys.iter().filter(|h| h.from_server).map(|h| (h.akey, h.evdev + 8)).collect()
     }
 
     // ---- text
@@ -1737,6 +1744,11 @@ pub fn release_keys(handle: i64, x_keycodes: &[i32], time: i64) {
 /// The held keys as (Android keycode, X keycode).
 pub fn held_keys() -> Vec<(i32, i32)> {
     with_core(None, |c| c.held_keys())
+}
+
+/// Exclude devctl and macro presses, which never reach the X server.
+pub(super) fn server_keys() -> Vec<(i32, i32)> {
+    with_core(None, |c| c.server_keys())
 }
 
 // ---- focus

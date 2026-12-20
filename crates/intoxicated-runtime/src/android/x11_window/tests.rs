@@ -101,6 +101,30 @@ fn a_focus_loss_releases_each_held_button_and_nothing_else() {
 }
 
 #[test]
+fn missing_w_release_during_a_turn_keeps_d_and_local_keys_held() {
+    use super::super::input::{Call, Config, Core, HostKey};
+    let mut core = Core::new(Config {
+        agdk_mouse: false, agdk_key: false, pass_key: true, keys_while_typing: false, wheel_scale: 1.0,
+    });
+    for (x_keycode, from_server) in [(25, true), (40, true), (39, false)] {
+        core.host_key(&HostKey {
+            from_server, down: true, x_keycode, state: 0, keysym0: 0, unicode: 0, time: 1,
+        }, false);
+    }
+    core.plain_key(true, 30, 0, false);
+    core.take_calls();
+    let mut keymap = [0u8; 32];
+    keymap[40 / 8] = 1;
+    let up = keys_released_elsewhere(&core.server_keys(), &keymap);
+    let codes: Vec<_> = up.iter().map(|&(_, x)| x).collect();
+    core.release_x_keycodes(&codes, 101);
+    let calls: Vec<_> = core.take_calls().into_iter().map(|e| e.call).collect();
+    assert_eq!(calls, vec![Call::Key { down: false, code: 17, meta: 0 }]);
+    assert!(keys_released_elsewhere(&core.server_keys(), &keymap).is_empty());
+    assert_eq!(core.held_keys().len(), 3);
+}
+
+#[test]
 fn a_grab_that_swallowed_a_release_is_reconciled_against_the_server() {
     const BUTTON1: c_uint = 1 << 8;
     const BUTTON3: c_uint = 1 << 10;
@@ -189,7 +213,7 @@ fn a_focus_loss_holding_w_and_the_right_button_releases_both() {
         keys_while_typing: false,
         wheel_scale: 1.0,
     });
-    core.host_key(&HostKey { down: true, x_keycode: 25, state: 0, keysym0: 0x77, unicode: 'w' as i32, time: 1 }, false);
+    core.host_key(&HostKey { from_server: true, down: true, x_keycode: 25, state: 0, keysym0: 0x77, unicode: 'w' as i32, time: 1 }, false);
     let pressed = ButtonStep::new(0, BUTTON_SECONDARY, true).unwrap();
     core.button(&pressed.agdk_actions(), 300.0, 200.0, true, BUTTON_SECONDARY, 2, 2);
     core.take_calls();
