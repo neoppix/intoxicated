@@ -273,6 +273,8 @@ const FLAG_FULL_RATE: u32 = 1 << 15;
 /// The reflections keep a history per pixel (`ssr.comp` RTEMPORAL), and
 /// their rays move around their blocks from frame to frame.
 const FLAG_TEMPORAL: u32 = 1 << 16;
+/// Keep checking the receiving material beyond the normal smoothing range.
+const FLAG_TERRAIN: u32 = 1 << 17;
 /// The reflections' blocks, pixels a side: `INTOXICATED_RT_BLOCK` 1 or 2
 /// (2 unless set).
 pub const BLOCK_ENV: &str = "INTOXICATED_RT_BLOCK";
@@ -1594,6 +1596,9 @@ pub(crate) fn record(
     stamp(1);
     (f.cmd_bind_descriptor_sets)(cmd, BIND_POINT_COMPUTE, g.trace_layout, 0, 3, all_sets.as_ptr(), 0, std::ptr::null());
     let mut tp = *params;
+    if draws.iter().any(|d| d[1] & capture::MODE_TERRAIN == capture::MODE_TERRAIN) {
+        tp.flags |= FLAG_TERRAIN;
+    }
     if !env_on() {
         tp.flags |= FLAG_NO_ENV;
     }

@@ -901,9 +901,22 @@ vec3 rt_normal(vec3 P, vec3 N) {
     g_own_found = true;
     g_own_motion = vec4(0.0);
     float dist = length(P) * g_near;
-    // Further away a triangle covers a few pixels and the evened-out normal
-    // is as good, for no ray.
+    // Beyond the smooth-normal range the material still decides whether
+    // the surface reflects. INFERRED: dropping terrain here made a visible
+    // ring on sand. Only trace a short segment around the visible surface.
     if (dist > NORMAL_REACH) {
+#ifndef GI
+        if (g_fit && (pc.flags & 131072u) != 0u) {
+            vec3 dir = normalize(world_dir(P));
+            uint hit;
+            vec2 bary;
+            float radius = 0.015 * dist;
+            vec3 origin = cam_pos.xyz + dir * (dist - radius);
+            if (trace_ray(origin, dir, 0.0, 2.0 * radius, hit, bary) > 0.0) {
+                g_own_mode = floatBitsToUint(tris[TRI_VEC4 * hit + 4u].z) >> 30;
+            }
+        }
+#endif
         return N;
     }
     vec3 D = normalize(world_dir(P));
