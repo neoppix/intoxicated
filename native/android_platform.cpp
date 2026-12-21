@@ -34,6 +34,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "jni_values.h"
@@ -54,6 +55,7 @@ constexpr const char* kNetworkUtils = "com/roblox/engine/jni/util/NetworkUtils";
 constexpr const char* kAppRtcDeviceWrapper = "com/roblox/audio/AppRtcDeviceWrapper";
 constexpr const char* kConnection = "com/roblox/engine/jni/memstorage/Connection";
 constexpr const char* kBuildInfo = "org/webrtc/voiceengine/BuildInfo";
+constexpr const char* kWebRtcAudioManager = "org/webrtc/voiceengine/WebRtcAudioManager";
 constexpr const char* kWebRtcAudioTrack = "org/webrtc/voiceengine/WebRtcAudioTrack";
 
 /// The Android package name, which is what `Application.getProcessName`
@@ -138,6 +140,43 @@ class Connection final : public Object {};
 /// profile, so `INTOXICATED_DEVICE_PROFILE` decides them; a null field is "".
 class BuildInfo final : public Object {};
 
+// WebRTC retains the constructor result as a global reference. The native
+// handle is borrowed only for the synchronous parameter callback. AAudio
+// owns the streams and applies the microphone permission and mute gates.
+class WebRtcAudioManager final : public Object {
+    using Cache = void (*)(JNIEnv*, jobject, jint, jint, jint, jboolean, jboolean, jboolean,
+                           jboolean, jboolean, jboolean, jboolean, jint, jint, jlong);
+    bool configured = false;
+
+public:
+    static std::shared_ptr<WebRtcAudioManager> create(ENV* env, Class* cls, jlong handle) {
+        auto manager = java::make<WebRtcAudioManager>(env);
+        Cache cache = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(cls->mtx);
+            for (const auto& method : cls->methods) {
+                if (method->native && method->name == "nativeCacheAudioParameters" &&
+                    method->signature == "(IIIZZZZZZZIIJ)V") {
+                    cache = reinterpret_cast<Cache>(method->native);
+                    break;
+                }
+            }
+        }
+        if (cache && handle) {
+            java::LocalFrame frame(env, 4);
+            // INFERRED for live voice. Request stereo playback and mono
+            // capture. No Android hardware effects or low-latency guarantees.
+            cache(env->GetJNIEnv(), java::to_jni(env, manager), 48000, 2, 1,
+                  JNI_FALSE, JNI_FALSE, JNI_FALSE, JNI_FALSE, JNI_FALSE, JNI_FALSE, JNI_TRUE,
+                  audio::output_fragment_plan(48000).frames, 480, handle);
+            manager->configured = true;
+        }
+        return manager;
+    }
+
+    static jboolean init(ENV*, WebRtcAudioManager* self) { return self->configured ? JNI_TRUE : JNI_FALSE; }
+};
+
 /// WebRTC's `WebRtcAudioTrack`: the class exists, nothing on it is answered.
 class WebRtcAudioTrack final : public Object {};
 
@@ -201,6 +240,12 @@ void register_webrtc(ENV* env) {
     BUILD_INFO("getBuildRelease", build_release);
     BUILD_INFO("getSdkVersion", sdk_version);
 #undef BUILD_INFO
+
+    env->GetClass<WebRtcAudioManager>(kWebRtcAudioManager);
+    auto manager = env->GetClass(kWebRtcAudioManager);
+    manager->Hook(env, "<init>", &WebRtcAudioManager::create);
+    manager->HookInstanceFunction(env, "init", &WebRtcAudioManager::init);
+    manager->HookInstanceFunction(env, "dispose", [](ENV*, Object*) {});
 
     env->GetClass<WebRtcAudioTrack>(kWebRtcAudioTrack);
 }

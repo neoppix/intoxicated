@@ -1319,6 +1319,18 @@ static void bind_reply(JNIEnv* env, jclass, jstring, jstring, jobject handler) {
     env->CallVoidMethod(handler, run, env->NewStringUTF("{}"), env->NewStringUTF("request-1"));
 }
 
+static jlong cached_audio_handle;
+
+static void cache_audio(JNIEnv* env, jobject receiver, jint rate, jint out, jint in,
+                        jboolean aec, jboolean agc, jboolean ns, jboolean low_out, jboolean low_in,
+                        jboolean pro, jboolean aaudio, jint output_frames, jint input_frames, jlong handle) {
+    CHECK(env->IsInstanceOf(receiver, env->FindClass("org/webrtc/voiceengine/WebRtcAudioManager")));
+    CHECK(rate == 48000 && out == 2 && in == 1);
+    CHECK(!aec && !agc && !ns && !low_out && !low_in && !pro && aaudio);
+    CHECK(output_frames > 0 && input_frames == 480);
+    cached_audio_handle = handle;
+}
+
 static void check_platform(JNIEnv* env) {
     CHECK(intoxicated_messagebus_async(reinterpret_cast<void*>(&bind_reply), reinterpret_cast<void*>(&publish_reply),
                                       reinterpret_cast<void*>(&resolve_reply), "PermissionsProtocol",
@@ -1400,6 +1412,29 @@ static void check_platform(JNIEnv* env) {
     const std::string ips = static_string(env, "com/roblox/engine/jni/util/NetworkUtils", "getPublicIPv4Addresseses");
     CHECK_EQ_STR(ips, expected_ipv4());
     CHECK(!contains(ips, "127.0.0.1"));
+
+    jclass manager = env->FindClass("org/webrtc/voiceengine/WebRtcAudioManager");
+    JNINativeMethod cache = {"nativeCacheAudioParameters",
+                             "(IIIZZZZZZZIIJ)V", reinterpret_cast<void*>(&cache_audio)};
+    CHECK(env->RegisterNatives(manager, &cache, 1) == JNI_OK);
+    constexpr jlong handle = 0x123456789LL;
+    auto ctor = env->GetMethodID(manager, "<init>", "(J)V");
+    jobject local = env->NewObject(manager, ctor, handle);
+    CHECK(local != nullptr);
+    CHECK(cached_audio_handle == handle);
+    if (local) {
+        jobject global = env->NewGlobalRef(local);
+        env->DeleteLocalRef(local);
+        CHECK(global != nullptr);
+        CHECK(env->CallBooleanMethod(global, env->GetMethodID(manager, "init", "()Z")) == JNI_TRUE);
+        env->CallVoidMethod(global, env->GetMethodID(manager, "dispose", "()V"));
+        env->DeleteGlobalRef(global);
+    }
+    env->UnregisterNatives(manager);
+    jobject missing = env->NewObject(manager, ctor, handle);
+    CHECK(missing != nullptr);
+    CHECK(env->CallBooleanMethod(missing, env->GetMethodID(manager, "init", "()Z")) == JNI_FALSE);
+    env->DeleteLocalRef(missing);
 
     jclass wrapper = env->FindClass("com/roblox/audio/AppRtcDeviceWrapper");
     auto device = intoxicated::java::instance_of(intoxicated::process_env(), wrapper);
