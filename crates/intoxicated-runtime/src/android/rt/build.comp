@@ -268,8 +268,13 @@ const float FIT_MIN_WORLD = 16.0;
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    uint vertices = 3u * pc.current;
-    uint step_ = max(1u, vertices / FIT_SAMPLES);
+    // Sample complete triangles across the capture. A rounded-down vertex
+    // stride missed the tail and, at multiples of three, always picked the
+    // same corner. Both can leave FIT using an old camera through a turn.
+    // Split the product to keep the indices in 32 bits.
+    uint samples = min(pc.current, FIT_SAMPLES / 3u);
+    uint stride = pc.current / max(samples, 1u);
+    uint remainder = pc.current % max(samples, 1u);
     float a[RED];
     for (int i = 0; i < RED; ++i) {
         a[i] = 0.0;
@@ -277,8 +282,10 @@ void main() {
     // The fallback's origin: the camera the last good fit found.
     vec3 o = cam_pos.xyz;
     bool have_last = last_cam.w > 0.0;
-    for (uint k = t; k < FIT_SAMPLES && k * step_ < vertices; k += FIT_THREADS) {
-        uint v = k * step_;
+    for (uint k = t; k < 3u * samples; k += FIT_THREADS) {
+        uint i = k / 3u;
+        uint triangle = i * stride + (i * remainder + samples / 2u) / samples;
+        uint v = 3u * triangle + k % 3u;
         vec4 c = xfb[VERTEX_VEC4 * v];
         vec3 V = xfb[VERTEX_VEC4 * v + 2u].xyz;
         vec4 W4 = xfb[VERTEX_VEC4 * v + 3u];
