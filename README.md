@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="packaging/branding/intoxicated-logo.png" alt="Intoxicated" width="200">
+  <img src="packaging/branding/intoxicated-christmas.png" alt="Intoxicated wearing a Santa hat" width="200">
 </p>
 
 <h1 align="center">Intoxicated</h1>
