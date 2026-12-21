@@ -5,14 +5,10 @@
 //! registered there) and which owns the X11 connection. X11, the clipboard
 //! and every engine input native are only ever called from here.
 //!
-//! **One iteration, in order:** the stop check; the health line every 30 s;
-//! stall tracking; the join watchdog; host input (the window drains
-//! everything Xlib has, then devctl's queue, then the idle keepalive); one
-//! wait on this thread's looper, which is what runs AGDK's main-work callback
-//! and what lets X11 traffic, a devctl command or a signal end the wait early;
-//! then the housekeeping that must run on this thread whether or not the
-//! window is focused: the cookie jar, the engine log, the deep link, the
-//! clipboard and the battery report.
+//! After the stop check, drain input before health reporting and housekeeping.
+//! Cookie saves and engine log reads can touch disk. Check for buffered X
+//! events and due macros after that work, just before waiting. The wait runs
+//! AGDK callbacks and ends early on X11 traffic, devctl commands or signals.
 //!
 //! **The wait** is 50 ms while the display connection is registered on the
 //! looper, 8 ms when it is not, and 0 while Xlib still holds events it read
@@ -177,7 +173,7 @@ pub(crate) trait Host {
     fn input(&mut self, handle: i64);
     /// Whether Xlib holds events the socket cannot show.
     fn input_backlog(&self) -> bool;
-    /// The per-iteration work after the wait.
+    /// The per-iteration work after input.
     fn housekeeping(&mut self);
     /// The final cookie save, before the engine's shutdown descent.
     fn save_cookies(&mut self);
@@ -442,14 +438,15 @@ pub(crate) fn run(host: &mut dyn Host, duration: Duration, handle: Option<i64>) 
         if deadline.is_some_and(|d| now >= d) {
             break;
         }
-        monitor.tick(host, now);
-
+        // INFERRED: keeping file I/O out of the wake-to-input path may
+        // help gameplay during bursts. GPU presentation is independent.
         if let Some(h) = handle {
             host.input(h);
         }
+        monitor.tick(host, now);
+        host.housekeeping();
         let timeout = if host.input_backlog() { 0 } else { crate::macros::wait_ms(wait_ms) };
         wait(looper, timeout);
-        host.housekeeping();
     }
 
     // Nothing drains the display any more; left registered, X11 traffic

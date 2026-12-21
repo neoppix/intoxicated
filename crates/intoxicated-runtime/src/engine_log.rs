@@ -20,7 +20,7 @@
 //! Roblox user id; it is parsed (a join without one is not a join) and never
 //! printed.
 //!
-//! Polling never blocks and never fails: a missing directory or file is
+//! Log reads are best effort: a missing directory or file is
 //! nothing to report. The directory is rescanned at most once a second; in
 //! between, only what was appended is read. A new newest file is followed from
 //! its start, because a session's first lines belong to that session. A file
@@ -133,11 +133,12 @@ pub struct Follower {
     offset: u64,
     partial: Vec<u8>,
     last_scan: Option<Instant>,
+    last_poll: Option<Instant>,
 }
 
 impl Follower {
     pub const fn new() -> Follower {
-        Follower { dir: None, file: None, offset: 0, partial: Vec::new(), last_scan: None }
+        Follower { dir: None, file: None, offset: 0, partial: Vec::new(), last_scan: None, last_poll: None }
     }
 
     /// Follow the logs in `dir` from now on.
@@ -158,6 +159,17 @@ impl Follower {
 
     /// Whatever events were appended since the last call.
     pub fn poll(&mut self, now: Instant) -> Vec<Event> {
+        // A high-rate mouse can wake the pump thousands of times a second.
+        // A held link still needs a fresh join count on every tick.
+        const INTERVAL: Duration = Duration::from_millis(16);
+        if self.last_poll.is_some_and(|t| now.duration_since(t) < INTERVAL) && !crate::deeplink::launch_pending() {
+            return Vec::new();
+        }
+        self.last_poll = Some(now);
+        self.read_updates(now)
+    }
+
+    fn read_updates(&mut self, now: Instant) -> Vec<Event> {
         let Some(dir) = self.dir.clone() else { return Vec::new() };
         if self.last_scan.map_or(true, |t| now.duration_since(t) >= RESCAN) {
             self.last_scan = Some(now);
@@ -337,45 +349,63 @@ mod tests {
     }
 
     #[test]
+    fn input_bursts_do_not_poll_the_log_on_every_wake() {
+        let dir = std::env::temp_dir().join(format!("intox-burst-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("player.log");
+        std::fs::write(&log, "").unwrap();
+        let mut f = Follower::new();
+        f.watch(dir.clone());
+        let start = Instant::now();
+        assert!(f.poll(start).is_empty());
+        std::fs::write(&log, format!("{}\n", joining())).unwrap();
+        for ms in 1..16 {
+            assert!(f.poll(start + Duration::from_millis(ms)).is_empty());
+        }
+        assert_eq!(f.poll(start + Duration::from_millis(16)).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn the_follower_reads_appends_partial_lines_and_newer_files() {
         let dir = std::env::temp_dir().join(format!("intox-enginelog-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut f = Follower::new();
         let t0 = Instant::now();
         f.watch(dir.clone());
-        assert!(f.poll(t0).is_empty(), "no directory is nothing to report");
+        assert!(f.read_updates(t0).is_empty(), "no directory is nothing to report");
         std::fs::create_dir_all(&dir).unwrap();
 
         let first = dir.join("2.748.0.1527_20261122T170000Z_Player_a1b2c_last.log");
         std::fs::write(&first, format!("{}\nunrelated\n", joining())).unwrap();
         // Not rescanned within a second of the last scan.
-        assert!(f.poll(t0 + Duration::from_millis(10)).is_empty());
-        assert_eq!(f.poll(t0 + RESCAN).len(), 1, "a new file is read from its start");
+        assert!(f.read_updates(t0 + Duration::from_millis(10)).is_empty());
+        assert_eq!(f.read_updates(t0 + RESCAN).len(), 1, "a new file is read from its start");
 
         // Half a line, then the rest.
         let mut out = std::fs::OpenOptions::new().append(true).open(&first).unwrap();
         let s = joined();
         let (a, b) = s.split_at(40);
         write!(out, "{a}").unwrap();
-        assert!(f.poll(t0 + RESCAN).is_empty());
+        assert!(f.read_updates(t0 + RESCAN).is_empty());
         writeln!(out, "{b}").unwrap();
         writeln!(out, "{}", server()).unwrap();
-        let events = f.poll(t0 + RESCAN);
+        let events = f.read_updates(t0 + RESCAN);
         assert!(matches!(events[0], Event::Joined { .. }));
         assert!(matches!(events[1], Event::Server { .. }));
-        assert!(f.poll(t0 + RESCAN).is_empty(), "nothing is reported twice");
+        assert!(f.read_updates(t0 + RESCAN).is_empty(), "nothing is reported twice");
 
         // A newer file is switched to.
         let second = dir.join("2.748.0.1527_20261122T180000Z_Player_d4e5f_last.log");
         std::fs::write(&second, format!("{PREFIX}[FLog::SingleSurfaceApp] leaveUGCGameInternal\n")).unwrap();
         let later = std::time::SystemTime::now() + Duration::from_secs(5);
         std::fs::File::options().write(true).open(&second).unwrap().set_modified(later).unwrap();
-        assert_eq!(f.poll(t0 + RESCAN * 2), vec![Event::Left]);
+        assert_eq!(f.read_updates(t0 + RESCAN * 2), vec![Event::Left]);
 
         // A file that got shorter is read again from the start.
         std::fs::write(&second, "[FLog::SingleSurfaceApp] leaveUGCGameInternal\n").unwrap();
         std::fs::File::options().write(true).open(&second).unwrap().set_modified(later).unwrap();
-        assert_eq!(f.poll(t0 + RESCAN * 2), vec![Event::Left]);
+        assert_eq!(f.read_updates(t0 + RESCAN * 2), vec![Event::Left]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

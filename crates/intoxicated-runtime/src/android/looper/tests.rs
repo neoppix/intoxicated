@@ -613,6 +613,7 @@ struct Fake {
     /// Print markers and hold the first teardown step, for the signal test.
     noisy: bool,
     iterations: u64,
+    input_pending: Cell<bool>,
 }
 
 impl Host for Fake {
@@ -632,13 +633,18 @@ impl Host for Fake {
         None
     }
     fn arm_clipboard(&mut self) {}
-    fn input(&mut self, _handle: i64) {}
+    fn input(&mut self, _handle: i64) {
+        self.input_pending.set(false);
+    }
     fn input_backlog(&self) -> bool {
+        // Model input arriving as the pump enters its wait.
+        self.input_pending.set(true);
         false
     }
     fn housekeeping(&mut self) {
+        assert!(!self.input_pending.get(), "input must run first after a wake");
         self.iterations += 1;
-        if self.noisy && self.iterations == 1 {
+        if self.noisy && self.iterations == 2 {
             println!("CHILD-PUMPING");
         }
     }

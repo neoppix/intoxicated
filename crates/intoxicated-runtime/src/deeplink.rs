@@ -966,6 +966,11 @@ fn release_held() {
     take_launches();
 }
 
+/// A pending launch needs the latest join count before deciding to publish.
+pub(crate) fn launch_pending() -> bool {
+    WORK.load(Ordering::Acquire) & HELD_BIT != 0
+}
+
 /// One looper tick: devctl's bus verbs, then the held link.
 pub fn tick() {
     let work = WORK.load(Ordering::Acquire);
