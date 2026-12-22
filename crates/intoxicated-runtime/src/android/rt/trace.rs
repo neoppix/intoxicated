@@ -175,9 +175,18 @@ const BLOCK_BYTES: u64 = 16;
 /// The blocks buffer has room for at least this extent's.
 const ROOM_FOR: [u32; 2] = [3840, 2160];
 
-/// The 2 by 2 blocks of an extent.
+// Match half_size() in ssr.comp, including partial edge blocks.
+fn grid_count(extent: [u32; 2], scale: u32) -> u64 {
+    extent[0].div_ceil(scale) as u64 * extent[1].div_ceil(scale) as u64
+}
+
+fn reflection_capacity(extent: [u32; 2], scale: u32) -> u64 {
+    grid_count([extent[0].max(ROOM_FOR[0]), extent[1].max(ROOM_FOR[1])], scale)
+}
+
+/// GI uses at least two pixels per side, even with full-rate reflections.
 pub(crate) fn blocks_of(extent: [u32; 2]) -> u64 {
-    extent[0].div_ceil(2) as u64 * extent[1].div_ceil(2) as u64
+    grid_count(extent, 2)
 }
 
 /// Keys one local sort dispatch handles.
@@ -858,6 +867,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
     let c = capture::frame_captured(device).ok_or("the scene was not captured")?;
     let (xfb, capacity) = (c.xfb, c.capacity);
     let keys = sort_size(listed(), listed());
+    let room = [extent[0].max(ROOM_FOR[0]), extent[1].max(ROOM_FOR[1])];
     let mut g = Gpu {
         device,
         fns: Fns::resolve(d)?,
@@ -882,7 +892,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         tex_map: Owned::default(),
         env: Owned::default(),
         gi: [Owned::default(); 2],
-        gi_room: 0,
+        gi_room: if gi_requested() { GI_BYTES * blocks_of(room) } else { 64 },
         gi_filtered: [Owned::default(); 2],
         emitters: Owned::default(),
         refl: [Owned::default(); 2],
@@ -897,7 +907,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         gi_px: [Owned::default(); 2],
         gi_px_room: 0,
         last_draws: std::collections::HashMap::new(),
-        tile_room: extent[0].max(ROOM_FOR[0]).div_ceil(LIGHT_TILE) as u64 * extent[1].max(ROOM_FOR[1]).div_ceil(LIGHT_TILE) as u64,
+        tile_room: grid_count(room, LIGHT_TILE),
         last_slot: 0,
         no_frame_block: Owned::default(),
         cache_copy: Owned::default(),
@@ -919,7 +929,9 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         scales: (0, 0),
         readback: Owned::default(),
         readback_ptr: 0,
-        block_room: blocks_of([extent[0].max(ROOM_FOR[0]), extent[1].max(ROOM_FOR[1])]),
+        // Soft reflections can be switched off live. Reserve both the
+        // reflection and motion grids at the finest selectable scale.
+        block_room: reflection_capacity(extent, block_size()),
         keys,
         query_pool: 0,
         pending: [false; RING],
@@ -1070,7 +1082,6 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
     g.draws = make_buffer(&g.buffers, d, &types, 16 * MAX_DRAWS as u64, usage, false)?;
     g.tex_map = make_buffer(&g.buffers, d, &types, 8 * TEX_MAP as u64, usage, false)?;
     g.env = make_buffer(&g.buffers, d, &types, ENV_BYTES, usage, false)?;
-    g.gi_room = if gi_requested() { GI_BYTES * g.block_room } else { 64 };
     g.gi = [
         make_buffer(&g.buffers, d, &types, g.gi_room, usage, false)?,
         make_buffer(&g.buffers, d, &types, g.gi_room, usage, false)?,
@@ -1308,7 +1319,8 @@ pub(crate) fn record(
     if g.xfb != xfb {
         return Err("the capture buffer changed".into());
     }
-    if blocks_of(extent) > g.block_room {
+    let rscale = if soft_on() { SOFT_BLOCK } else { block_size() };
+    if grid_count(extent, block_size()) > g.block_room || grid_count(extent, LIGHT_TILE) > g.tile_room {
         return Err(format!("the scene ({}x{}) is larger than the trace has room for", extent[0], extent[1]));
     }
     // This frame's triangles and the cache's from the last report (the
@@ -1381,7 +1393,6 @@ pub(crate) fn record(
             g.budget_votes = 0;
         }
     }
-    let rscale = if soft_on() { SOFT_BLOCK } else { block_size() };
     g.gi_base = gi_scale(extent, g.gi_base);
     // Never coarser than 3 by 3 up to 5.4 million pixels (3440x1440), 4 by
     // 4 above: coarser blocks showed as steps (the owner, 5 by 5 at
@@ -1937,6 +1948,16 @@ mod tests {
         // k = 2048: j 1024 then local; k = 4096: j 2048, 1024, local; k = 8192: three and local.
         assert_eq!(plan.len(), 1 + (1 + 1) + (2 + 1) + (3 + 1));
         assert!(plan.iter().all(|&(p, k, j, _)| (p == SORT_GLOBAL) == (j >= BLOCK) && (p == SORT_LOCAL || k > j)));
+    }
+
+    #[test]
+    fn full_rate_reflections_need_a_motion_and_colour_entry_per_pixel() {
+        let scene = [3440, 1440];
+        assert_eq!(grid_count(scene, 1), 4_953_600);
+        assert!(grid_count(scene, 1) > blocks_of(ROOM_FOR));
+        assert!(grid_count(scene, 1) <= reflection_capacity([1696, 1364], 1));
+        assert_eq!(reflection_capacity([1696, 1364], 2), blocks_of(ROOM_FOR));
+        assert_eq!(grid_count([3317, 1389], 4), 830 * 348);
     }
 
     #[test]
