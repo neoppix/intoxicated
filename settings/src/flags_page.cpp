@@ -4,6 +4,8 @@
 #include "app.h"
 #include "style.h"
 
+#include <climits>
+
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
@@ -316,7 +318,8 @@ FlagsPage::FlagsPage(AppState *state) : m_state(state) {
     pv->setSpacing(0);
     m_fps = new Combo;
     connect(m_fps, &QComboBox::activated, this, &FlagsPage::fpsChosen);
-    pv->addWidget(settingRow(QStringLiteral("Frame rate cap"), kFpsFlag, m_fps));
+    pv->addWidget(settingRow(QStringLiteral("Frame rate target"),
+                             QStringLiteral("Roblox may limit the actual rate to 240 FPS. Changes apply at launch."), m_fps));
     pv->addWidget(separator());
     m_videoMemory = new Combo;
     connect(m_videoMemory, &QComboBox::activated, this, &FlagsPage::videoMemoryChosen);
@@ -463,10 +466,7 @@ void FlagsPage::fillPresets() {
 
     const QString fps = effectiveFps(m_flags, defaults, conf);
     m_fps->clear();
-    // The engine still stops at 240: measured on 2.748 with the target at 9999,
-    // and with each cap flag and the saved FramerateCap tried; none moved it.
-    m_fps->addItem(QStringLiteral("Unlimited (the engine stops at 240)"), QStringLiteral("9999"));
-    for (const char *n : {"60", "144", "165", "240"})
+    for (const char *n : {"30", "60", "90", "120", "144", "165", "180", "240"})
         m_fps->addItem(QStringLiteral("%1 fps").arg(QLatin1String(n)), QString::fromLatin1(n));
     int at = m_fps->findData(fps);
     if (at < 0) {
@@ -616,10 +616,12 @@ void FlagsPage::fpsChosen(int index) {
     QString value = m_fps->itemData(index).toString();
     if (value == QLatin1String("custom")) {
         bool ok = false;
-        const int current = effectiveFps(m_flags, m_state->defaults(), SettingsConf()).toInt();
-        const int n = QInputDialog::getInt(this, QStringLiteral("Frame rate cap"),
-                                           QStringLiteral("Frames per second, 1 to 9999:"),
-                                           current > 0 && current < 9999 ? current : 120, 1, 9999, 1, &ok);
+        SettingsConf conf;
+        conf.load(settingsConfPath());
+        const int current = effectiveFps(m_flags, m_state->defaults(), conf).toInt();
+        const int n = QInputDialog::getInt(this, QStringLiteral("Frame rate target"),
+                                           QStringLiteral("Requested FPS (Roblox may limit the actual rate)"),
+                                           current > 0 ? current : 120, 1, INT_MAX, 1, &ok);
         if (!ok) {
             fillPresets();
             return;

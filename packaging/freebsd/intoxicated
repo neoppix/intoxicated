@@ -264,7 +264,7 @@ ensure_flag() {
 ensure_flags() {
   # Roblox's TaskScheduler defaults to 60 fps, the Android handheld target.
   # INTOXICATED_FPS sets the value written; =off skips it.
-  ensure_flag DFIntTaskSchedulerTargetFps "${INTOXICATED_FPS:-9999}" "fps unlocked"
+  ensure_flag DFIntTaskSchedulerTargetFps "${INTOXICATED_FPS:-9999}" "frame rate target"
   # The Android build sets caps.videoMemory to a constant 64 MB whatever the GPU
   # has -- real Android logs the same 67108864 against 12 GB of device memory.
   # Phones render full meshes under that same budget, so it is NOT established

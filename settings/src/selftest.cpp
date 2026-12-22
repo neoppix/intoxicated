@@ -326,6 +326,7 @@ void testPresets() {
     conf.set(kFpsSetting, "144");
     same(effectiveFps({}, defaults, conf), QString("144"), "INTOXICATED_FPS");
     same(effectiveFps({{kFpsFlag, "240"}}, defaults, conf), QString("240"), "flags.json wins");
+    same(effectiveFps({{kFpsFlag, "30000"}}, defaults, conf), QString("30000"), "high custom FPS is preserved");
     same(effectiveVideoMemory({}, defaults, SettingsConf()), QString("1610612736"), "1.5 GB by default");
     conf.set(kVideoMemorySetting, "off");
     same(effectiveVideoMemory({}, defaults, conf), QString(), "off is Roblox's default");
@@ -375,7 +376,7 @@ void testQualityPresets() {
 }
 
 void testProfileFiles() {
-    const FlagMap flags{{"DFIntTaskSchedulerTargetFps", "9999"}, {"FFlagDebugSkyGray", "True"}};
+    const FlagMap flags{{"DFIntTaskSchedulerTargetFps", "30000"}, {"FFlagDebugSkyGray", "True"}};
     const QByteArray doc = profileDocument("alt", flags);
     check(!doc.contains("cookie") && !doc.contains("session"), "an export holds no sign-in");
     ProfileFile file;

@@ -258,8 +258,13 @@ answers from `~/.cache/intoxicated/system`, a tree of links to the fonts in
 The launcher also keeps two flags in your profile's `flags.json`, adding each
 only if it is missing so a value you set by hand wins:
 
-- `DFIntTaskSchedulerTargetFps=9999` lifts Roblox's 60 fps Android cap.
-  `INTOXICATED_FPS=<n>` picks another value, `INTOXICATED_FPS=off` skips it.
+- `DFIntTaskSchedulerTargetFps` sets a requested frame rate. In Intoxicated
+  Settings, open FastFlags and choose **Frame rate target** or **Custom**.
+  Custom targets accept positive signed 32-bit integers. The launcher seeds
+  9999 by default. `INTOXICATED_FPS=<n>` changes that initial value and
+  `INTOXICATED_FPS=off` skips it. In Timebomb Duels a target of 90 produced
+  90 FPS. A target of 30000 still ran at roughly 240 FPS. No tested value
+  disabled the engine limit.
 - `FIntRenderForceVideoMemorySize` raises the Android build's fixed 64 MB video
   memory budget to 1.5 GiB. `INTOXICATED_VIDEO_MEMORY=<bytes>` or `=off`.
 
