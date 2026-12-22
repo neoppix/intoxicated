@@ -263,7 +263,9 @@ shared float red[RED][FIT_THREADS];
 // directions from the camera span all three axes even when the vertices
 // all lie in one floor, so a few well spread ones are enough; the
 // determinant test below rejects a degenerate set).
-const float FIT_MIN = 16.0;
+// Three independent camera vectors determine the three projection rows.
+// INFERRED: sparse views in games can leave just one visible triangle.
+const float FIT_MIN = 3.0;
 const float FIT_MIN_WORLD = 16.0;
 
 void main() {
@@ -358,7 +360,10 @@ void main() {
     prev_right = right;
     prev_up = up;
     prev_forward = forward;
-    prev_camera = vec4(camera.xyz, last_cam.w > 0.0 ? 1.0 : 0.0);
+    prev_camera = vec4(camera.xyz, camera.w > 0.0 ? 1.0 : 0.0);
+    // Keep the last position as the world fit's origin, but never project
+    // this frame's depth through an old view or reproject across a gap.
+    camera.w = 0.0;
     if ((gen & 0xffu) == 0u) {
         gen += 1u;
     }
@@ -429,29 +434,20 @@ void main() {
         }
     }
     if (!solved) {
-        // Nothing to measure: the last camera is kept (a frame or a few,
-        // at worst a little behind the real one) and the trace runs on
-        // with it, rather than leaving the frame without reflections.
-        if (last_cam.w > 0.0 && camera.w > 0.0) {
-            fit_ok = 1u;
-            fit_failures -= 1u;
-            stale_fits += 1u;
-        }
         return;
     }
     float lw = length(mw);
     vec2 tan_xy = vec2(lw / length(mx), lw / length(my));
     if (any(isnan(vec4(tan_xy, near, lw))) || any(lessThan(tan_xy, vec2(0.02))) || any(greaterThan(tan_xy, vec2(50.0)))
-        || !(near > 0.0) || abs(lw - 1.0) > 0.05 || any(isnan(cam)) || any(isinf(cam))) {
-        if (last_cam.w > 0.0 && camera.w > 0.0) {
-            fit_ok = 1u;
-            fit_failures -= 1u;
-            stale_fits += 1u;
-        }
+        || !(near > 0.0) || isinf(near) || abs(lw - 1.0) > 0.05 || any(isnan(cam)) || any(isinf(cam))) {
         return;
     }
     // The camera's axes in the world: right, up (clip y is flipped), forward.
     vec3 r = mx / length(mx), u = -my / length(my), f = mw / lw;
+    // A poorly conditioned sparse solve can shear the reflected scene.
+    if (n < 16.0 && max(abs(dot(r, u)), max(abs(dot(r, f)), abs(dot(u, f)))) > 0.01) {
+        return;
+    }
     camera = vec4(tan_xy, near, lw);
     world_up = vec4(normalize(vec3(r.y, u.y, f.y)), 0.0);
     cam_pos = vec4(cam, 1.0);
