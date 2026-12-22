@@ -49,6 +49,15 @@ on FreeBSD 14.4-RELEASE with Hyprland 0.57.2 and an RTX 4070 Ti. That system
 used a locally rebuilt NVIDIA DRM kernel module. The client still uses X11
 for its window and input. It has no native Wayland backend.
 
+If the cursor jumps on the first camera unlock under Hyprland, check the
+window opening animation. With `popin 82%`, XWayland reported the cursor
+relative to the smaller opening frame. On Hyprland 0.57.2 this rule in
+`hyprland.lua` fixed the offset while keeping other windows unchanged.
+
+```lua
+hl.window_rule({ name = "intoxicated-cursor", match = { class = "^Intoxicated$" }, animation = "popin 100%" })
+```
+
 ### Install the development branch
 
 The installer tracks `freebsd-port` and may include changes newer than the
