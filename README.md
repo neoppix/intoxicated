@@ -442,9 +442,10 @@ To compare with and without, or to get the frame time back for a round,
 `INTOXICATED_EFFECTS_HOTKEY=1` (the Shaders page's "F8 turns all effects on
 and off in game") makes F8 a hotkey: pressed in game it turns every effect
 off, and pressed again puts back exactly the switches and looks they had,
-live, without a restart. While they are off nothing of theirs is recorded
-into the frame, so they cost no GPU time. It is off by default. While it is
-on, Roblox no longer sees F8;
+live, without a restart. While effects are off, the client skips their GPU
+passes. If you resize the window or switch to fullscreen, it still creates
+scene images that the effects can use when you turn them back on.
+The hotkey is off by default. While it is on, Roblox no longer sees F8;
 F8 still goes to Roblox while a text box such as the chat has focus, or with
 Shift, Ctrl or Alt held. A key name instead of `1` (`F1` to `F10` or `F12`)
 takes that key instead. Each press is one line in the log, and devctl

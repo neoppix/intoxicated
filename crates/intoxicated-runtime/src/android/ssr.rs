@@ -67,7 +67,7 @@
 //! depth copy is made when the reflections, the depth of field or a
 //! depth-aware sharpen need it. Reading needs `SAMPLED` and the copy
 //! `TRANSFER_DST` on the engine's image; a resolve target has both (it was
-//! seen with `0x17`), and with SSR on, a candidate image created without them
+//! seen with `0x17`), and with pass hooks installed, a candidate without them
 //! gets them added at `vkCreateImage` when its format supports them
 //! ([`widen_usage`]). Eight timestamps (before, after the depth copy and
 //! after each effect, after the copy back) feed each effect's `stats`, and
@@ -89,8 +89,8 @@
 //!
 //! Also not seen in a game, and so INFERRED: dynamic rendering (the engine
 //! uses render passes; the matcher reads `vkCmdBeginRendering` the same way)
-//! and [`widen_usage`] (the scene colour had `SAMPLED` and `TRANSFER_DST` at
-//! MSAA 4 and at MSAA 1 alike, so nothing was widened).
+//! and widening scene colour usage. The D32 depth path was exercised on
+//! resize in Timebomb Duels, where the engine requested usage 0x23.
 //!
 //! # How they look
 //!
@@ -3182,12 +3182,14 @@ pub(crate) fn copy_opaque(cmd: *mut c_void, src: &Att) -> bool {
     true
 }
 
-/// From `vkCreateImage`, with SSR on: the engine's create info with
+/// From `vkCreateImage`, with pass hooks installed: the engine's create info with
 /// `SAMPLED` and `TRANSFER_DST` added when it is a candidate for the scene
 /// colour, or just `SAMPLED` for compatible D32 depth. Return `None` to pass
 /// the engine's own through unchanged.
 pub(crate) fn widen_usage(device: *mut c_void, info: *const c_void) -> Option<[u64; 11]> {
-    if !EFFECTS.iter().any(|fx| fx.is_on()) || info.is_null() {
+    // Image usage is immutable. A swapchain rebuilt while effects are off
+    // must still support turning them back on without another resize.
+    if info.is_null() || !passes::wanted() {
         return None;
     }
     // SAFETY: the engine's 88-byte `VkImageCreateInfo`, read during its own

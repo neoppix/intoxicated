@@ -15,7 +15,8 @@ def command(request):
         reply = client.makefile().readline().split()
     if not reply or reply[0] != "ok":
         raise RuntimeError(f"{request} failed")
-    return dict(word.split("=", 1) for word in reply if "=" in word)
+    # Effect stats list per-effect counters first and chain totals last.
+    return dict(word.split("=", 1) for word in reversed(reply) if "=" in word)
 
 
 def wait_for_lock(old_size):

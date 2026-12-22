@@ -1029,8 +1029,8 @@ type CreateFn = extern "C" fn(*mut c_void, *const c_void, *const c_void, *mut u6
 
 /// `vkCreateImage`: an ETC image is created in its substitute format on an
 /// emulating device, every image that was created is described in the
-/// render pass registry when that is wanted, and with the screen-space
-/// reflections on, a candidate for the scene colour gets the usage they need
+/// render pass registry when that is wanted, and candidate scene images
+/// get the usage needed for live effects switches
 /// (`ssr::widen_usage`).
 extern "C" fn create_image(
     device: *mut c_void,
