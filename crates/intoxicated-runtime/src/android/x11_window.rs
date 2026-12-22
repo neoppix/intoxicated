@@ -127,6 +127,7 @@ struct InputState {
 /// distance from it.
 struct PointerLockState {
     locked: bool,
+    centred: bool,
     /// Core motion read the warp way, with the warps this backend has issued
     /// and not yet seen land. See [`WarpPathMotion`].
     warp: WarpPathMotion,
@@ -165,6 +166,7 @@ impl PointerLockState {
     fn new() -> Self {
         PointerLockState {
             locked: false,
+            centred: false,
             warp: WarpPathMotion::engaged((0, 0)),
             centre: (0, 0),
             saved_root: None,
@@ -717,6 +719,7 @@ impl HostWindow {
         {
             let mut state = self.pointer_lock.lock().unwrap_or_else(|e| e.into_inner());
             state.locked = true;
+            state.centred = centred || self.xi.is_none();
             state.centre = centre;
             state.saved_root = (queried != 0).then_some((root_x, root_y));
             // Replaced again once the queue has been emptied, below; set here
@@ -730,48 +733,7 @@ impl HostWindow {
         if let Some(xi) = &self.xi {
             xi.select_raw_motion(self.display, root, true);
         }
-        // SAFETY: this struct's own live handles.
-        unsafe {
-            (self.xlib.warp_pointer)(self.display, 0, self.window, 0, 0, 0, 0, centre.0, centre.1);
-            (self.xlib.flush)(self.display);
-        }
-
-        // **Empty the queue of core motion from before the lock.** Until the
-        // grab and the warp were processed the cursor was free, and every
-        // position it reported on the way is still queued here, ahead of
-        // anything the lock produces. None of it is camera movement, and none
-        // of it can be recognised as stale by position: it is wherever the
-        // cursor happened to be, often near an edge, and read as motion it is
-        // a window-sized one-frame spin. This backend used to discard up to
-        // four such events while waiting for the echo and then trust the
-        // fifth, so a backlog of five or more at lock time -- a fast mouse
-        // after a hitch -- still leaked one. On the raw path the same events
-        // were read the warp way, because `raw_relative_seen` is false until
-        // the first raw sample of the lock. `XSync` returns once the server
-        // has processed the warp, by which point everything it generated
-        // before it, the warp's echo included, is in Xlib's queue, so what
-        // follows is genuinely the lock's. Raw motion is a `GenericEvent`,
-        // which no core mask matches, so it is left where it is. The cost is
-        // one round trip per lock, never per event.
-        // SAFETY: this struct's own open display; `scratch` is larger than an
-        // `XEvent`.
-        let purged = unsafe {
-            (self.xlib.sync)(self.display, 0);
-            let mut scratch = [0u8; 256];
-            let mut n = 0u32;
-            while (self.xlib.check_mask_event)(
-                self.display,
-                POINTER_MOTION_MASK,
-                scratch.as_mut_ptr() as *mut c_void,
-            ) != 0
-            {
-                n += 1;
-            }
-            n
-        };
-        // The echo went with them, so nothing is expected.
-        self.pointer_lock.lock().unwrap_or_else(|e| e.into_inner()).warp =
-            WarpPathMotion::engaged(centre);
+        let purged = self.rebase_locked_pointer(centre);
         if super::input::trace_mouse() && purged > 0 {
             eprintln!("[intoxicated] X11 pointer lock: dropped {purged} motion event(s) queued before the grab");
         }
@@ -791,6 +753,65 @@ impl HostWindow {
         }
     }
 
+    fn warp_to(&self, centre: (i32, i32)) {
+        // SAFETY: this struct's own live handles.
+        unsafe {
+            (self.xlib.warp_pointer)(self.display, 0, self.window, 0, 0, 0, 0, centre.0, centre.1);
+            (self.xlib.flush)(self.display);
+        }
+    }
+
+    fn rebase_locked_pointer(&self, centre: (i32, i32)) -> u32 {
+        self.warp_to(centre);
+        // Positions queued before the grab or resize use the old reference
+        // point. Sync through the warp echo and remove only core motion.
+        // XI2 raw samples are GenericEvents and stay in the queue.
+        // SAFETY: this struct's own open display; `scratch` is larger than an
+        // `XEvent`.
+        let purged = unsafe {
+            (self.xlib.sync)(self.display, 0);
+            let mut scratch = [0u8; 256];
+            let mut n = 0u32;
+            while (self.xlib.check_mask_event)(
+                self.display,
+                POINTER_MOTION_MASK,
+                scratch.as_mut_ptr() as *mut c_void,
+            ) != 0
+            {
+                n += 1;
+            }
+            n
+        };
+        // The echo went with them, so nothing is expected.
+        self.pointer_lock.lock().unwrap_or_else(|e| e.into_inner()).warp =
+            WarpPathMotion::engaged(centre);
+        purged
+    }
+
+    fn resize_lock(&self, size: (i32, i32)) {
+        let (anchor, raw) = {
+            let mut state = self.pointer_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.locked {
+                return;
+            }
+            let next = lock_anchor(state.centred, self.xi.is_some(), Some(state.centre), size);
+            if state.raw_relative_seen && state.centre == next {
+                return;
+            }
+            state.centre = next;
+            (next, state.raw_relative_seen)
+        };
+        super::input::set_lock_anchor(Some(anchor));
+        // XWayland confines the pointer to the resized window. The resulting
+        // core events are window movement, not camera input. Once XI2 has
+        // supplied relative motion the core path already ignores them.
+        if raw {
+            self.warp_to(anchor);
+        } else {
+            self.rebase_locked_pointer(anchor);
+        }
+    }
+
     /// Move a held lock's anchor to the window centre. See the last arm of
     /// `sync_pointer_lock`.
     fn recentre_lock(&self) {
@@ -798,18 +819,18 @@ impl HostWindow {
         let centre = (width / 2, height / 2);
         {
             let mut state = self.pointer_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !state.locked || state.centre == centre {
+            if !state.locked {
+                return;
+            }
+            state.centred = true;
+            if state.centre == centre {
                 return;
             }
             state.centre = centre;
             state.warp.warped_to(centre);
         }
         super::input::set_lock_anchor(Some(centre));
-        // SAFETY: this struct's own live handles.
-        unsafe {
-            (self.xlib.warp_pointer)(self.display, 0, self.window, 0, 0, 0, 0, centre.0, centre.1);
-            (self.xlib.flush)(self.display);
-        }
+        self.warp_to(centre);
     }
 
     /// Give the pointer back, at the root position it had when the lock was
@@ -1574,6 +1595,7 @@ impl HostWindow {
         let Some(format) = self.geometry.resize(width, height) else {
             return;
         };
+        self.resize_lock((width, height));
         super::config::set_screen(width, height);
         if let Err(e) = intoxicated_linker_sys::game_activity::surface_resized(handle, format, width, height) {
             crate::android::trace(format_args!("surface resize failed: {e}"));
@@ -1619,7 +1641,7 @@ pub(crate) fn pointer_lock_report() -> String {
         return "err no X11 window".into();
     };
     let buttons = w.input.lock().unwrap_or_else(|e| e.into_inner()).buttons;
-    let (_, raw_deliveries) = super::input::locked_deliveries();
+    let (deliveries, raw_deliveries) = super::input::locked_deliveries();
     let state = w.pointer_lock.lock().unwrap_or_else(|e| e.into_inner());
     let motion = match &w.xi {
         Some(xi) => format!("xi{}.{}", xi.version.0, xi.version.1),
@@ -1628,7 +1650,7 @@ pub(crate) fn pointer_lock_report() -> String {
     format!(
         "ok requested={locked} confirmed={locked} focused={} engine={engine} buttons={buttons} \
          motion={motion} anchor={},{} raw_relative={} raw_events={} raw_duplicates={} \
-         raw_refused={} raw_deliveries={} accel={}",
+         raw_refused={} raw_deliveries={} accel={} locked_deliveries={deliveries}",
         match w.focused() {
             Some(true) => "true",
             Some(false) => "false",
