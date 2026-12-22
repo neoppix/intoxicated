@@ -44,6 +44,11 @@ Release validation covers installation and engine loading. FreeBSD 15,
 GhostBSD, Wayland sessions and other GPU configurations are unverified for
 this release. See [known limitations](#known-limitations).
 
+The development branch also runs through **XWayland**. Gameplay was tested
+on FreeBSD 14.4-RELEASE with Hyprland 0.57.2 and an RTX 4070 Ti. That system
+used a locally rebuilt NVIDIA DRM kernel module. The client still uses X11
+for its window and input. It has no native Wayland backend.
+
 ### Install the development branch
 
 The installer tracks `freebsd-port` and may include changes newer than the
@@ -116,7 +121,8 @@ pkg install nvidia-driver          # NVIDIA; use the Mesa drivers for AMD/Intel
 sysrc kld_list+="nvidia-modeset" && kldload nvidia-modeset
 ```
 
-You also need a running X11 session. That is the whole list, no linuxulator.
+Use an X11 session or enable XWayland in your Wayland compositor. Launch
+from a terminal in that session with `DISPLAY` set by the desktop.
 
 **2. Build:**
 
@@ -834,8 +840,9 @@ What clients on different profiles share, and how it is kept safe:
   most of it the engine's own work.
 - About every 45 s the engine's own periodic work holds one frame for about
   100 to 130 ms.
-- Now and then, once in a match, a frame freezes for up to about 3 s shortly
-  after deploying or at the first death; the cause is not found yet.
+- A pause of about 3.3 s can occur even while idle in a lobby with all
+  effects disabled. In Timebomb Duels this happened about 42 s after startup
+  on Hyprland with XWayland. The cause is still under investigation.
 - Microphone support is experimental. Two-way voice remains unverified.
 - Game controllers are not supported yet: the old
   support read Linux-only joystick paths and never found a device on FreeBSD,
