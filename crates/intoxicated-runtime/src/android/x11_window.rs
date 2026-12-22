@@ -155,7 +155,7 @@ struct PointerLockState {
     /// counted where they happen, in `input`.
     raw_events: u64,
     raw_refused: u64,
-    /// The last raw sample taken, and how many second deliveries of one were
+    /// The unpaired raw sample, and how many second deliveries were
     /// dropped. See [`is_duplicate_raw`].
     last_raw: Option<RawSampleKey>,
     raw_duplicates: u64,
@@ -1027,11 +1027,10 @@ impl HostWindow {
             // not the client's to read.
             return;
         }
-        if is_duplicate_raw(state.last_raw, key) {
+        if is_duplicate_raw(&mut state.last_raw, key) {
             state.raw_duplicates += 1;
             return;
         }
-        state.last_raw = Some(key);
         let absolute = match state.absolute_devices.iter().find(|(id, _)| *id == source) {
             Some(&(_, a)) => a,
             None => {

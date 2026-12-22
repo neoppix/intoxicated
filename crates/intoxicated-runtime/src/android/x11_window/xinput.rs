@@ -445,11 +445,18 @@ pub(super) type RawSampleKey = (c_ulong, c_int, c_int, f64, f64);
 /// which is precisely "does not feel normal". SDL drops the same duplicate by
 /// the same test, time plus values.
 ///
-/// The cost is that two *genuine* samples from one device inside the same
-/// millisecond with bit-identical deltas would lose one of them: one count of
-/// a 1000 Hz mouse, never more than one in a row.
-pub(super) fn is_duplicate_raw(prev: Option<RawSampleKey>, cur: RawSampleKey) -> bool {
-    prev == Some(cur)
+/// Consume at most one duplicate per sample. A high-rate mouse can
+/// deliver several identical pairs in the same millisecond. Keeping the
+/// first key after its twin arrives would suppress the rest of the burst.
+/// Two identical unpaired samples in one millisecond remain ambiguous.
+pub(super) fn is_duplicate_raw(pending: &mut Option<RawSampleKey>, cur: RawSampleKey) -> bool {
+    if *pending == Some(cur) {
+        *pending = None;
+        true
+    } else {
+        *pending = Some(cur);
+        false
+    }
 }
 
 // Raw movement is summed per drain in `input::PendingMotion`, which also owns

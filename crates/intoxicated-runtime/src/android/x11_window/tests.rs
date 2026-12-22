@@ -241,17 +241,28 @@ fn a_focus_loss_holding_w_and_the_right_button_releases_both() {
 fn a_raw_sample_delivered_twice_under_the_grab_is_counted_once() {
     // The measured shape: same time, device, source and values.
     let a: RawSampleKey = (114255876, 2, 4, 7.0, -3.0);
-    assert!(!is_duplicate_raw(None, a), "the first sample of a lock is taken");
-    assert!(is_duplicate_raw(Some(a), a), "its second delivery is dropped");
+    let mut pending = None;
+    assert!(!is_duplicate_raw(&mut pending, a), "the first sample of a lock is taken");
+    assert!(is_duplicate_raw(&mut pending, a), "its second delivery is dropped");
     // The next real sample, even with the same values, has a new time.
     let b: RawSampleKey = (114255931, 2, 4, 7.0, -3.0);
-    assert!(!is_duplicate_raw(Some(a), b));
+    assert!(!is_duplicate_raw(&mut Some(a), b));
     // Same millisecond, different movement: two real samples.
     let c: RawSampleKey = (114255876, 2, 4, 6.0, -3.0);
-    assert!(!is_duplicate_raw(Some(a), c));
+    assert!(!is_duplicate_raw(&mut Some(a), c));
     // Same millisecond and values from another device: also real.
     let d: RawSampleKey = (114255876, 2, 9, 7.0, -3.0);
-    assert!(!is_duplicate_raw(Some(a), d));
+    assert!(!is_duplicate_raw(&mut Some(a), d));
+}
+
+#[test]
+fn identical_raw_pairs_in_one_millisecond_each_move_the_camera() {
+    let sample: RawSampleKey = (114255876, 2, 7, 1.0, 0.0);
+    let mut pending = None;
+    for _ in 0..4 {
+        assert!(!is_duplicate_raw(&mut pending, sample));
+        assert!(is_duplicate_raw(&mut pending, sample));
+    }
 }
 
 #[test]
