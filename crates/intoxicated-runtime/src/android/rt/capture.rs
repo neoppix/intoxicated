@@ -268,6 +268,7 @@ struct Cmd {
     /// The pass's extent, and the scissor last set (x, y, width, height).
     extent: [u32; 2],
     scissor: Option<[i32; 4]>,
+    viewport: Option<[f32; 6]>,
     /// The graphics pipeline bound.
     bound: u64,
     active: bool,
@@ -1051,6 +1052,12 @@ fn kind_on(p: &Pipeline) -> bool {
     !(p.emission != 0 && !KINDS_ON[0].load(Relaxed)) && !(p.terrain && !KINDS_ON[1].load(Relaxed))
 }
 
+pub(crate) fn viewport(cmd: *mut c_void, v: [f32; 6]) {
+    if let Some(c) = state().cmds.get_mut(&(cmd as usize)) {
+        c.viewport = Some(v);
+    }
+}
+
 /// `vkCmdSetScissor`: the first rectangle, for the capture's test of a
 /// clipped draw.
 extern "C" fn cmd_set_scissor(cmd: *mut c_void, first: u32, count: u32, rects: *const [i32; 4]) {
@@ -1175,6 +1182,13 @@ pub(crate) fn pass_beginning(pass: &Pass) {
     if let Some(c) = st.cmds.get_mut(&cmd) {
         c.capturing = true;
     }
+}
+
+// A dynamically scaled scene leaves unused space in the attachment.
+// A smaller UI scissor still clips its draw inside the active viewport.
+fn covers_scene(r: [i32; 4], viewport: Option<[f32; 6]>, extent: [u32; 2]) -> bool {
+    let view = viewport.and_then(|v| super::super::ssr::scene_viewport(v, extent));
+    covers(r, view.unwrap_or(extent))
 }
 
 /// Whether the scissor `r` (x, y, width, height) leaves all of `extent`.
@@ -1324,7 +1338,7 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
     // clipped to its frame, a scrolling text clipped to its display) would
     // be captured whole, outside where it shows; it is not captured.
     let scissor = p.as_ref().and_then(|p| p.scissor).or(dynamic_scissor);
-    let clipped = scissor.is_some_and(|r| !covers(r, extent));
+    let clipped = scissor.is_some_and(|r| !covers_scene(r, c.viewport, extent));
     if capturing {
         let take = p
             .as_ref()
@@ -1851,6 +1865,17 @@ impl Gpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_world_draws_survive_but_clipped_ui_does_not() {
+        let extent = [3440, 1440];
+        let viewport = Some([0.0, 0.0, 3317.0, 1389.0, 0.0, 1.0]);
+        let scene = [0, 0, 3317, 1389];
+        assert!(covers_scene(scene, viewport, extent));
+        assert!(!covers_scene(scene, None, extent));
+        assert!(!covers_scene([0, 0, 3317, 500], viewport, extent));
+        assert!(!covers_scene([10, 0, 3317, 1389], viewport, extent));
+    }
 
     #[test]
     fn what_a_draw_writes_is_counted_in_whole_triangles() {

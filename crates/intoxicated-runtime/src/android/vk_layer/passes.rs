@@ -1484,8 +1484,9 @@ mod tests {
     #[test]
     fn nothing_is_hooked_for_a_name_that_is_not_traced_or_missing() {
         let p = 0x1234 as *mut c_void;
-        assert_eq!(hook(b"vkCmdSetViewport", p), p);
-        assert!(ours(b"vkCmdSetViewport").is_none() && ours(b"vkCmdBindVertexBuffers").is_none());
+        assert_eq!(hook(b"vkCmdSetLineWidth", p), p);
+        assert_eq!(ours(b"vkCmdSetViewport").is_some(), cfg!(feature = "shaders"));
+        assert!(ours(b"vkCmdSetLineWidth").is_none() && ours(b"vkCmdBindVertexBuffers").is_none());
         // For the effects, and only in a client built with them.
         let effects = cfg!(feature = "shaders");
         assert_eq!(ours(b"vkCmdBindPipeline").is_some(), effects);

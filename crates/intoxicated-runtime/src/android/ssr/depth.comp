@@ -31,8 +31,9 @@ layout(push_constant) uniform Params {
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(uvec2(p), pc.size))) {
+    if (any(greaterThanEqual(p, imageSize(depth_copy)))) {
         return;
     }
-    imageStore(depth_copy, p, vec4(texelFetch(depth_tex, p, 0).r));
+    float depth = all(lessThan(uvec2(p), pc.size)) ? texelFetch(depth_tex, p, 0).r : 0.0;
+    imageStore(depth_copy, p, vec4(depth));
 }

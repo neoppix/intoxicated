@@ -1348,6 +1348,8 @@ impl Compute {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct History {
     depth: Option<Tracked>,
+    scene_pass: bool,
+    viewport: Option<[u32; 2]>,
     loaded: bool,
     /// The colour attachments of the scene passes.
     scene_colors: Vec<Att>,
@@ -1371,11 +1373,13 @@ impl History {
     /// is where the work goes: the images to work on, or why not.
     pub(crate) fn pass(&mut self, p: &PassDesc, full: &[[u32; 2]]) -> Option<Result<Found, String>> {
         let scene_depth = p.depth.as_ref().filter(|d| registry::is_depth_format(d.format) && full.contains(&d.extent));
+        self.scene_pass = scene_depth.is_some();
         if let Some(d) = scene_depth {
             let same = self.depth.as_ref().is_some_and(|s| s.att.image == d.image);
             if d.load == LOAD_OP_CLEAR {
                 // A new scene, whatever came before it.
                 self.depth = Some(Tracked::new(d));
+                self.viewport = None;
                 self.loaded = false;
                 self.broken = None;
             } else if same {
@@ -2619,7 +2623,7 @@ fn record(
             ..*p
         };
         let traced = rt_only
-            && super::rt::trace::record(cmd, g.device, g.set_layout, set, &rt_params, [w, h], g.period_ns, g.timestamp_mask)
+            && super::rt::trace::record(cmd, g.device, g.set_layout, set, &rt_params, p.size, g.period_ns, g.timestamp_mask)
                 .unwrap_or_else(|why| {
                     super::rt::trace::failed(&why);
                     false
@@ -2655,7 +2659,7 @@ fn record(
         compute_barrier(fns, cmd);
         if traced {
             // The indirect light, on the compose's result (see `rt::trace`).
-            glow = super::rt::trace::record_gi_apply(cmd, g.device, set, &rt_params, [w, h]);
+            glow = super::rt::trace::record_gi_apply(cmd, g.device, set, &rt_params, p.size);
             compute_barrier(fns, cmd);
         }
     }
@@ -2868,6 +2872,25 @@ impl State {
 
 // ------------------------------------------------------------- hooks
 
+// Dynamic resolution draws into the top left of a full-size attachment.
+// Reject inset views and other aspect ratios, allowing one pixel of rounding
+// on each axis. A scissor alone cannot distinguish the scene from clipped UI.
+pub(crate) fn scene_viewport(v: [f32; 6], full: [u32; 2]) -> Option<[u32; 2]> {
+    let [x, y, w, h, _, _] = v;
+    let [fw, fh] = full.map(|n| n as f32);
+    (x == 0.0 && y == 0.0 && w >= 1.0 && h >= 1.0 && w <= fw && h <= fh
+        && w.fract() == 0.0 && h.fract() == 0.0 && (w * fh - h * fw).abs() <= fw + fh)
+        .then_some([w as u32, h as u32])
+}
+
+pub(crate) fn viewport(cmd: *mut c_void, v: [f32; 6]) {
+    if let Some(h) = state().cmds.get_mut(&(cmd as usize)) {
+        if h.scene_pass && h.viewport.is_none() {
+            h.viewport = h.depth.as_ref().and_then(|d| scene_viewport(v, d.att.extent));
+        }
+    }
+}
+
 /// `vkBeginCommandBuffer`: a recording starts from nothing.
 pub(crate) fn cmd_begun(cmd: *mut c_void) {
     let mut st = state();
@@ -2886,6 +2909,7 @@ pub(crate) fn pass_begun(pass: &Pass) {
     let mut st = state();
     let Some(h) = st.cmds.get_mut(&pass.cmd) else { return };
     let Some(outcome) = h.pass(&desc, &full) else { return };
+    let viewport = h.viewport;
     let compute = h.compute.clone();
     let on: Run = EFFECTS.map(|fx| fx.is_on());
     let found = match outcome {
@@ -2938,7 +2962,7 @@ pub(crate) fn pass_begun(pass: &Pass) {
     }
     let presents = st.presents;
     let extent = found.color.att.extent;
-    let p = params(extent, &values, mode);
+    let p = params(viewport.unwrap_or(extent), &values, mode);
     let g = st.gpus.iter_mut().find(|g| g.device == device).expect("made above");
     let dt = if run[1] {
         let now = Instant::now();
@@ -3267,6 +3291,17 @@ mod tests {
         h.barrier(SCENE_COLOR, 2);
         h.barrier(RESOLVED, SRO);
         h.pass(&swapchain_pass(), &[FULL])
+    }
+
+    #[test]
+    fn dynamic_scene_viewports_preserve_the_projection() {
+        let size = |x, w, h| scene_viewport([x, 0.0, w, h, 0.0, 1.0], [3440, 1440]);
+        assert_eq!(size(0.0, 3317.0, 1389.0), Some([3317, 1389]));
+        assert_eq!(size(0.0, 3440.0, 1440.0), Some([3440, 1440]));
+        assert_eq!(size(1.0, 3317.0, 1389.0), None);
+        assert_eq!(size(0.0, 640.0, 480.0), None);
+        assert_eq!(size(0.0, 3441.0, 1440.0), None);
+        assert_eq!(size(0.0, f32::NAN, 1440.0), None);
     }
 
     #[test]

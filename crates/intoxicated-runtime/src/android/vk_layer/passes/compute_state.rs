@@ -11,6 +11,7 @@ use super::{next, VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS, WATCH, WATCH_POST,
 
 slots!(
     BEGIN_COMMAND_BUFFER,
+    SET_VIEWPORT,
     BIND_PIPELINE,
     BIND_DESCRIPTOR_SETS,
     PUSH_CONSTANTS,
@@ -23,6 +24,7 @@ slots!(
 /// Our entry point for `name`, if it is one of the commands followed here.
 pub(super) fn ours(name: &[u8]) -> Option<(&'static AtomicUsize, *const ())> {
     Some(match name {
+        b"vkCmdSetViewport" => (&SET_VIEWPORT, cmd_set_viewport as *const ()),
         b"vkBeginCommandBuffer" => (&BEGIN_COMMAND_BUFFER, begin_command_buffer as *const ()),
         b"vkCmdBindPipeline" => (&BIND_PIPELINE, cmd_bind_pipeline as *const ()),
         b"vkCmdBindDescriptorSets" => (&BIND_DESCRIPTOR_SETS, cmd_bind_descriptor_sets as *const ()),
@@ -35,6 +37,24 @@ pub(super) fn ours(name: &[u8]) -> Option<(&'static AtomicUsize, *const ())> {
         b"vkCmdBindShadersEXT" => (&BIND_SHADERS, cmd_bind_shaders as *const ()),
         _ => return None,
     })
+}
+
+extern "C" fn cmd_set_viewport(cmd: *mut c_void, first: u32, count: u32, views: *const [f32; 6]) {
+    let watch = WATCH.load(Relaxed);
+    if first == 0 && count > 0 && !views.is_null() && watch & (WATCH_POST | WATCH_RT) != 0 {
+        // SAFETY: the first VkViewport is six floats, live for this call.
+        let v = unsafe { views.read_unaligned() };
+        if watch & WATCH_POST != 0 {
+            crate::android::ssr::viewport(cmd, v);
+        }
+        #[cfg(feature = "rt")]
+        if watch & WATCH_RT != 0 {
+            crate::android::rt::capture::viewport(cmd, v);
+        }
+    }
+    if let Some(f) = next::<extern "C" fn(*mut c_void, u32, u32, *const [f32; 6])>(&SET_VIEWPORT) {
+        f(cmd, first, count, views);
+    }
 }
 
 fn ssr_watching() -> bool {

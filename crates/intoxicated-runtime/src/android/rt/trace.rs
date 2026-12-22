@@ -601,6 +601,7 @@ pub(crate) struct Stats {
     /// The blocks' sizes in pixels a side: the reflections', the indirect
     /// light's.
     pub scales: (u32, u32),
+    pub viewport: [u32; 2],
     /// The globals as last read back (`build.comp`'s `Globals`).
     pub fit: Option<[u32; GLOBALS_READ]>,
     /// The frame the cache was last copied out at, for `rt dump-cache`.
@@ -682,6 +683,7 @@ struct Gpu {
     dummy_ready: bool,
     /// The blocks were cleared once (they carry the last frame's results).
     blocks_cleared: bool,
+    last_extent: [u32; 2],
     /// Steps the time budget has coarsened the blocks by (0 to
     /// `MAX_COARSER`), the frames since it last looked, and the scales the
     /// buffers' contents were made at.
@@ -909,6 +911,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         dummy_view: 0,
         dummy_ready: false,
         blocks_cleared: false,
+        last_extent: [0; 2],
         coarser: 0,
         budget_votes: 0,
         gi_base: 0,
@@ -1388,7 +1391,10 @@ pub(crate) fn record(
     let previous = g.scales;
     g.scales = scales;
     st.stats.scales = scales;
-    let clear_blocks = !g.blocks_cleared || previous.0 != scales.0;
+    st.stats.viewport = extent;
+    let resized = g.last_extent != extent;
+    g.last_extent = extent;
+    let clear_blocks = resized || previous.0 != scales.0;
     let first_clear = !g.blocks_cleared;
     g.blocks_cleared = true;
     let dummy_was_ready = g.dummy_ready;
@@ -1423,6 +1429,11 @@ pub(crate) fn record(
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_EMITTERS, 4, 0);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_MOTION, 8, 0);
     (f.cmd_fill_buffer)(cmd, g.flags.buffer, 0, 4 * n as u64, 0);
+    if resized && !first_clear {
+        // camera.w marks the previous frame valid. Both history buffers
+        // change row stride with the viewport, even on the same swapchain.
+        (f.cmd_fill_buffer)(cmd, g.globals.buffer, 28, 4, 0);
+    }
     if first_clear {
         (f.cmd_fill_buffer)(cmd, g.globals.buffer, 16, GLOBALS_BYTES - 16, 0);
         (f.cmd_fill_buffer)(cmd, g.slots.buffer, 0, SLOT_BYTES * slots() as u64, 0);
@@ -1859,7 +1870,7 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shade={} engine_light={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         SHADES[shade().load(Relaxed)],
@@ -1878,6 +1889,8 @@ pub(crate) fn stats_line() -> String {
         s.frames,
         s.skipped,
         s.keys,
+        s.viewport[0],
+        s.viewport[1],
         fit_text(s.fit),
         mean(&s.build_ms),
         p95(&s.build_ms),

@@ -256,7 +256,8 @@ float luma(vec3 c) {
 // plane, so nothing of a neighbouring object is blurred in. The sum of the
 // premultiplied colours and of the strengths, both over the weights.
 vec4 gathered(ivec2 p, vec3 P, vec3 N) {
-    vec2 inv = 1.0 / vec2(pc.size);
+    // Projection uses the scene viewport, normalized sampling the allocation.
+    vec2 inv = 1.0 / vec2(textureSize(trace_tex, 0));
     vec2 c = vec2(p) + 0.5;
     float spacing = 1.0 + 1.5 * pc.roughness;
     float plane = dot(N, P);
@@ -279,7 +280,7 @@ vec4 gathered(ivec2 p, vec3 P, vec3 N) {
                 float expected = plane / along;
                 k *= 1.0 - smoothstep(0.01, 0.03, abs(z - expected) / expected);
             }
-            sum += k * textureLod(trace_tex, at * inv, 0.0);
+            sum += k * textureLod(trace_tex, clamp(at, vec2(0.5), vec2(pc.size) - 0.5) * inv, 0.0);
             weights += k;
         }
     }
@@ -288,10 +289,14 @@ vec4 gathered(ivec2 p, vec3 P, vec3 N) {
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(uvec2(p), pc.size))) {
+    if (any(greaterThanEqual(p, imageSize(out_img)))) {
         return;
     }
     vec4 base = texelFetch(color_tex, p, 0);
+    if (any(greaterThanEqual(uvec2(p), pc.size))) {
+        imageStore(out_img, p, uvec4(pack(base), 0u, 0u, 0u));
+        return;
+    }
     float d = depth_at(p);
     if (d > 0.0) {
         vec3 P = view_pos(vec2(p) + 0.5, d);
@@ -350,7 +355,7 @@ int cell(ivec2 p) {
 // INFERRED: keeping the central sample and bounding the angular footprint
 // preserves cloud contrast on long rays without sharpening geometry.
 vec3 reflected_color(sampler2D source, vec2 at, float pixels, int cell, bool sky_hit) {
-    vec2 inv = 1.0 / vec2(pc.size);
+    vec2 inv = 1.0 / vec2(textureSize(source, 0));
     if (pc.roughness <= 0.0) {
         return textureLod(source, at * inv, 0.0).rgb;
     }
@@ -371,7 +376,7 @@ vec3 reflected_color(sampler2D source, vec2 at, float pixels, int cell, bool sky
                 depth_at(ivec2(tap)) > 0.0) continue;
             c += texelFetch(source, ivec2(tap), 0).rgb;
         } else {
-            c += textureLod(source, tap * inv, 0.0).rgb;
+            c += textureLod(source, clamp(tap, vec2(0.5), vec2(pc.size) - 0.5) * inv, 0.0).rgb;
         }
         count += 1.0;
     }
@@ -1338,7 +1343,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, float wet) {
     if (on_screen > 0.99) {
         uint ts = terrain_slot(tri);
         if (ts != 0u && ((uint(p.x * 7 + p.y * 13) + frame) & 31u) == 0u) {
-            learn_colour(ts, textureLod(opaque_tex, at / vec2(pc.size), 0.0).rgb, hit_normal(tri, uv, Rw), O + Rw * t);
+            learn_colour(ts, textureLod(opaque_tex, at / vec2(textureSize(opaque_tex, 0)), 0.0).rgb, hit_normal(tri, uv, Rw), O + Rw * t);
         }
         // A sample of what the engine's light makes of the bare colour.
         if ((((p.x >> 1) ^ (p.y >> 1)) & 7) == 0) {
@@ -1656,7 +1661,7 @@ void main() {
     vec3 V = -normalize(P);
     float radius_px = clamp(SS_RADIUS / max(dist, 1e-3) / g_tan.y * 0.5 * float(pc.size.y), 6.0, 0.35 * float(pc.size.y));
     float thick = (SS_THICKNESS + 0.02 * dist) / g_near;
-    vec2 inv = 1.0 / vec2(pc.size);
+    vec2 inv = 1.0 / vec2(textureSize(opaque_tex, 0));
     vec3 screen_sum = vec3(0.0);
     float weight_sum = 0.0;
     float open_w[SS_SLICES];
@@ -2536,7 +2541,7 @@ void main() {
             float off_plane = abs(dot(n, Y - X)) / (gs * pix + 0.002 * dist);
             float w_plane = exp(-off_plane * off_plane);
             float w_normal = pow(max(dot(m, n), 0.0), 8.0);
-            vec3 cg = textureLod(opaque_tex, clamp(at, vec2(0.5), vec2(pc.size) - 0.5) / vec2(pc.size), 0.0).rgb;
+            vec3 cg = textureLod(opaque_tex, clamp(at, vec2(0.5), vec2(pc.size) - 0.5) / vec2(textureSize(opaque_tex, 0)), 0.0).rgb;
             float w_colour = 0.25 + 0.75 * exp(-4.0 * length(cg - guide));
             float w = spatial * w_plane * w_normal * w_colour;
             // Something to show where every block is turned away or off
