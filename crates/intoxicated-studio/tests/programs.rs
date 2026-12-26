@@ -102,7 +102,7 @@ fn threads() {
 #[test]
 #[ignore = "needs clang 19 and INTOXICATED_STUDIO_DIR"]
 fn sockets() {
-    passes("sockets", 24);
+    passes("sockets", 30);
 }
 
 #[test]

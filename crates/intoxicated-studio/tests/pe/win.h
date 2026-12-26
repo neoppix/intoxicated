@@ -14,6 +14,7 @@ IMP DWORD __stdcall ResumeThread(HANDLE);
 IMP DWORD __stdcall WaitForSingleObject(HANDLE, DWORD);
 IMP DWORD __stdcall WaitForMultipleObjects(DWORD, const HANDLE *, int, DWORD);
 IMP DWORD __stdcall SleepEx(DWORD, int);
+IMP int __stdcall GetProcessTimes(HANDLE, U64 *, U64 *, U64 *, U64 *);
 IMP DWORD __stdcall QueueUserAPC(void (*)(U64), HANDLE, U64);
 IMP HANDLE __stdcall CreateEventW(void *, int, int, const wchar_t *);
 IMP int __stdcall SetEvent(HANDLE);

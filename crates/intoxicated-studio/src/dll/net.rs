@@ -332,7 +332,7 @@ fn arm(s: &Socket, q: &Queues) {
     };
     let connecting = s.connecting.load(SeqCst);
     let (r, wr) = afd::wanted(&q.polls);
-    if r || !q.read.is_empty() || (!connecting && w.mask & w.armed & (FD_READ | FD_ACCEPT | FD_CLOSE) != 0) {
+    if r || !q.read.is_empty() || (!connecting && if s.listening.load(SeqCst) { w.mask & w.armed & FD_ACCEPT != 0 } else { w.mask & (FD_READ | FD_CLOSE) != 0 && w.armed & FD_READ != 0 }) {
         add(libc::EVFILT_READ);
     }
     if wr || !q.write.is_empty() || w.mask & w.armed & if connecting { FD_CONNECT | FD_WRITE } else { FD_WRITE } != 0 {
@@ -440,15 +440,24 @@ unsafe fn attempt(s: &Socket, k: &mut Kind) -> Option<Result<usize, i32>> {
 }
 
 /// How a connection attempt ended, or None while it is under way.
+/// SO_ERROR. The kernel tells it once and clears it, so whoever asks first
+/// keeps the reason of a failed connection for the others.
+unsafe fn error(s: &Socket) -> i32 {
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap();
+    let (mut e, mut n) = (0i32, 4u32);
+    libc::getsockopt(s.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut i32).cast(), &mut n);
+    if e != 0 && s.connecting.load(SeqCst) { s.failure.store(e, SeqCst) }
+    if e != 0 { e } else { s.failure.load(SeqCst) }
+}
+
 unsafe fn connected(s: &Socket) -> Option<Result<(), i32>> {
     let fd = s.fd.as_raw_fd();
     let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
     if libc::poll(&mut p, 1, 0) <= 0 {
         return None;
     }
-    let (mut e, mut n) = (0i32, 4u32);
-    libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut i32).cast(), &mut n);
-    if e != 0 { s.failure.store(e, SeqCst) } else { e = s.failure.load(SeqCst) }
+    let e = error(s);
     Some(if e == 0 { Ok(()) } else { Err(e) })
 }
 
@@ -530,9 +539,16 @@ unsafe fn notice(s: &Socket, w: &mut Watch, write: bool) {
     if w.mask == 0 {
         return;
     }
+    // After a refusal there is no more news, and asking again would never end.
+    if !s.connecting.load(SeqCst) && s.failure.load(SeqCst) != 0 {
+        w.armed = 0;
+        return;
+    }
     let fd = s.fd.as_raw_fd();
     let mut hits: Vec<(u32, i32)> = Vec::new();
-    if write {
+    // Any news of a connection being made is about that. Reading here would
+    // take the error that says why it failed.
+    if write || s.connecting.load(SeqCst) {
         if s.connecting.load(SeqCst) {
             match connected(s) {
                 Some(r) => {
@@ -552,14 +568,17 @@ unsafe fn notice(s: &Socket, w: &mut Watch, write: bool) {
         match libc::recv(fd, (&mut b as *mut u8).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) {
             0 if s.kind == libc::SOCK_STREAM => hits.push((FD_CLOSE, 0)),
             n if n >= 0 => hits.push((FD_READ, 0)),
-            _ => match last() { libc::EAGAIN | libc::ENOTCONN => {} e => hits.push((FD_CLOSE, e)) },
+            _ => match last() { libc::EAGAIN => {} libc::ENOTCONN => w.armed &= !FD_READ, e => hits.push((FD_CLOSE, e)) },
         }
     }
     for (what, e) in hits {
-        if w.mask & w.armed & what == 0 {
+        let new = w.mask & w.armed & what != 0;
+        // Data stays until the program reads it and an end stays for good:
+        // the kernel is asked again only once the program has read.
+        w.armed &= !if what == FD_CLOSE { FD_READ | FD_CLOSE } else { what };
+        if !new {
             continue;
         }
-        w.armed &= !what;
         let e = if e == 0 { 0 } else { wsa(e) };
         trace!("net", "event {what:#x} error {e} for socket {:#x}", w.handle);
         w.seen |= what;
@@ -574,7 +593,7 @@ unsafe fn notice(s: &Socket, w: &mut Watch, write: bool) {
 /// A call was made that lets an event be reported again.
 fn rearm(s: &Socket, what: u32) {
     let mut q = s.queues.lock().unwrap();
-    if q.watch.mask & what & !q.watch.armed != 0 {
+    if q.watch.mask != 0 && what & !q.watch.armed != 0 {
         q.watch.armed |= what;
         arm(s, &q);
     }
@@ -637,11 +656,11 @@ unsafe fn perform(o: &Arc<Object>, s: &Socket, mut kind: Kind, ov: usize, count:
         match r {
             Some(Ok(n)) => {
                 if !count.is_null() { *count = n as u32 }
-                if !write { rearm(s, FD_READ | FD_CLOSE) }
+                if !write { rearm(s, FD_READ) }
                 return 0;
             }
             Some(Err(e)) => {
-                if !write { rearm(s, FD_READ | FD_CLOSE) }
+                if !write { rearm(s, FD_READ) }
                 return bad(wsa(e));
             }
             None => {}
@@ -651,7 +670,7 @@ unsafe fn perform(o: &Arc<Object>, s: &Socket, mut kind: Kind, ov: usize, count:
                 // A partial send on a non-blocking socket is a success.
                 if *done > 0 { *count = *done as u32; rearm(s, FD_WRITE); return 0 }
             }
-            rearm(s, if write { FD_WRITE } else { FD_READ | FD_CLOSE });
+            rearm(s, if write { FD_WRITE } else { FD_READ });
             return bad(10035);
         }
         if !block(s, write, until) {
@@ -973,16 +992,24 @@ unsafe fn connect_to(h: usize, a: usize, n: i32) -> i32 {
     let Some(to) = addr_in(a, n) else { return bad(10014) };
     trace!("net", "connect {h:#x} to {}", show(&to));
     s.failure.store(0, SeqCst);
+    // Before the call: on this machine the answer can be there before it returns.
+    s.connecting.store(true, SeqCst);
     let r = libc::connect(s.fd.as_raw_fd(), (&to.0 as *const libc::sockaddr_storage).cast(), to.1);
-    if r == 0 {
+    let e = if r == 0 { 0 } else { last() };
+    // Within one machine the outcome can be there at once. A program that does
+    // not wait is still told to, and gets the outcome as an event.
+    let early = s.kind == libc::SOCK_STREAM && s.family != libc::AF_UNIX && s.nonblocking.load(SeqCst)
+        && matches!(e, 0 | libc::ECONNREFUSED | libc::ECONNRESET);
+    if early {
+        s.failure.store(e, SeqCst);
+    } else if e == 0 {
+        s.connecting.store(false, SeqCst);
         rearm(s, u32::MAX);
         return 0;
-    }
-    let e = last();
-    if e != libc::EINPROGRESS {
+    } else if e != libc::EINPROGRESS {
+        s.connecting.store(false, SeqCst);
         return bad(wsa(e));
     }
-    s.connecting.store(true, SeqCst);
     if s.nonblocking.load(SeqCst) {
         rearm(s, u32::MAX);
         // Already armed for FD_CONNECT: ask the kernel now.
@@ -1204,8 +1231,9 @@ api! { exports "ws2_32.dll";
         match option(level, name) {
             Ok(Some((l, k))) => {
                 let (mut v, mut z) = (0i32, 4u32);
-                if libc::getsockopt(s.fd.as_raw_fd(), l, k, (&mut v as *mut i32).cast(), &mut z) != 0 { return bad(wsa(last())) }
-                if (level, name) == (0xffff, 0x1007) { let old = s.failure.load(SeqCst); if v == 0 { v = old } v = if v == 0 { 0 } else { wsa(v) as i32 } }
+                if (level, name) == (0xffff, 0x1007) { v = error(s) }
+                else if libc::getsockopt(s.fd.as_raw_fd(), l, k, (&mut v as *mut i32).cast(), &mut z) != 0 { return bad(wsa(last())) }
+                if (level, name) == (0xffff, 0x1007) { v = if v == 0 { 0 } else { wsa(v) as i32 } }
                 else if level == 0xffff && name < 0x1000 { v = (v != 0) as i32 }
                 let k = (*n).clamp(0, 4) as usize;
                 std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p as *mut u8, k);

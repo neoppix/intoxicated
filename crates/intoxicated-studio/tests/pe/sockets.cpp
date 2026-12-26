@@ -152,6 +152,53 @@ extern "C" void start() {
     why = 0; getsockopt(s5, 0xffff, 0x1007, (char *)&why, &whyn);
     check(why == 10061, "the reason after the event");
 
+    // FreeBSD answers 200 of these a second, hence the pause.
+    // The refusal races with everything else, so once is not enough. The order
+    // of calls is that of libcurl.
+    int silent = 0, causeless = 0, unseen = 0;
+    for (int i = 0; i < 1000; i++) {
+        SleepEx(8, 0);
+        SOCKET s6 = tcp(); ioctlsocket(s6, 0x8004667e, &on);
+        WSAEventSelect(s6, ev5, 0x3b);
+        connect(s6, &nobody, 16);
+        WSAEventSelect(s6, ev5, 0x3b);
+        if (WaitForSingleObject(ev5, 1000) != 0) silent++;
+        WSAEnumNetworkEvents(s6, ev5, &ne);
+        why = 0; getsockopt(s6, 0xffff, 0x1007, (char *)&why, &whyn);
+        ws = {1, {s6}}; es = {1, {s6}};
+        if (why != 10061) causeless++;
+        if (select(0, 0, &ws, &es, two) != 1 || es.n != 1) unseen++;
+        closesocket(s6);
+    }
+    check(silent == 0, "1000 refused connections: every one sets the event");
+    check(causeless == 0, "1000 refused connections: every one has its reason");
+    check(unseen == 0, "1000 refused connections: select sees every one");
+
+    // Nothing below may keep the socket thread busy: a refused connection,
+    // data nobody reads, and an end that stays.
+    SOCKET s7 = tcp(); ioctlsocket(s7, 0x8004667e, &on); HANDLE ev7 = CreateEventW(0, 1, 0, 0);
+    WSAEventSelect(s7, ev7, 0x3b); connect(s7, &nobody, 16);
+    ok = WaitForSingleObject(ev7, 1000) == 0;
+    SOCKET l8 = tcp(); In4 at8 = local(l8); listen(l8, 5);
+    SOCKET a8 = tcp(); connect(a8, &at8, 16); SOCKET b8 = accept(l8, 0, 0);
+    HANDLE ev8 = CreateEventW(0, 1, 0, 0); WSAEventSelect(b8, ev8, 0x21);
+    send(a8, "abcd", 4, 0);
+    ok = ok && WaitForSingleObject(ev8, 1000) == 0;
+    U64 made, gone, k0, u0, k1, u1;
+    GetProcessTimes((HANDLE)-1, &made, &gone, &k0, &u0); SleepEx(300, 0);
+    GetProcessTimes((HANDLE)-1, &made, &gone, &k1, &u1);
+    check(ok && k1 + u1 - k0 - u0 < 500000, "refused and unread sockets cost nothing while idle");
+    WSAEnumNetworkEvents(b8, ev8, &ne); ok = ne.events == 1;
+    ok = ok && recv(b8, rb, 2, 0) == 2 && WaitForSingleObject(ev8, 1000) == 0;
+    WSAEnumNetworkEvents(b8, ev8, &ne); ok = ok && ne.events == 1;
+    check(ok, "FD_READ comes once, and again for what is left");
+    closesocket(a8); recv(b8, rb, 16, 0);
+    ok = WaitForSingleObject(ev8, 1000) == 0; WSAEnumNetworkEvents(b8, ev8, &ne);
+    ok = ok && ne.events == 0x20 && recv(b8, rb, 16, 0) == 0 && WaitForSingleObject(ev8, 50) == 258;
+    GetProcessTimes((HANDLE)-1, &made, &gone, &k0, &u0); SleepEx(300, 0);
+    GetProcessTimes((HANDLE)-1, &made, &gone, &k1, &u1);
+    check(ok && k1 + u1 - k0 - u0 < 500000, "FD_CLOSE comes once and costs nothing after");
+
     void *ai = 0;
     ok = getaddrinfo("127.0.0.1", "80", 0, &ai) == 0 && ai;
     In4 *res = ok ? *(In4 **)((char *)ai + 32) : 0;
