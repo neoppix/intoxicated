@@ -112,6 +112,7 @@ fn run(o: &Options) -> ExitCode {
         }
     };
     trace!("modules", "{} modules ready after {} ms, entering {}", modules::list().len(), start.elapsed().as_millis(), m.name);
+    if diag::on("missing") { trace!("missing", "{}", modules::unresolved_summary()) }
     modules::run_tls_callbacks(m, 1);
     // SAFETY: the entry point of a loaded and bound program, on a prepared thread.
     let code = unsafe { abi::thread_run(m.base + m.entry, intoxicated_studio::teb::peb(), 0, 0) } as u32;

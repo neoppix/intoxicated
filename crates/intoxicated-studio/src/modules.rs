@@ -522,5 +522,6 @@ pub fn unresolved_summary() -> String {
     let mut all: Vec<&str> = list().iter().filter_map(|m| m.unresolved.get()).flatten().map(|s| s.as_str()).collect();
     all.sort();
     all.dedup();
-    format!("  {} modules loaded, {} different imports still missing\n", list().len(), all.len())
+    let names = if crate::diag::on("missing") { all.join("\n    ") } else { String::new() };
+    format!("  {} modules loaded, {} different imports still missing\n    {names}\n", list().len(), all.len())
 }

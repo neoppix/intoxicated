@@ -31,8 +31,9 @@ fn build(name: &str) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let header = std::fs::read_to_string(src.join("win.h")).unwrap();
     let names: Vec<&str> = header.lines().filter_map(|l| l.strip_prefix("IMP ")?.split_once("__stdcall ")?.1.split('(').next()).collect();
-    let k = import_library(&dir, "kernel32.dll", &names);
     let own = std::fs::read_to_string(src.join(format!("{name}.cpp"))).unwrap();
+    let more = own.lines().filter_map(|l| l.strip_prefix("IMP ")?.split_once("__stdcall ")?.1.split('(').next());
+    let k = import_library(&dir, "kernel32.dll", &names.into_iter().chain(more).collect::<Vec<_>>());
     let names: Vec<&str> = own.lines().filter_map(|l| l.strip_prefix("NET ")?.split_once("__stdcall ")?.1.split('(').next()).collect();
     let n = import_library(&dir, "ws2_32.dll", &names);
     let v = import_library(&dir, "vcruntime140.dll", &["_CxxThrowException", "__CxxFrameHandler3", "__C_specific_handler", "__std_terminate", "memset", "memcpy"]);
@@ -102,4 +103,10 @@ fn threads() {
 #[ignore = "needs clang 19 and INTOXICATED_STUDIO_DIR"]
 fn sockets() {
     passes("sockets", 19);
+}
+
+#[test]
+#[ignore = "needs clang 19 and INTOXICATED_STUDIO_DIR"]
+fn pipes() {
+    passes("pipes", 13);
 }

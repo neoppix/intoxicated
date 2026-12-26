@@ -444,6 +444,23 @@ unsafe fn connected(fd: i32) -> Option<Result<(), i32>> {
     Some(if e == 0 { Ok(()) } else { Err(e) })
 }
 
+/// Completion routines of pending ReadFileEx and WriteFileEx calls, by
+/// OVERLAPPED, with the thread each one runs on.
+static ROUTINES: Mutex<Vec<(usize, Arc<Object>, usize)>> = Mutex::new(Vec::new());
+
+fn has_routine(ov: usize) -> bool { ROUTINES.lock().unwrap().iter().any(|r| r.0 == ov) }
+
+/// ReadFileEx and WriteFileEx: the result goes to `routine` once the calling
+/// thread waits alertably. The event field belongs to the caller.
+pub unsafe fn transfer_ex(h: usize, buf: usize, n: u32, ov: usize, routine: usize, write: bool) -> i32 {
+    let Some(me) = object::get(object::CURRENT_THREAD) else { bad(6); return 0 };
+    ROUTINES.lock().unwrap().push((ov, me, routine));
+    let good = transfer(h, buf, n, std::ptr::null_mut(), ov as *mut Overlapped, write) != 0;
+    if good || teb::last_error() == 997 { teb::set_last_error(0); return 1 }
+    ROUTINES.lock().unwrap().retain(|r| r.0 != ov);
+    0
+}
+
 /// Finishes an overlapped operation. Safe on threads without a TEB.
 unsafe fn finish(o: &Object, ov: usize, r: Result<usize, i32>, immediate: bool) {
     let ov = ov as *mut Overlapped;
@@ -452,6 +469,12 @@ unsafe fn finish(o: &Object, ov: usize, r: Result<usize, i32>, immediate: bool) 
     // The end of a pipe has a status of its own.
     let st = if st == 0xc000_020d && s.family == libc::AF_UNIX { 0xc000_014b } else { st };
     (*ov).high = n;
+    let routine = { let mut l = ROUTINES.lock().unwrap(); l.iter().position(|r| r.0 == ov as usize).map(|i| l.swap_remove(i)) };
+    if let Some((_, thread, f)) = routine {
+        AtomicUsize::from_ptr(std::ptr::addr_of_mut!((*ov).internal)).store(st as usize, Release);
+        super::thread::queue_apc(&thread, f, [ntdll::status_to_error(st) as usize, n, ov as usize]);
+        return;
+    }
     let ev = (*ov).event & !1;
     let skip = immediate && s.link.skip_port_on_success.load(Relaxed);
     // The program may free `ov` as soon as it sees the status, so the event
@@ -575,7 +598,7 @@ unsafe fn perform(o: &Arc<Object>, s: &Socket, mut kind: Kind, ov: usize, count:
     if ov != 0 {
         let p = ov as *mut Overlapped;
         (*p).internal = 0x103;
-        if (*p).event & !1 != 0 {
+        if (*p).event & !1 != 0 && !has_routine(ov) {
             super::sync::ResetEvent((*p).event & !1);
         }
         let mut q = s.queues.lock().unwrap();

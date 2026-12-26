@@ -436,6 +436,19 @@ unsafe fn transfer(h: usize, buf: usize, n: u32, out: *mut u32, ov: *mut Overlap
     complete(&o, f, ov, r, out)
 }
 
+unsafe fn transfer_ex(h: usize, buf: usize, n: u32, ov: *mut Overlapped, routine: usize, write: bool) -> i32 {
+    let Some(o) = object::get(h) else { return fail(6) };
+    if matches!(o.body, Body::Socket(_)) { return super::net::transfer_ex(h, buf, n, ov as usize, routine, write) }
+    // Files are done at once; only the report waits. A copy keeps the
+    // caller's event out of it.
+    let mut own = Overlapped { internal: 0, high: 0, offset: (*ov).offset, event: 1 };
+    let mut got = 0;
+    if transfer(h, buf, n, &mut got, &mut own, write) == 0 { return 0 }
+    ((*ov).internal, (*ov).high) = (0, got as usize);
+    if let Some(t) = object::get(object::CURRENT_THREAD) { super::thread::queue_apc(&t, routine, [0, got as usize, ov as usize]); }
+    1
+}
+
 fn attributes(p: &Path, m: &std::fs::Metadata) -> u32 {
     let mut a = 0;
     if m.is_dir() {
@@ -786,6 +799,8 @@ api! { exports "kernel32.dll";
         create(&wide(n), a, d, if x.is_null() { 0 } else { *x.add(1) | *x.add(2) })
     }
     [full] fn ReadFile(h: usize, p: usize, n: u32, out: *mut u32, ov: *mut Overlapped) -> i32 { transfer(h, p, n, out, ov, false) }
+    [full] fn ReadFileEx(h: usize, p: usize, n: u32, ov: *mut Overlapped, routine: usize) -> i32 { transfer_ex(h, p, n, ov, routine, false) }
+    [full] fn WriteFileEx(h: usize, p: usize, n: u32, ov: *mut Overlapped, routine: usize) -> i32 { transfer_ex(h, p, n, ov, routine, true) }
     [full] fn WriteFile(h: usize, p: usize, n: u32, out: *mut u32, ov: *mut Overlapped) -> i32 { transfer(h, p, n, out, ov, true) }
     [full] fn FlushFileBuffers(h: usize) -> i32 {
         let Some(o) = object::get(h) else { return fail(6) };
