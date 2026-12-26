@@ -945,6 +945,7 @@ fn set_cursor(h: usize) -> usize {
     let old = CURSOR.swap(h, Relaxed);
     let q = msg::mine();
     let c = x_cursor(h);
+    if old != h { trace!("cursor", "{h:#x} is X cursor {c:#x} over {:#x}: {}", q.hover(), match icon(h) { None => "hidden".into(), Some(Icon::Named(n)) => n.to_string(), Some(Icon::Image { w, h, hot, pixels, .. }) => format!("{w}x{h} at {hot:?}, {} visible pixels", pixels.iter().filter(|p| **p >> 24 != 0).count()) }) }
     for w in [q.hover(), q.capture()] {
         let xid = with(w, |v| if v.xcursor != c { v.xcursor = c; v.xid } else { 0 }).unwrap_or(0);
         if xid != 0 {
@@ -1462,7 +1463,11 @@ api! { exports "user32.dll";
     [partial "standard shapes only"] fn LoadCursorA(m: usize, id: usize) -> usize { LoadCursorW(m, id) }
     [optional "the window manager shows its own icon until the program sets one"] fn LoadIconW(_m: usize, _id: usize) -> usize { 0 }
     [optional "the window manager shows its own icon until the program sets one"] fn LoadIconA(_m: usize, _id: usize) -> usize { 0 }
-    [optional "image resources are not read; callers check for failure"] fn LoadImageW(_m: usize, _n: usize, _t: u32, _w: i32, _h: i32, _f: u32) -> usize { fail(1813) as usize }
+    [partial "standard cursors only; callers check for failure"] fn LoadImageW(m: usize, id: usize, kind: u32, _w: i32, _h: i32, _f: u32) -> usize {
+        // IMAGE_CURSOR
+        if m == 0 && kind == 2 && named_cursor(id).is_some() { return 0x0200_0000 + id }
+        fail(1813) as usize
+    }
     [full] fn CreateIconIndirect(p: *const u8) -> usize { make_icon(p) }
     [full] fn CreateCursor(_i: usize, hx: i32, hy: i32, w: i32, h: i32, and: *const u8, xor: *const u8) -> usize {
         let s = (w as usize).div_ceil(16) * 2;

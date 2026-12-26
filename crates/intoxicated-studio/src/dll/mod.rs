@@ -8,6 +8,7 @@ pub mod file;
 pub mod heap;
 pub mod interfaces;
 pub mod library;
+pub mod locks;
 pub mod memory;
 pub mod net;
 pub mod ntdll;

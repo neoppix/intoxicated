@@ -102,6 +102,7 @@ fn run(o: &Options) -> ExitCode {
     o.dirs.iter().for_each(|d| modules::add_dir(d));
     let line: Vec<String> = std::iter::once(format!("C:\\Studio\\{name}")).chain(o.args.iter().cloned()).map(|a| quote(&a)).collect();
     dll::system::set_command_line(&line.join(" "));
+    intoxicated_studio::shared::announce(&format!("C:\\Studio\\{name}"));
     let start = std::time::Instant::now();
     let m = match modules::load_main(&name) {
         Ok(m) => m,

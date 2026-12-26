@@ -3,7 +3,7 @@
 use super::{errno, fail, give_wide, narrow, wide};
 use crate::object::{self, Body, Object, State};
 use crate::{api, teb, trace, warn_once};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// Starts another Windows program in a runtime of its own.
 unsafe fn start(app: Option<String>, line: String, info: *mut u8) -> i32 {
@@ -34,30 +34,55 @@ unsafe fn start(app: Option<String>, line: String, info: *mut u8) -> i32 {
     1
 }
 
+struct Snapshot { all: Vec<(u32, String)>, next: AtomicUsize }
+
+unsafe fn next_process(h: usize, p: *mut u8, first: bool) -> i32 {
+    let Some(o) = object::get(h) else { return fail(6) };
+    let Body::Other(b) = &o.body else { return fail(6) };
+    let Some(s) = b.downcast_ref::<Snapshot>() else { return fail(6) };
+    if first { s.next.store(0, Relaxed) }
+    let Some((id, path)) = s.all.get(s.next.fetch_add(1, Relaxed)) else { return fail(18) };
+    // PROCESSENTRY32: id 8, threads 28, parent 32, name 44.
+    let me = *id == std::process::id();
+    *(p.add(8) as *mut u32) = *id;
+    *(p.add(28) as *mut u32) = if me { teb::pthreads().len() as u32 } else { 1 };
+    *(p.add(32) as *mut u32) = if me { libc::getppid() as u32 } else { 1 };
+    super::give_narrow(path.rsplit('\\').next().unwrap_or(""), p.add(44), 260);
+    1
+}
+
+/// A process we did not start: its end is noticed through kqueue.
+pub fn watch(pid: u32) -> std::sync::Arc<Object> {
+    let o = Object::new(State::Process { pid: pid as i32, code: None });
+    let seen = std::sync::Arc::downgrade(&o);
+    std::thread::spawn(move || {
+        // SAFETY: a private kqueue with one filter on another process.
+        unsafe {
+            let q = libc::kqueue();
+            let mut e: libc::kevent = std::mem::zeroed();
+            (e.ident, e.filter, e.flags, e.fflags) = (pid as usize, libc::EVFILT_PROC, libc::EV_ADD, libc::NOTE_EXIT);
+            let mut out = e;
+            if libc::kevent(q, &e, 1, &mut out, 1, std::ptr::null()) < 0 { out.data = 0 }
+            libc::close(q);
+            if let Some(o) = seen.upgrade() { o.update(|s| { if let State::Process { code, .. } = s { *code = Some((out.data >> 8 & 0xff) as u32) } ((), true) }) }
+        }
+    });
+    o
+}
+
 api! { exports "kernel32.dll";
     [partial "no inherited handles or environment block"] fn CreateProcessW(app: *const u16, line: *const u16, _pa: usize, _ta: usize, _inherit: i32, _f: u32, _env: usize, _dir: usize, _si: usize, info: *mut u8) -> i32 { start((!app.is_null()).then(|| wide(app)), if line.is_null() { String::new() } else { wide(line) }, info) }
     [partial "no inherited handles or environment block"] fn CreateProcessA(app: *const i8, line: *const i8, _pa: usize, _ta: usize, _inherit: i32, _f: u32, _env: usize, _dir: usize, _si: usize, info: *mut u8) -> i32 { start((!app.is_null()).then(|| narrow(app)), if line.is_null() { String::new() } else { narrow(line) }, info) }
-    [partial "lists this process only"] fn CreateToolhelp32Snapshot(f: u32, _p: u32) -> usize {
+    [partial "lists instances of this runtime"] fn CreateToolhelp32Snapshot(f: u32, _p: u32) -> usize {
         if f & 2 == 0 { warn_once!("snapshot of kind {f:#x} is not supported"); fail(5); return usize::MAX }
-        object::insert(Object::with(State::Ready, Body::Other(Box::new(AtomicUsize::new(0))), ""))
+        object::insert(Object::with(State::Ready, Body::Other(Box::new(Snapshot { all: crate::shared::instances(), next: AtomicUsize::new(0) })), ""))
     }
-    [full] fn Process32First(h: usize, p: *mut u8) -> i32 {
-        let Some(o) = object::get(h) else { return fail(6) };
-        if !matches!(o.body, Body::Other(_)) { return fail(6) }
-        // PROCESSENTRY32: id 8, threads 28, parent 32, name 44.
-        *(p.add(8) as *mut u32) = std::process::id();
-        *(p.add(28) as *mut u32) = teb::pthreads().len() as u32;
-        *(p.add(32) as *mut u32) = libc::getppid() as u32;
-        let n = super::library::path_of(0).unwrap_or_default();
-        super::give_narrow(n.rsplit('\\').next().unwrap_or(""), p.add(44), 260);
-        1
-    }
-    [full] fn Process32Next(_h: usize, _p: *mut u8) -> i32 { fail(18) }
-    [partial "this process only"] fn K32GetProcessImageFileNameA(h: usize, out: *mut u8, n: u32) -> u32 {
-        let me = h == object::CURRENT_PROCESS || object::get(h).is_some_and(|o| o.update(|s| (matches!(s, State::Process { pid, .. } if *pid as u32 == std::process::id()), false)));
-        if !me { return fail(5) as u32 }
-        let p = super::library::path_of(0).unwrap_or_default();
-        let p = format!("\\Device\\HarddiskVolume1{}", p.get(2..).unwrap_or(""));
+    [full] fn Process32First(h: usize, p: *mut u8) -> i32 { next_process(h, p, true) }
+    [full] fn Process32Next(h: usize, p: *mut u8) -> i32 { next_process(h, p, false) }
+    [partial "instances of this runtime"] fn K32GetProcessImageFileNameA(h: usize, out: *mut u8, n: u32) -> u32 {
+        let id = if h == object::CURRENT_PROCESS { Some(std::process::id()) } else { object::get(h).and_then(|o| o.update(|s| (if let State::Process { pid, .. } = s { Some(*pid as u32) } else { None }, false))) };
+        let Some(p) = id.and_then(|id| crate::shared::instances().into_iter().find(|i| i.0 == id)) else { return fail(5) as u32 };
+        let p = format!("\\Device\\HarddiskVolume1{}", p.1.get(2..).unwrap_or(""));
         let r = super::give_narrow(&p, out, n);
         if r >= n { fail(122) as u32 } else { r }
     }

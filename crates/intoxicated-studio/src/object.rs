@@ -6,6 +6,7 @@
 //! instructions. The locks games actually contend on (critical sections, SRW
 //! locks, condition variables, WaitOnAddress) never come here; see dll/sync.rs.
 
+use crate::shared::{self, Shared};
 use crate::{abi, futex, teb};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -28,6 +29,8 @@ pub struct Object {
     state: UnsafeCell<State>,
     waiters: UnsafeCell<Vec<*const AtomicU32>>,
     pub body: Body,
+    /// Where the state really is, if other processes see it.
+    shared: Option<Shared>,
 }
 
 pub enum Body {
@@ -61,13 +64,27 @@ impl Object {
         Self::with(state, Body::None, "")
     }
     pub fn with(state: State, body: Body, name: &str) -> Arc<Object> {
-        Arc::new(Object { name: name.into(), state: state.into(), waiters: Vec::new().into(), body })
+        Arc::new(Object { name: name.into(), state: state.into(), waiters: Vec::new().into(), body, shared: None })
+    }
+    /// An event, semaphore or mutex that other processes can open by name.
+    /// The flag says one of them has it already.
+    pub fn everywhere(state: State, name: &str) -> (Arc<Object>, bool) {
+        let _g = lock();
+        let gate = shared::gate();
+        let s = gate.as_ref().and_then(|_| Shared::new(name, &state));
+        if s.is_none() { crate::warn_once!("named objects are not shared with other instances") }
+        let (shared, old) = s.map_or((None, false), |(s, old)| (Some(s), old));
+        (Arc::new(Object { name: name.into(), state: state.into(), waiters: Vec::new().into(), body: Body::None, shared }), old)
     }
     /// Reads or changes the state; `f` returns whether waiters should look.
     pub fn update<R>(&self, f: impl FnOnce(&mut State) -> (R, bool)) -> R {
         let _g = lock();
         // SAFETY: LOCK is held.
-        let (r, signal) = f(unsafe { &mut *self.state.get() });
+        let state = unsafe { &mut *self.state.get() };
+        let gate = self.shared.as_ref().and_then(|s| { let g = shared::gate(); s.load(state); g });
+        let (r, signal) = f(state);
+        if let Some(s) = &self.shared { s.store(state) }
+        drop(gate);
         if signal {
             // SAFETY: LOCK is held; a waiter unregisters under it before its
             // word goes out of scope.
@@ -129,7 +146,20 @@ pub const WAIT_ABANDONED: u32 = 0x80;
 pub const WAIT_IO_COMPLETION: u32 = 0xc0;
 pub const WAIT_TIMEOUT: u32 = 0x102;
 
+/// Tries to end a wait, with the state of shared objects fetched and put
+/// back around it.
 fn attempt(objs: &[Arc<Object>], all: bool, tid: u32) -> Option<u32> {
+    if objs.iter().all(|o| o.shared.is_none()) { return attempt_here(objs, all, tid) }
+    let _gate = shared::gate();
+    // SAFETY: the caller holds LOCK.
+    let each = |f: &dyn Fn(&Shared, &mut State)| for o in objs { if let Some(s) = &o.shared { f(s, unsafe { &mut *o.state.get() }) } };
+    each(&|s, st| s.load(st));
+    let r = attempt_here(objs, all, tid);
+    if r.is_some() { each(&|s, st| s.store(st)) }
+    r
+}
+
+fn attempt_here(objs: &[Arc<Object>], all: bool, tid: u32) -> Option<u32> {
     // SAFETY: the caller holds LOCK.
     let st = |o: &Arc<Object>| unsafe { &mut *o.state.get() };
     if all {
@@ -196,7 +226,10 @@ pub unsafe fn wait(objs: &[Arc<Object>], all: bool, deadline: Option<Instant>, a
             break WAIT_IO_COMPLETION;
         }
         drop(g);
-        let in_time = futex::wait(&word, 0, deadline);
+        // Other processes cannot wake us; look again every few milliseconds.
+        let look = objs.iter().any(|o| o.shared.is_some()).then(|| Instant::now() + std::time::Duration::from_millis(4));
+        let until = match (deadline, look) { (Some(d), Some(l)) => Some(d.min(l)), (d, l) => d.or(l) };
+        let in_time = futex::wait(&word, 0, until) || until != deadline;
         g = lock();
         word.store(0, Ordering::Relaxed);
         if let Some(r) = attempt(objs, all, tid) {
@@ -285,21 +318,63 @@ pub fn close(handle: usize) -> bool {
     old.is_some()
 }
 
-/// Opens or creates a named object. The flag says it existed already.
-pub fn named(name: &str, make: impl FnOnce() -> Arc<Object>) -> (Arc<Object>, bool) {
-    if name.is_empty() {
-        return (make(), false);
-    }
-    let mut n = NAMED.lock().unwrap();
+fn known(n: &mut Vec<std::sync::Weak<Object>>, name: &str) -> Option<Arc<Object>> {
     n.retain(|w| w.strong_count() > 0);
-    if let Some(o) = n.iter().filter_map(|w| w.upgrade()).find(|o| o.name == name) {
-        return (o, true);
-    }
-    let o = make();
+    n.iter().filter_map(|w| w.upgrade()).find(|o| o.name == name)
+}
+
+/// Opens or creates a named object. The flag says it existed already; `make`
+/// reports whether another process had it.
+pub fn named(name: &str, make: impl FnOnce() -> Option<(Arc<Object>, bool)>) -> Option<(Arc<Object>, bool)> {
+    let mut n = NAMED.lock().unwrap();
+    if let Some(o) = known(&mut n, name) { return Some((o, true)) }
+    let (o, old) = make()?;
     n.push(Arc::downgrade(&o));
-    (o, false)
+    Some((o, old))
+}
+
+/// An event, semaphore or mutex, shared between processes if it has a name.
+pub fn signal(name: &str, state: State) -> (Arc<Object>, bool) {
+    if name.is_empty() { return (Object::new(state), false) }
+    named(name, || Some(Object::everywhere(state, name))).unwrap()
 }
 
 pub fn open_named(name: &str) -> Option<Arc<Object>> {
-    NAMED.lock().unwrap().iter().filter_map(|w| w.upgrade()).find(|o| o.name == name)
+    named(name, || {
+        let (s, state) = gated(|| Shared::open(name))?;
+        Some((Arc::new(Object { name: name.into(), state: state.into(), waiters: Vec::new().into(), body: Body::None, shared: Some(s) }), true))
+    }).map(|r| r.0)
+}
+
+/// Runs `f` while no other process or thread changes shared objects.
+pub fn gated<R>(f: impl FnOnce() -> Option<R>) -> Option<R> {
+    let _l = lock();
+    let _g = shared::gate()?;
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two objects of one name, as two processes would hold them.
+    #[test]
+    fn shared_state_travels() {
+        crate::dll::file::mount("C:", &std::env::temp_dir());
+        let name = format!("intox test {}", std::process::id());
+        let (a, old) = Object::everywhere(State::Semaphore { count: 1, max: 2 }, &name);
+        assert!(!old);
+        let (b, old) = Object::everywhere(State::Semaphore { count: 2, max: 2 }, &name);
+        assert!(old);
+        assert_eq!(attempt(&[b.clone()], false, 4), Some(0));
+        assert_eq!(attempt(&[a.clone()], false, 4), None, "taken through the other");
+        a.update(|s| { if let State::Semaphore { count, .. } = s { *count += 1 } ((), true) });
+        assert_eq!(attempt(&[b.clone()], false, 4), Some(0));
+        drop((a, b));
+        let (c, old) = Object::everywhere(State::Mutex { owner: 0, depth: 0, abandoned: false }, &name);
+        assert!(!old, "all handles were gone");
+        // A process that cannot exist holds it.
+        c.shared.as_ref().unwrap().pretend_owner(i32::MAX as u32);
+        assert_eq!(attempt(&[c], false, 4), Some(WAIT_ABANDONED));
+    }
 }

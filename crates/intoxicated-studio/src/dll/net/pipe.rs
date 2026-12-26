@@ -26,14 +26,20 @@ pub(super) fn closed(id: usize) {
     drop(s);
 }
 
-/// Socket paths are short, so names become numbers.
-fn place(name: &str) -> Option<std::path::PathBuf> {
+/// A directory only this user can enter, for what processes share.
+pub fn private_dir() -> Option<std::path::PathBuf> {
     // SAFETY: no preconditions.
     let me = unsafe { libc::getuid() };
     let dir = std::path::PathBuf::from(format!("/tmp/.intoxicated-studio-{me}"));
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
     let m = std::fs::symlink_metadata(&dir).ok()?;
-    if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 { warn_once!("{} is not private; no named pipes", dir.display()); return None }
+    if !m.is_dir() || m.uid() != me || m.mode() & 0o077 != 0 { warn_once!("{} is not private and not used", dir.display()); return None }
+    Some(dir)
+}
+
+/// Socket paths are short, so names become numbers.
+fn place(name: &str) -> Option<std::path::PathBuf> {
+    let dir = private_dir()?;
     let home = crate::dll::file::to_native("C:\\")?;
     let text = format!("{}|{}", home.display(), name.to_lowercase());
     let h = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));

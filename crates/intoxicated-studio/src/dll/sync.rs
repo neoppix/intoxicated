@@ -234,7 +234,7 @@ fn exists(e: bool) {
 }
 
 unsafe fn event(name: &str, manual: bool, set: bool) -> usize {
-    let (o, old) = object::named(name, || Object::with(State::Event { manual, set }, object::Body::None, name));
+    let (o, old) = object::signal(name, State::Event { manual, set });
     exists(old);
     object::insert(o)
 }
@@ -244,16 +244,14 @@ unsafe fn semaphore(count: i32, max: i32, name: &str) -> usize {
         teb::set_last_error(87);
         return 0;
     }
-    let (o, old) = object::named(name, || Object::with(State::Semaphore { count, max }, object::Body::None, name));
+    let (o, old) = object::signal(name, State::Semaphore { count, max });
     exists(old);
     object::insert(o)
 }
 
 unsafe fn mutex(owned: bool, name: &str) -> usize {
     let owner = if owned { teb::tid() } else { 0 };
-    let (o, old) = object::named(name, || {
-        Object::with(State::Mutex { owner, depth: owned as u32, abandoned: false }, object::Body::None, name)
-    });
+    let (o, old) = object::signal(name, State::Mutex { owner, depth: owned as u32, abandoned: false });
     exists(old);
     object::insert(o)
 }
@@ -454,7 +452,10 @@ api! { exports "kernel32.dll";
     }
     [full] fn CreateWaitableTimerW(_sa: usize, manual: i32, name: *const u16) -> usize {
         let n = wide(name);
-        let (o, old) = object::named(&n, || Object::with(State::Timer { manual: manual != 0, set: false, generation: 0 }, object::Body::None, &n));
+        let (o, old) = {
+            let make = || (Object::with(State::Timer { manual: manual != 0, set: false, generation: 0 }, object::Body::None, &n), false);
+            if n.is_empty() { make() } else { object::named(&n, || Some(make())).unwrap() }
+        };
         exists(old);
         object::insert(o)
     }

@@ -5,7 +5,7 @@
 //! `Z:` is the whole file system, which is how file dialogs reach everything.
 
 use super::system::filetime;
-use super::{errno, fail, give_narrow, give_wide, narrow, ok, to_wide, wide};
+use super::{errno, fail, give_narrow, give_wide, narrow, to_wide, wide};
 use crate::object::{self, Body, Object, State};
 use crate::{api, futex, teb, trace};
 use std::collections::VecDeque;
@@ -166,8 +166,19 @@ impl Link {
     }
 }
 
+/// The inode behind a handle, and what its locks are filed under.
+fn lock_id(h: usize) -> Option<((u64, u64), usize)> {
+    let o = object::get(h)?;
+    let f = file(&o)?;
+    // SAFETY: a zeroed stat is valid and the descriptor is open.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.fd.as_raw_fd(), &mut st) } != 0 { return None }
+    Some(((st.st_dev as u64, st.st_ino as u64), f as *const File as usize))
+}
+
 impl Drop for File {
     fn drop(&mut self) {
+        super::locks::release(self as *const File as usize);
         if self.delete_on_close {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -578,6 +589,15 @@ unsafe fn stat(h: usize) -> Option<(Arc<Object>, std::fs::Metadata)> {
 
 unsafe fn create_mapping(h: usize, protection: u32, size: u64, name: &str) -> usize {
     let mut size = size;
+    if h == usize::MAX && !name.is_empty() {
+        let r = object::named(name, || {
+            let (f, size, old) = object::gated(|| crate::shared::memory(name, size))?;
+            Some((Object::with(State::Ready, Body::Mapping(Mapping { fd: Some(f.into()), size, protection }), name), old))
+        });
+        let Some((o, old)) = r else { return fail(5) as usize };
+        teb::set_last_error(if old { 183 } else { 0 });
+        return object::insert(o);
+    }
     let fd = if h == usize::MAX {
         let fd = libc::shm_open(libc::SHM_ANON, libc::O_RDWR | libc::O_CLOEXEC, 0o600);
         if fd < 0 || libc::ftruncate(fd, size as i64) != 0 {
@@ -597,7 +617,8 @@ unsafe fn create_mapping(h: usize, protection: u32, size: u64, name: &str) -> us
         }
         match fd.try_clone() { Ok(f) => f, Err(_) => return fail(4) as usize }
     };
-    let (o, old) = object::named(name, || Object::with(State::Ready, Body::Mapping(Mapping { fd: Some(fd), size, protection }), name));
+    let make = || (Object::with(State::Ready, Body::Mapping(Mapping { fd: Some(fd), size, protection }), name), false);
+    let (o, old) = if name.is_empty() { make() } else { object::named(name, || Some(make())).unwrap() };
     teb::set_last_error(if old { 183 } else { 0 });
     object::insert(o)
 }
@@ -901,7 +922,13 @@ api! { exports "kernel32.dll";
 
     [full] fn CreateFileMappingW(h: usize, _sa: usize, p: u32, hi: u32, lo: u32, n: *const u16) -> usize { create_mapping(h, p, (hi as u64) << 32 | lo as u64, &wide(n)) }
     [full] fn CreateFileMappingA(h: usize, _sa: usize, p: u32, hi: u32, lo: u32, n: *const i8) -> usize { create_mapping(h, p, (hi as u64) << 32 | lo as u64, &narrow(n)) }
-    [partial "only mappings of this process"] fn OpenFileMappingW(_a: u32, _i: i32, n: *const u16) -> usize { object::open_named(&wide(n)).map_or_else(|| fail(2) as usize, object::insert) }
+    [partial "views of named files only within this process"] fn OpenFileMappingW(_a: u32, _i: i32, n: *const u16) -> usize {
+        let n = wide(n);
+        object::named(&n, || {
+            let (f, size, _) = object::gated(|| crate::shared::memory(&n, 0))?;
+            Some((Object::with(State::Ready, Body::Mapping(Mapping { fd: Some(f.into()), size, protection: 4 }), &n), true))
+        }).map_or_else(|| fail(2) as usize, |(o, _)| object::insert(o))
+    }
     [full] fn MapViewOfFile(h: usize, a: u32, hi: u32, lo: u32, n: usize) -> usize { map_view(h, a, (hi as u64) << 32 | lo as u64, n, 0) }
     [full] fn MapViewOfFileEx(h: usize, a: u32, hi: u32, lo: u32, n: usize, at: usize) -> usize { map_view(h, a, (hi as u64) << 32 | lo as u64, n, at) }
     [full] fn UnmapViewOfFile(p: usize) -> i32 {
@@ -960,16 +987,21 @@ api! { exports "kernel32.dll";
     }
     [partial "for sockets, cancels for all threads"] fn CancelIo(h: usize) -> i32 { super::watch::cancel(h); super::net::cancel(h, 0); 1 }
     [full] fn CancelIoEx(h: usize, ov: usize) -> i32 { if super::watch::cancel(h) || super::net::cancel(h, ov) { 1 } else { fail(1168) } }
-    [full] fn LockFileEx(h: usize, flags: u32, _r: u32, _lo: u32, _hi: u32, _ov: usize) -> i32 {
-        let Some(o) = object::get(h) else { return fail(6) };
-        let Some(f) = file(&o) else { return fail(6) };
-        let op = if flags & 2 != 0 { libc::LOCK_EX } else { libc::LOCK_SH } | if flags & 1 != 0 { libc::LOCK_NB } else { 0 };
-        ok(libc::flock(f.fd.as_raw_fd(), op) == 0 || { fail(33); false })
+    [partial "reads and writes do not check the locks of others"] fn LockFileEx(h: usize, flags: u32, _r: u32, lo: u32, hi: u32, ov: *const u8) -> i32 {
+        let Some((id, owner)) = lock_id(h) else { return fail(6) };
+        let (start, len) = (*(ov.add(16) as *const u64), lo as u64 | (hi as u64) << 32);
+        let mut wait = 1;
+        while !super::locks::lock(id, owner, start, len, flags & 2 != 0) {
+            // LOCKFILE_FAIL_IMMEDIATELY
+            if flags & 1 != 0 { return fail(33) }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            wait = (wait * 2).min(20);
+        }
+        1
     }
-    [full] fn UnlockFileEx(h: usize, _r: u32, _lo: u32, _hi: u32, _ov: usize) -> i32 {
-        let Some(o) = object::get(h) else { return fail(6) };
-        let Some(f) = file(&o) else { return fail(6) };
-        ok(libc::flock(f.fd.as_raw_fd(), libc::LOCK_UN) == 0)
+    [full] fn UnlockFileEx(h: usize, _r: u32, lo: u32, hi: u32, ov: *const u8) -> i32 {
+        let Some((id, owner)) = lock_id(h) else { return fail(6) };
+        if super::locks::unlock(id, owner, *(ov.add(16) as *const u64), lo as u64 | (hi as u64) << 32) { 1 } else { fail(158) }
     }
 }
 

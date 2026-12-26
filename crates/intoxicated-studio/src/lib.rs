@@ -21,5 +21,6 @@ pub mod object;
 pub mod pe;
 pub mod registry;
 pub mod seh;
+pub mod shared;
 pub mod teb;
 pub mod unwind;

@@ -313,7 +313,7 @@ api! { exports "kernel32.dll";
         crate::diag::fatal(&format!("TerminateProcess on itself with code {code:#x}"), Some(&c))
     }
     [full] fn OpenProcess(_a: u32, _i: i32, id: u32) -> usize {
-        if id == std::process::id() { object::insert(Object::new(State::Process { pid: id as i32, code: None })) } else { fail(87) as usize }
+        if id == std::process::id() { object::insert(Object::new(State::Process { pid: id as i32, code: None })) } else if crate::shared::instances().iter().any(|i| i.0 == id) { object::insert(super::process::watch(id)) } else { fail(87) as usize }
     }
     [full] fn GetExitCodeProcess(h: usize, out: *mut u32) -> i32 {
         if h == object::CURRENT_PROCESS { *out = 0x103; return 1 }
