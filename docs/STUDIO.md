@@ -36,7 +36,8 @@ tested on a real desktop. Memory stayed
 between 2.7 and 2.8 GB. A large place from Roblox's servers opened and played
 with graphics at level 21, using about 4.4 GB.
 
-Not measured: frame rate. The virtual display copies every picture through the
+Studio renders with Vulkan on the graphics card, checked in its log and with
+`nvidia-smi pmon`. Not measured: frame rate. The virtual display copies every picture through the
 CPU, which is far slower than a real screen.
 
 ## AI clients (MCP)
