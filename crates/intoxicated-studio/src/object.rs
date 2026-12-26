@@ -40,6 +40,8 @@ pub enum Body {
     Port(crate::dll::file::Port),
     Socket(crate::dll::net::Socket),
     Thread(crate::dll::thread::Control),
+    /// A list of processes or a watched directory.
+    Other(Box<dyn std::any::Any + Send + Sync>),
 }
 
 // SAFETY: `state` and `waiters` are only touched with LOCK held.

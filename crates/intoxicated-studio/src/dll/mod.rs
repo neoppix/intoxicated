@@ -1,14 +1,19 @@
 //! Our implementations of Windows DLLs, one file per area.
 
+pub mod acl;
+pub mod cert;
 pub mod console;
 pub mod crypto;
 pub mod file;
 pub mod heap;
+pub mod interfaces;
 pub mod library;
 pub mod memory;
 pub mod net;
 pub mod ntdll;
 pub mod ole;
+pub mod pool;
+pub mod process;
 pub mod reg;
 pub mod rtl;
 pub mod security;
@@ -17,6 +22,7 @@ pub mod sync;
 pub mod system;
 pub mod text;
 pub mod thread;
+pub mod watch;
 pub mod winmm;
 
 use crate::registry::{Export, Fidelity};
@@ -27,7 +33,8 @@ pub fn all() -> Vec<Export> {
     for f in [
         sync::exports, thread::exports, heap::exports, memory::exports, rtl::exports, library::exports,
         system::exports, text::exports, file::exports, ntdll::exports, reg::exports, console::exports, winmm::exports,
-        ole::exports, shell::exports, net::exports, security::exports, net::extensions::exports, crypto::exports, crypto::primitives::exports,
+        ole::exports, shell::exports, acl::exports, cert::exports, interfaces::exports, pool::exports, process::exports, process::parts::all, watch::exports, net::exports, net::pipe::exports, security::exports,
+        crate::win::user::exports, crate::win::gdi::exports, crate::win::clip::exports, crate::win::menu::exports, crate::win::shell::exports, crate::win::shell::parts::all, net::extensions::exports, crypto::exports, crypto::primitives::exports,
     ] {
         v.extend(f());
     }
@@ -46,6 +53,8 @@ pub fn all() -> Vec<Export> {
 pub fn ordinal(dll: &str, n: u16) -> Option<&'static str> {
     let t: &[(u16, &'static str)] = match dll {
         "ws2_32.dll" => &net::ORDINALS,
+        "oleaut32.dll" => &[(2, "SysAllocString"), (6, "SysFreeString"), (7, "SysStringLen"), (8, "VariantInit"), (9, "VariantClear")],
+        "comctl32.dll" => &[(410, "SetWindowSubclass"), (411, "GetWindowSubclass"), (412, "RemoveWindowSubclass"), (413, "DefSubclassProc")],
         _ => return None,
     };
     t.iter().find(|(i, _)| *i == n).map(|(_, s)| *s)

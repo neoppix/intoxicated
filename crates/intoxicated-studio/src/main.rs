@@ -75,6 +75,10 @@ fn prepare(o: &Options) -> std::io::Result<()> {
         dll::system::set_env(k, Some(v));
     }
     dll::system::set_env("NUMBER_OF_PROCESSORS", Some(&intoxicated_studio::teb::cpus().to_string()));
+    // Qt draws text with the FreeType it carries instead of asking GDI.
+    dll::system::set_env("QT_QPA_PLATFORM", Some("windows:fontengine=freetype"));
+    dll::reg::set_fonts(intoxicated_studio::win::gdi::registry_fonts());
+    let _ = dll::net::POST.set(intoxicated_studio::win::msg::post_from_anywhere);
     // Anything named WIN_* is passed through without the prefix.
     for (k, v) in std::env::vars() {
         if let Some(k) = k.strip_prefix("WIN_") {

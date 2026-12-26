@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// S-1-5-21-a-b-c-1001: made from the FreeBSD user id, stable across runs.
-fn user() -> Vec<u8> {
+pub fn user() -> Vec<u8> {
     // SAFETY: no preconditions.
     sid(5, &[21, 0x4652_4545, 0x4253_4400, unsafe { libc::getuid() }, 1001])
 }
 
-fn sid(authority: u8, subs: &[u32]) -> Vec<u8> {
+pub fn sid(authority: u8, subs: &[u32]) -> Vec<u8> {
     let mut v = vec![1, subs.len() as u8, 0, 0, 0, 0, 0, authority];
     subs.iter().for_each(|s| v.extend(s.to_le_bytes()));
     v
@@ -27,7 +27,7 @@ unsafe fn sid_len(p: *const u8) -> usize {
     8 + 4 * *p.add(1) as usize
 }
 
-unsafe fn sid_at<'a>(p: *const u8) -> &'a [u8] {
+pub unsafe fn sid_at<'a>(p: *const u8) -> &'a [u8] {
     std::slice::from_raw_parts(p, sid_len(p))
 }
 
@@ -162,7 +162,7 @@ fn save(path: &PathBuf, m: &BTreeMap<(String, u32), Credential>) -> std::io::Res
     std::fs::rename(tmp, path)
 }
 
-unsafe fn ace(acl: *mut u8, mask: u32, s: *const u8) -> i32 {
+pub unsafe fn ace(acl: *mut u8, mask: u32, s: *const u8) -> i32 {
     let (size, count) = (*(acl.add(2) as *const u16) as usize, *(acl.add(4) as *const u16));
     let mut at = 8;
     for _ in 0..count { at += *(acl.add(at + 2) as *const u16) as usize }
@@ -176,7 +176,7 @@ unsafe fn ace(acl: *mut u8, mask: u32, s: *const u8) -> i32 {
 }
 
 /// Fields of an absolute SECURITY_DESCRIPTOR: owner 8, group 16, access list 32.
-unsafe fn describe(sd: *mut u8, at: usize, p: usize, present: bool, flag: u16) -> i32 {
+pub unsafe fn describe(sd: *mut u8, at: usize, p: usize, present: bool, flag: u16) -> i32 {
     if *sd != 1 { return fail(1305) }
     let c = sd.add(2) as *mut u16;
     *c = if present { *c | flag } else { *c & !flag };

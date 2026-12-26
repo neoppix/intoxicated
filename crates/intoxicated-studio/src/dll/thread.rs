@@ -296,7 +296,7 @@ unsafe fn unregister(h: usize, wait: bool) -> i32 {
     1
 }
 
-fn event() -> Arc<Object> {
+pub fn event() -> Arc<Object> {
     Object::new(State::Event { manual: true, set: false })
 }
 

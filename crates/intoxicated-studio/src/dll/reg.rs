@@ -54,6 +54,9 @@ impl Key {
         (k, new)
     }
     fn dump(&self, path: &str, out: &mut String) {
+        if path == VOLATILE {
+            return;
+        }
         if !self.values.is_empty() || self.children.is_empty() {
             *out += &format!("[{path}]\n");
             for (n, t, d) in self.values.values() {
@@ -82,6 +85,16 @@ fn parse(text: &str, root: &mut Key) {
         let n = n.replace("\\n", "\n").replace("\\\\", "\\");
         root.make(&at).0.values.insert(n.to_lowercase(), (n, t, d));
     }
+}
+
+/// Keys filled in at every start instead of being saved.
+const VOLATILE: &str = "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
+
+/// Lists the installed fonts, as name and file.
+pub fn set_fonts(l: Vec<(String, String)>) {
+    let mut s = store();
+    let k = s.root.make(VOLATILE).0;
+    k.values = l.into_iter().map(|(n, f)| (n.to_lowercase(), (n, 1, bytes(&f)))).collect();
 }
 
 /// Loads the saved registry and adds what a fresh Windows would have.

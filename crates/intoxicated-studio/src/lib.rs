@@ -11,6 +11,7 @@
 pub mod abi;
 pub mod diag;
 pub mod dll;
+pub mod win;
 pub mod fault;
 pub mod futex;
 pub mod modules;

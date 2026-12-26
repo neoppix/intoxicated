@@ -17,7 +17,9 @@ fn load(name: &str) -> usize {
         crate::teb::set_last_error(0);
         return h;
     }
-    match modules::load(name) {
+    // A full path names one file; anything else is searched for.
+    let file = if name.contains(['\\', '/']) { super::file::to_native(name).filter(|p| p.is_file()) } else { None };
+    match file.map_or_else(|| modules::load(name), modules::load_file) {
         Ok(m) => m.base,
         Err(e) => {
             trace!("probes", "LoadLibrary {name}: {e}");

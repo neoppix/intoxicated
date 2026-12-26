@@ -17,6 +17,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+pub mod pipe;
+
 pub struct Socket {
     fd: OwnedFd,
     id: usize,
@@ -281,6 +283,9 @@ impl Drop for Socket {
         if let Some(m) = SOCKETS.lock().unwrap().as_mut() {
             m.remove(&self.id);
         }
+        if self.family == libc::AF_UNIX {
+            pipe::closed(self.id);
+        }
     }
 }
 
@@ -363,6 +368,10 @@ unsafe fn attempt(s: &Socket, k: &mut Kind) -> Option<Result<usize, i32>> {
                 *((*msg + 32) as *mut u32) = 0;
                 *((*msg + 48) as *mut u32) = if m.msg_flags & libc::MSG_TRUNC != 0 { 0x100 } else { 0 };
             }
+            // The end of a pipe is an error, not an empty read.
+            if s.family == libc::AF_UNIX && r == Ok(0) && bufs.iter().any(|b| b.iov_len > 0) {
+                return Some(Err(libc::EPIPE));
+            }
             if r.is_ok() && m.msg_flags & libc::MSG_TRUNC != 0 {
                 return Some(Err(libc::EMSGSIZE));
             }
@@ -440,6 +449,8 @@ unsafe fn finish(o: &Object, ov: usize, r: Result<usize, i32>, immediate: bool) 
     let ov = ov as *mut Overlapped;
     let (n, st) = match r { Ok(n) => (n, 0), Err(e) => (0, status(e)) };
     let s = sock(o).unwrap();
+    // The end of a pipe has a status of its own.
+    let st = if st == 0xc000_020d && s.family == libc::AF_UNIX { 0xc000_014b } else { st };
     (*ov).high = n;
     let ev = (*ov).event & !1;
     let skip = immediate && s.link.skip_port_on_success.load(Relaxed);
@@ -652,6 +663,7 @@ unsafe fn cancel_on(o: &Object, s: &Socket, ov: usize) -> bool {
             l.retain(|op| if ov == 0 || op.ov == ov { hit.push(op.ov); false } else { true });
         }
     }
+    hit.extend(pipe::cancel(o, ov));
     for ov in &hit {
         finish(o, *ov, Err(libc::ECANCELED), false);
     }
@@ -662,6 +674,9 @@ unsafe fn cancel_on(o: &Object, s: &Socket, ov: usize) -> bool {
 pub unsafe fn transfer(h: usize, buf: usize, n: u32, out: *mut u32, ov: *mut Overlapped, write: bool) -> i32 {
     let b = [n as usize, buf];
     let r = if write { WSASend(h, b.as_ptr() as usize, 1, out, 0, ov as usize, 0) } else { WSARecv(h, b.as_ptr() as usize, 1, out, &mut 0, ov as usize, 0) };
+    if r != 0 && object::get(h).as_deref().and_then(sock).is_some_and(|s| s.family == libc::AF_UNIX) {
+        pipe::translate();
+    }
     (r == 0) as i32
 }
 

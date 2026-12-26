@@ -81,6 +81,7 @@ pub fn peb() -> usize {
         put(p + 0x20, params);
         put(p + 0x30, crate::dll::heap::PROCESS_HEAP);
         put(p + 0xb8, cpus() as u32);
+        put(p + 0x110, crate::dll::sync::loader_lock_address());
         put(p + 0x118, 10u32);
         put(p + 0x11c, 0u32);
         put(p + 0x120, WINDOWS_BUILD as u16);

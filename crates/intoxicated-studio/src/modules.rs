@@ -323,7 +323,16 @@ fn read_tls(img: &mut [u8], base: usize, dir: (usize, usize)) -> pe::Result<Opti
 /// Loads a DLL and everything it needs, and initialises it.
 pub fn load(name: &str) -> Result<&'static Module, LoadError> {
     let _l = crate::dll::sync::loader_lock();
-    let m = map_and_bind(name)?;
+    let m = map_and_bind(name, None)?;
+    init(m, &mut Vec::new())?;
+    Ok(m)
+}
+
+/// The same for a file named by its full path.
+pub fn load_file(path: PathBuf) -> Result<&'static Module, LoadError> {
+    let _l = crate::dll::sync::loader_lock();
+    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let m = map_and_bind(&name, Some(path))?;
     init(m, &mut Vec::new())?;
     Ok(m)
 }
@@ -331,7 +340,7 @@ pub fn load(name: &str) -> Result<&'static Module, LoadError> {
 /// Loads the program itself without starting it.
 pub fn load_main(name: &str) -> Result<&'static Module, LoadError> {
     let _l = crate::dll::sync::loader_lock();
-    let m = map_and_bind(name)?;
+    let m = map_and_bind(name, None)?;
     let _ = MAIN.set(m);
     // SAFETY: the PEB is ours; 0x10 is ImageBaseAddress.
     unsafe { ((teb::peb() + 0x10) as *mut usize).write(m.base) };
@@ -342,12 +351,12 @@ pub fn load_main(name: &str) -> Result<&'static Module, LoadError> {
     Ok(m)
 }
 
-fn map_and_bind(name: &str) -> Result<&'static Module, LoadError> {
+fn map_and_bind(name: &str, path: Option<PathBuf>) -> Result<&'static Module, LoadError> {
     let name = canonical(name);
     if let Some(m) = find(&name) {
         return Ok(m);
     }
-    let path = find_file(&name).ok_or_else(|| LoadError::NotFound(name.clone()))?;
+    let path = path.or_else(|| find_file(&name)).ok_or_else(|| LoadError::NotFound(name.clone()))?;
     let bad = |e| LoadError::Bad(name.clone(), e);
     let (base, h) = map(&path, &name)?;
     // SAFETY: still writable and not yet visible to anyone else.
@@ -396,7 +405,7 @@ fn map_and_bind(name: &str) -> Result<&'static Module, LoadError> {
         // order is decided afterwards, from the dependency graph.
         if let Some(d) = redirect(&i.dll) {
             if !registry::table().has_dll(d) {
-                match map_and_bind(d) {
+                match map_and_bind(d, None) {
                     Ok(_) | Err(LoadError::NotFound(_)) => {}
                     Err(e) => return Err(e),
                 }

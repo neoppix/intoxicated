@@ -201,6 +201,10 @@ fn file(o: &Object) -> Option<&File> {
     if let Body::File(f) = &o.body { Some(f) } else { None }
 }
 
+pub fn descriptor(o: &Object) -> Option<i32> {
+    file(o).map(|f| f.fd.as_raw_fd())
+}
+
 fn link(o: &Object) -> Option<&Link> {
     match &o.body {
         Body::File(f) => Some(&f.link),
@@ -229,12 +233,23 @@ impl File {
     }
 }
 
+/// A handle for a descriptor that is not a named file.
+///
+/// # Safety
+/// `fd` is open and nobody else closes it.
+pub unsafe fn from_fd(fd: i32) -> usize {
+    object::insert(Object::with(State::Event { manual: true, set: false }, Body::File(File::new(OwnedFd::from_raw_fd(fd), PathBuf::new())), ""))
+}
+
 fn cpath(p: &Path) -> CString {
     CString::new(p.as_os_str().as_bytes()).unwrap_or_default()
 }
 
 unsafe fn create(name: &str, access: u32, disposition: u32, flags: u32) -> usize {
     let bad = usize::MAX;
+    if super::net::pipe::is_pipe(name) {
+        return super::net::pipe::open(name);
+    }
     let up = name.to_uppercase();
     let path = if matches!(up.as_str(), "NUL" | "\\\\.\\NUL") {
         PathBuf::from("/dev/null")
@@ -244,7 +259,7 @@ unsafe fn create(name: &str, access: u32, disposition: u32, flags: u32) -> usize
         match to_native(name) {
             Some(p) => p,
             None => {
-                fail(if name.starts_with("\\\\.\\pipe\\") { 2 } else { 3 });
+                fail(3);
                 return bad;
             }
         }
@@ -727,6 +742,7 @@ api! { exports "kernel32.dll";
     }
     [full] fn GetFileType(h: usize) -> u32 {
         let Some(o) = object::get(h) else { return fail(6) as u32 };
+        if matches!(o.body, Body::Socket(_)) { teb::set_last_error(0); return 3 }
         let Some(f) = file(&o) else { return fail(6) as u32 };
         let mut s: libc::stat = std::mem::zeroed();
         libc::fstat(f.fd.as_raw_fd(), &mut s);

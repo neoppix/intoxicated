@@ -6,7 +6,7 @@ use crate::{api, warn_once};
 
 fn known(g: &Guid) -> Option<String> {
     let home = |s: &str| system::env("USERPROFILE").map(|h| h + s);
-    let table: [(&str, Option<String>); 13] = [
+    let table: [(&str, Option<String>); 14] = [
         ("{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}", system::env("LOCALAPPDATA")),
         ("{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}", system::env("APPDATA")),
         ("{A520A1A4-1780-4FF6-BD18-167343C5AF16}", home("\\AppData\\LocalLow")),
@@ -19,6 +19,7 @@ fn known(g: &Guid) -> Option<String> {
         ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", system::env("SystemRoot")),
         ("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", system::env("SystemRoot").map(|r| r + "\\System32")),
         ("{905E63B6-C1BF-494E-B29C-65B732D3D21A}", system::env("ProgramFiles")),
+        ("{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}", system::env("ProgramFiles")),
         ("{FD228CB7-AE11-4AE3-864C-16F3910AB8FE}", system::env("SystemRoot").map(|r| r + "\\Fonts")),
     ];
     table.into_iter().find(|(id, _)| parse_guid(id).as_ref() == Some(g)).and_then(|(_, p)| p)

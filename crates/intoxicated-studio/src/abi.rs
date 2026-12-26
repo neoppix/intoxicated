@@ -269,6 +269,46 @@ global_asm!(
     "leave",
     "ret",
     // ------------------------------------------------------------------
+    // call_pe_n(f, args, n) -> u64
+    //   Purpose:    call_pe for functions with more than four arguments.
+    //   Convention: System V in, Win64 out.
+    //   In:         rdi = function, rsi = array of at least 4 values,
+    //               rdx = how many of them there are.
+    //   Frame:      as in call_pe, so the unwinder treats both alike; the
+    //               fifth argument on go above the home space, which moves
+    //               down with rsp. rdx is rounded up to keep it aligned.
+    //   Return:     through intox_call_pe_ret, whose `leave` drops it all.
+    //   Preserves:  as call_pe. Uses r10 and r11.
+    ".p2align 4",
+    ".globl intox_call_pe_n",
+    "intox_call_pe_n:",
+    "push rbp",
+    "mov rbp, rsp",
+    "sub rsp, 0x40",
+    "mov rax, gs:[{top}]",
+    "mov [rbp - 8], rax",
+    "mov qword ptr [rbp - 16], 0",
+    "mov rax, rdi",
+    "lea r10, [rdx + 1]",
+    "and r10, -2",
+    "shl r10, 3",
+    "sub rsp, r10",
+    "2:",
+    "cmp rdx, 4",
+    "jbe 3f",
+    "mov r11, [rsi + rdx*8 - 8]",
+    "mov [rsp + rdx*8 - 8], r11",
+    "dec rdx",
+    "jmp 2b",
+    "3:",
+    "mov rcx, [rsi]",
+    "mov rdx, [rsi + 8]",
+    "mov r8, [rsi + 16]",
+    "mov r9, [rsi + 24]",
+    "lea r11, [rip + intox_call_pe_ret]",
+    "push r11",
+    "jmp rax",
+    // ------------------------------------------------------------------
     // consolidate(ctx, record, callback) -> u64
     //   Purpose:    run a C++ catch block. The callback executes on the
     //               current stack, but to the unwinder it is called from the
@@ -444,6 +484,7 @@ extern "sysv64" {
     fn intox_unimplemented_entry();
     fn intox_call_pe(f: usize, a: usize, b: usize, c: usize, d: usize, disp: usize) -> usize;
     fn intox_call_pe_ret();
+    fn intox_call_pe_n(f: usize, args: *const usize, n: usize) -> usize;
     fn intox_consolidate(ctx: *mut Context, rec: usize, callback: usize) -> u64;
     fn intox_consolidate_ret();
     fn intox_restore_context(ctx: *const Context) -> !;
@@ -477,6 +518,16 @@ pub fn capture_context() -> usize {
 /// calling thread must have a TEB.
 pub unsafe fn call_pe(f: usize, a: usize, b: usize, c: usize, d: usize) -> usize {
     intox_call_pe(f, a, b, c, d, 0)
+}
+
+/// `call_pe` for any number of integer arguments.
+///
+/// # Safety
+/// As `call_pe`.
+pub unsafe fn call_pe_n(f: usize, args: &[usize]) -> usize {
+    let mut a = [0; 12];
+    a[..args.len()].copy_from_slice(args);
+    intox_call_pe_n(f, a.as_ptr(), args.len())
 }
 
 /// `call_pe` for an unwind handler; `disp` lets a second exception that

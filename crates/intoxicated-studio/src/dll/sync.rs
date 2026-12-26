@@ -141,6 +141,11 @@ pub fn loader_lock() -> LoaderLock {
     LoaderLock(())
 }
 
+/// Programs compare its owner with themselves through the PEB.
+pub fn loader_lock_address() -> usize {
+    LOADER.as_ptr() as usize
+}
+
 impl Drop for LoaderLock {
     fn drop(&mut self) {
         // SAFETY: held since `loader_lock`.
