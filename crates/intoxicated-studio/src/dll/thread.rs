@@ -300,6 +300,24 @@ pub fn event() -> Arc<Object> {
     Object::new(State::Event { manual: true, set: false })
 }
 
+/// Has a thread call `f` the next time it waits alertably. Any thread may ask.
+pub fn queue_apc(o: &Arc<Object>, f: usize, args: [usize; 3]) -> bool {
+    let mut hit = false;
+    teb::each(|t| if t.object.get().is_some_and(|x| Arc::ptr_eq(x, o)) {
+        let mut q = t.apcs.lock().unwrap();
+        q.push_back((f, args));
+        let w = t.alert.load(SeqCst);
+        if w != 0 {
+            // SAFETY: the waiter clears `alert` under the lock held here.
+            let w = unsafe { &*(w as *const AtomicU32) };
+            w.store(1, SeqCst);
+            futex::wake(w, 1)
+        }
+        hit = true;
+    });
+    hit
+}
+
 api! { exports "kernel32.dll";
     [full] fn CreateThread(_sa: usize, stack: usize, f: usize, arg: usize, flags: u32, tid: *mut u32) -> usize {
         match spawn(f, arg, stack, flags & 4 != 0) {
@@ -466,15 +484,7 @@ api! { exports "kernel32.dll";
 
     [full] fn QueueUserAPC(f: usize, h: usize, arg: usize) -> u32 {
         let Some(o) = object::get(h) else { return fail(6) as u32 };
-        let mut hit = 0;
-        teb::each(|t| if t.object.get().is_some_and(|x| Arc::ptr_eq(x, &o)) {
-            let mut q = t.apcs.lock().unwrap();
-            q.push_back((f, arg));
-            let w = t.alert.load(SeqCst);
-            if w != 0 { let w = &*(w as *const AtomicU32); w.store(1, SeqCst); futex::wake(w, 1) }
-            hit = 1;
-        });
-        hit
+        queue_apc(&o, f, [arg, 0, 0]) as u32
     }
 
     [full] fn QueueUserWorkItem(f: usize, arg: usize, _flags: u32) -> i32 {

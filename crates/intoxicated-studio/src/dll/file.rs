@@ -201,6 +201,16 @@ fn file(o: &Object) -> Option<&File> {
     if let Body::File(f) = &o.body { Some(f) } else { None }
 }
 
+/// Queues a completion on the port of `o`, if it has one.
+///
+/// # Safety
+/// As `Link::deliver_as`.
+pub unsafe fn deliver(o: &Object, ov: *const Overlapped, address: usize, bytes: u32, status: u32) {
+    if let Some(l) = link(o) {
+        l.deliver_as(ov, address, bytes, status);
+    }
+}
+
 pub fn descriptor(o: &Object) -> Option<i32> {
     file(o).map(|f| f.fd.as_raw_fd())
 }
@@ -948,8 +958,8 @@ api! { exports "kernel32.dll";
         if let Some(f) = link(&o) { if m & 1 != 0 { f.skip_port_on_success.store(true, std::sync::atomic::Ordering::Relaxed) } }
         1
     }
-    [partial "for sockets, cancels for all threads"] fn CancelIo(h: usize) -> i32 { super::net::cancel(h, 0); 1 }
-    [full] fn CancelIoEx(h: usize, ov: usize) -> i32 { if super::net::cancel(h, ov) { 1 } else { fail(1168) } }
+    [partial "for sockets, cancels for all threads"] fn CancelIo(h: usize) -> i32 { super::watch::cancel(h); super::net::cancel(h, 0); 1 }
+    [full] fn CancelIoEx(h: usize, ov: usize) -> i32 { if super::watch::cancel(h) || super::net::cancel(h, ov) { 1 } else { fail(1168) } }
     [full] fn LockFileEx(h: usize, flags: u32, _r: u32, _lo: u32, _hi: u32, _ov: usize) -> i32 {
         let Some(o) = object::get(h) else { return fail(6) };
         let Some(f) = file(&o) else { return fail(6) };

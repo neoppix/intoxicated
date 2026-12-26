@@ -97,6 +97,16 @@ pub fn set_fonts(l: Vec<(String, String)>) {
     k.values = l.into_iter().map(|(n, f)| (n.to_lowercase(), (n, 1, bytes(&f)))).collect();
 }
 
+/// Whether programs should be dark. Studio's first pages are, so that is the
+/// answer unless GTK is told to be light.
+fn prefers_dark() -> bool {
+    let dir = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".config")));
+    let Some(dir) = dir else { return true };
+    let set = ["gtk-4.0", "gtk-3.0"].iter().filter_map(|d| std::fs::read_to_string(dir.join(d).join("settings.ini")).ok())
+        .find_map(|t| t.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "gtk-application-prefer-dark-theme").map(|(_, v)| matches!(v.trim(), "1" | "true")));
+    set.unwrap_or(true)
+}
+
 /// Loads the saved registry and adds what a fresh Windows would have.
 pub fn open(file: PathBuf) {
     let mut s = store();
@@ -104,6 +114,10 @@ pub fn open(file: PathBuf) {
         parse(&t, &mut s.root);
     }
     s.file = Some(file);
+    // Follows the desktop at every start.
+    let light = (!prefers_dark() as u32).to_le_bytes().to_vec();
+    let k = s.root.make("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize").0;
+    for n in ["AppsUseLightTheme", "SystemUsesLightTheme"] { k.values.insert(n.to_lowercase(), (n.into(), 4, light.clone())); }
     let v = "HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion";
     for (k, n, d) in [
         (v, "ProductName", "Windows 10 Pro"), (v, "CurrentBuild", "19045"), (v, "CurrentBuildNumber", "19045"),

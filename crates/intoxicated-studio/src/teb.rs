@@ -35,7 +35,7 @@ pub struct Host {
     pub object: std::sync::OnceLock<std::sync::Arc<crate::object::Object>>,
     /// Queued user APCs, and the futex word to poke while the thread waits
     /// alertably.
-    pub apcs: Mutex<std::collections::VecDeque<(usize, usize)>>,
+    pub apcs: Mutex<std::collections::VecDeque<(usize, [usize; 3])>>,
     pub alert: AtomicUsize,
     /// Bottom of the record stack in use; each fiber has its own.
     pub records: std::cell::Cell<usize>,

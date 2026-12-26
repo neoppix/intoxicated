@@ -558,26 +558,76 @@ pub fn registry_fonts() -> Vec<(String, String)> {
 }
 fn windows(p: &str) -> String { crate::dll::file::to_windows(std::path::Path::new(p)) }
 
-/// Unicode and code page coverage and the vertical metrics from the file.
+/// The tables of a font file, read as needed.
+struct Tables { file: std::fs::File, dir: Vec<u8> }
+
+impl Tables {
+    fn open(f: &Face) -> Option<Tables> {
+        use std::os::unix::fs::FileExt;
+        let file = std::fs::File::open(&f.file).ok()?;
+        let read = |at: u64, n: usize| { let mut b = vec![0u8; n]; file.read_exact_at(&mut b, at).ok().map(|_| b) };
+        let mut base = 0u64;
+        if &read(0, 4)?[..] == b"ttcf" { base = u32::from_be_bytes(read(12 + 4 * f.index as u64, 4)?.try_into().ok()?) as u64 }
+        let h = read(base, 12)?;
+        let dir = read(base + 12, u16::from_be_bytes([h[4], h[5]]) as usize * 16)?;
+        Some(Tables { file, dir })
+    }
+    fn get(&self, tag: &[u8]) -> Option<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let e = self.dir.chunks(16).find(|e| &e[..4] == tag)?;
+        let n = |o: usize| u32::from_be_bytes(e[o..o + 4].try_into().unwrap());
+        let mut b = vec![0u8; n(12) as usize];
+        self.file.read_exact_at(&mut b, n(8) as u64).ok()?;
+        Some(b)
+    }
+}
+
+/// Unicode ranges and code pages; units per em, ascent and descent.
 fn signature(f: &Face) -> Option<([u32; 6], [i32; 3])> {
-    use std::os::unix::fs::FileExt;
-    let file = std::fs::File::open(&f.file).ok()?;
-    let read = |at: u64, n: usize| { let mut b = vec![0u8; n]; file.read_exact_at(&mut b, at).ok().map(|_| b) };
     let u32b = |b: &[u8], o: usize| u32::from_be_bytes(b[o..o + 4].try_into().unwrap());
     let i16b = |b: &[u8], o: usize| i16::from_be_bytes([b[o], b[o + 1]]) as i32;
-    let mut base = 0u64;
-    let h = read(0, 12)?;
-    if &h[..4] == b"ttcf" { base = u32b(&read(12 + 4 * f.index as u64, 4)?, 0) as u64 }
-    let n = i16b(&read(base, 12)?, 4) as usize;
-    let dir = read(base + 12, n * 16)?;
-    let table = |t: &[u8; 4]| dir.chunks(16).find(|e| &e[..4] == t).map(|e| u32b(e, 8) as u64);
-    let os2 = read(table(b"OS/2")?, 86).or_else(|| read(table(b"OS/2")?, 78))?;
-    let head = read(table(b"head")?, 20)?;
+    let t = Tables::open(f)?;
+    let (os2, head) = (t.get(b"OS/2").filter(|t| t.len() >= 78)?, t.get(b"head").filter(|t| t.len() >= 20)?);
     let mut s = [0u32; 6];
     for (i, o) in [42, 46, 50, 54].into_iter().enumerate() { s[i] = u32b(&os2, o) }
     if os2.len() >= 86 && i16b(&os2, 0) >= 1 { s[4] = u32b(&os2, 78); s[5] = u32b(&os2, 82) }
     if s[..4] == [0; 4] { s[0] = 1; s[4] = 1 }
     Some((s, [i16b(&head, 18), i16b(&os2, 74), i16b(&os2, 76)]))
+}
+
+/// The face a LOGFONT selects.
+fn select(lf: &[u8; 92]) -> Option<&'static Face> {
+    let name: Vec<u16> = lf[28..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+    let name = String::from_utf16_lossy(&name).to_lowercase();
+    let weight = match i32::from_le_bytes(lf[16..20].try_into().unwrap()) { 0 => 400, w => w };
+    let all = faces();
+    let v = all.get(&name).or_else(|| ["segoe ui", "arial", "dejavu sans", "liberation sans", "noto sans"].iter().find_map(|n| all.get(*n))).or_else(|| all.values().next())?;
+    v.iter().min_by_key(|f| (f.weight - weight).abs() + if f.italic == (lf[20] != 0) { 0 } else { 2000 })
+}
+
+fn current(h: usize) -> Option<([u8; 92], &'static Face)> {
+    let lf = match get(dc(h)?.font) { Some(Gdi::Font(l)) => l, _ => logfont("Segoe UI", -12, 400) };
+    Some((lf, select(&lf)?))
+}
+
+unsafe fn font_data(h: usize, tag: u32, at: u32, out: *mut u8, n: u32) -> u32 {
+    let data = current(h).and_then(|(_, f)| match &tag.to_le_bytes() { [0, 0, 0, 0] | b"ttcf" => std::fs::read(&f.file).ok(), t => Tables::open(f)?.get(t) });
+    let Some(d) = data.as_deref().and_then(|d| d.get(at as usize..)) else { return u32::MAX };
+    if out.is_null() || n == 0 { return d.len() as u32 }
+    let k = d.len().min(n as usize);
+    std::ptr::copy_nonoverlapping(d.as_ptr(), out, k);
+    k as u32
+}
+
+/// TEXTMETRICW of the selected font at its size.
+fn metrics(h: usize) -> Option<[i32; 15]> {
+    let (lf, f) = current(h)?;
+    let (_, [em, asc, desc]) = signature(f)?;
+    let height = i32::from_le_bytes(lf[..4].try_into().unwrap());
+    let px = match height { 0 => 16, h if h < 0 => -h, h => h * em / (asc + desc).max(1) };
+    let s = |v: i32| (v * px + em / 2) / em;
+    let last = 0x0020_fffd_u32 as i32;
+    Some([s(asc) + s(desc), s(asc), s(desc), (s(asc) + s(desc) - px).max(0), 0, px / 2, px, f.weight, 0, 96, 96, 0x20 | 0xfffd_u32.wrapping_shl(16) as i32, last, f.italic as i32 | (6 | !f.fixed as i32) << 24, 0])
 }
 
 unsafe fn enum_fonts(lf: *const u8, cb: usize, arg: usize) -> i32 {
@@ -689,6 +739,15 @@ api! { exports "gdi32.dll";
     [partial "only left to right"] fn SetLayout(h: usize, l: u32) -> u32 { edit(h, |d| std::mem::replace(&mut d.layout, l)).unwrap_or(u32::MAX) }
     [full] fn CreateFontIndirectW(p: *const [u8; 92]) -> usize { add(Gdi::Font(p.read_unaligned())) }
     [partial "one callback per face, not per script" cb] fn EnumFontFamiliesExW(_h: usize, lf: *const u8, cb: usize, arg: usize, _f: u32) -> i32 { enum_fonts(lf, cb, arg) }
+    [full] fn GetFontData(h: usize, tag: u32, at: u32, out: *mut u8, n: u32) -> u32 { font_data(h, tag, at, out, n) }
+    [full] fn GetTextFaceW(h: usize, n: i32, out: *mut u16) -> i32 {
+        let Some((_, f)) = current(h) else { return 0 };
+        let len = f.family.encode_utf16().count() as i32 + 1;
+        if out.is_null() { return len }
+        crate::dll::give_wide(&f.family, out, n as u32);
+        len.min(n)
+    }
+    [partial "average widths are estimates"] fn GetTextMetricsW(h: usize, out: *mut [i32; 15]) -> i32 { match metrics(h) { Some(m) => { *out = m; 1 } None => 0 } }
     [optional "Qt's FreeType engine loads the file itself"] fn AddFontResourceExW(_n: usize, _f: u32, _r: usize) -> i32 { 0 }
     [optional "Qt's FreeType engine loads the file itself"] fn RemoveFontResourceExW(_n: usize, _f: u32, _r: usize) -> i32 { 0 }
 

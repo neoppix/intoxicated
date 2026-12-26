@@ -281,7 +281,10 @@ unsafe fn create(n: New) -> usize {
     let tid = teb::tid();
     msg::mine();
     // A caption or a sizing border means the manager looks after it.
-    let popup = !child && n.style & WS_CAPTION != WS_CAPTION && n.style & WS_THICKFRAME == 0 && (n.style & WS_POPUP != 0 || n.ex & EX_TOOLWINDOW != 0);
+    // Menus and tool tips bypass the window manager. A popup with a system
+    // menu or window buttons is a main window that draws its own frame.
+    let main = n.style & 0x000b_0000 != 0 || n.ex & 0x4_0000 != 0;
+    let popup = !child && !main && n.style & WS_CAPTION != WS_CAPTION && n.style & WS_THICKFRAME == 0 && (n.style & WS_POPUP != 0 || n.ex & EX_TOOLWINDOW != 0);
     let argb = !silent && popup && x().argb.is_some();
     let r = [px, py, px + w, py + h];
     let mut style = n.style & !WS_VISIBLE;
@@ -346,7 +349,7 @@ fn x_create(h: usize) {
     let (px, off) = if parent == 0 { (x.root, (0, 0)) } else { with(parent, |p| (p.xid, (p.client[0], p.client[1]))).unwrap_or((x.root, (0, 0))) };
     let id = x.c.generate_id().unwrap_or(0);
     let mut a = CreateWindowAux::new().event_mask(if parent == 0 { events() | EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::FOCUS_CHANGE | EventMask::PROPERTY_CHANGE } else { events() })
-        .bit_gravity(Gravity::NORTH_WEST).override_redirect(popup as u32);
+        .bit_gravity(Gravity::NORTH_WEST).override_redirect(popup as u32).background_pixel(0);
     let (depth, visual) = match (argb, x.argb) { (true, Some((v, m))) => { a = a.colormap(m).border_pixel(0).background_pixel(0); (32, v) } _ => (x11rb::COPY_DEPTH_FROM_PARENT, x11rb::COPY_FROM_PARENT) };
     // Children of an ordinary window use the screen's format.
     let (depth, visual) = if parent != 0 { a = a.border_pixel(0).colormap(x.c.setup().roots[0].default_colormap); (x.depth, x.visual) } else { (depth, visual) };
@@ -1193,6 +1196,24 @@ unsafe fn enumerate(l: Vec<usize>, f: usize, arg: usize) -> i32 {
     1
 }
 
+/// The window at a point and its thread.
+pub fn under(p: (i32, i32)) -> Option<(usize, u32)> {
+    let h = from_point(p);
+    with(h, |w| w.tid).map(|t| (h, t))
+}
+
+/// The thread that keys go to: the one with an active window.
+pub fn input_thread() -> Option<u32> {
+    let l: Vec<u32> = { let a = all(); a.top.iter().map(|h| a.map[h].tid).collect() };
+    l.into_iter().find(|t| msg::of(*t).is_some_and(|q| q.active() != 0))
+}
+
+/// Visible top-level windows, front to back, for tests.
+pub fn describe_all() -> String {
+    let a = all();
+    a.top.iter().filter(|h| visible(&a, **h)).map(|h| { let w = &a.map[h]; format!("{h:#x} xid {:#x} {:?} {:?} {:?}", w.xid, w.rect, w.class.name, w.text) }).collect::<Vec<_>>().join("; ")
+}
+
 fn from_point(p: (i32, i32)) -> usize {
     let a = all();
     let inside = |r: &Rect, p: (i32, i32)| p.0 >= r[0] && p.0 < r[2] && p.1 >= r[1] && p.1 < r[3];
@@ -1424,7 +1445,7 @@ api! { exports "user32.dll";
         1
     }
     [full] fn GetCursorPos(p: *mut [i32; 2]) -> i32 { let (a, b, _) = x11::pointer(); *p = [a, b]; 1 }
-    [full] fn SetCursorPos(a: i32, b: i32) -> i32 { let _ = x().c.warp_pointer(x11rb::NONE, x().root, 0, 0, 0, 0, a as i16, b as i16); x11::flush(); msg::CURSOR.store([a, b]); 1 }
+    [full] fn SetCursorPos(a: i32, b: i32) -> i32 { if super::control::ACTIVE.load(Relaxed) { msg::CURSOR.store([a, b]); return 1 } let _ = x().c.warp_pointer(x11rb::NONE, x().root, 0, 0, 0, 0, a as i16, b as i16); x11::flush(); msg::CURSOR.store([a, b]); 1 }
     [full] fn ClipCursor(r: *const Rect) -> i32 {
         // The pointer is held inside the focused window's grab.
         let c = &x().c;

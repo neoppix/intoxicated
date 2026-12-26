@@ -11,6 +11,8 @@
 pub mod abi;
 pub mod diag;
 pub mod dll;
+pub mod vulkan;
+mod vulkan_table;
 pub mod win;
 pub mod fault;
 pub mod futex;

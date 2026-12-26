@@ -133,6 +133,14 @@ pub fn work_area() -> Option<[i32; 4]> {
 }
 
 pub fn pointer() -> (i32, i32, u16) {
+    if super::control::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        let (x, y) = super::msg::CURSOR.load();
+        return (x, y, 0);
+    }
+    pointer_on_screen()
+}
+
+pub fn pointer_on_screen() -> (i32, i32, u16) {
     let x = x();
     x.c.query_pointer(x.root).ok().and_then(|c| c.reply().ok()).map_or((0, 0, 0), |r| (r.root_x as i32, r.root_y as i32, u16::from(r.mask)))
 }

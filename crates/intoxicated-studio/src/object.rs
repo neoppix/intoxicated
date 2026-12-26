@@ -161,7 +161,7 @@ pub unsafe fn run_apcs() -> bool {
     loop {
         let next = teb::host().apcs.lock().unwrap().pop_front();
         let Some((f, arg)) = next else { return any };
-        abi::call_pe(f, arg, 0, 0, 0);
+        abi::call_pe(f, arg[0], arg[1], arg[2], 0);
         any = true;
     }
 }

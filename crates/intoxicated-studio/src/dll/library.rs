@@ -13,6 +13,9 @@ fn load(name: &str) -> usize {
     if name.is_empty() {
         return fail(87) as usize;
     }
+    if modules::canonical(name) == "vulkan-1.dll" && !crate::vulkan::available() {
+        return fail(126) as usize;
+    }
     if let Some(h) = handle_of(name) {
         crate::teb::set_last_error(0);
         return h;

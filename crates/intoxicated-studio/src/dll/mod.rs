@@ -34,7 +34,7 @@ pub fn all() -> Vec<Export> {
         sync::exports, thread::exports, heap::exports, memory::exports, rtl::exports, library::exports,
         system::exports, text::exports, file::exports, ntdll::exports, reg::exports, console::exports, winmm::exports,
         ole::exports, shell::exports, acl::exports, cert::exports, interfaces::exports, pool::exports, process::exports, process::parts::all, watch::exports, net::exports, net::pipe::exports, security::exports,
-        crate::win::user::exports, crate::win::gdi::exports, crate::win::clip::exports, crate::win::menu::exports, crate::win::shell::exports, crate::win::shell::parts::all, net::extensions::exports, crypto::exports, crypto::primitives::exports,
+        crate::win::user::exports, crate::win::gdi::exports, crate::win::clip::exports, crate::win::menu::exports, crate::win::gdiplus::exports, crate::vulkan::exports, crate::win::shell::exports, crate::win::shell::parts::all, net::extensions::exports, crypto::exports, crypto::primitives::exports,
     ] {
         v.extend(f());
     }

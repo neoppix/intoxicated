@@ -135,5 +135,6 @@ fn main() -> ExitCode {
     fault::install();
     dll::file::install_std();
     let _ = diag::on("");
+    intoxicated_studio::win::control::start();
     dll::thread::with_thread(64 << 20, || run(&o))
 }
