@@ -32,6 +32,9 @@ fn build(name: &str) -> PathBuf {
     let header = std::fs::read_to_string(src.join("win.h")).unwrap();
     let names: Vec<&str> = header.lines().filter_map(|l| l.strip_prefix("IMP ")?.split_once("__stdcall ")?.1.split('(').next()).collect();
     let k = import_library(&dir, "kernel32.dll", &names);
+    let own = std::fs::read_to_string(src.join(format!("{name}.cpp"))).unwrap();
+    let names: Vec<&str> = own.lines().filter_map(|l| l.strip_prefix("NET ")?.split_once("__stdcall ")?.1.split('(').next()).collect();
+    let n = import_library(&dir, "ws2_32.dll", &names);
     let v = import_library(&dir, "vcruntime140.dll", &["_CxxThrowException", "__CxxFrameHandler3", "__C_specific_handler", "__std_terminate", "memset", "memcpy"]);
     let mut objs = Vec::new();
     for f in [format!("{name}.cpp"), "support.s".into()] {
@@ -49,7 +52,7 @@ fn build(name: &str) -> PathBuf {
     let exe = dir.join(format!("{name}.exe"));
     let mut l = Command::new("lld-link19");
     l.args(["/nodefaultlib", "/entry:start", "/subsystem:console", "/stack:2097152"]).arg(format!("/out:{}", exe.display()));
-    tool(l.args(&objs).arg(k).arg(v));
+    tool(l.args(&objs).arg(k).arg(n).arg(v));
     exe
 }
 
@@ -93,4 +96,10 @@ fn exceptions() {
 #[ignore = "needs clang 19 and INTOXICATED_STUDIO_DIR"]
 fn threads() {
     passes("threads", 18);
+}
+
+#[test]
+#[ignore = "needs clang 19 and INTOXICATED_STUDIO_DIR"]
+fn sockets() {
+    passes("sockets", 19);
 }

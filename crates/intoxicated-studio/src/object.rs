@@ -32,10 +32,13 @@ pub struct Object {
 
 pub enum Body {
     None,
+    /// The access token of this process.
+    Token,
     File(crate::dll::file::File),
     Mapping(crate::dll::file::Mapping),
     Find(Mutex<crate::dll::file::Find>),
     Port(crate::dll::file::Port),
+    Socket(crate::dll::net::Socket),
     Thread(crate::dll::thread::Control),
 }
 

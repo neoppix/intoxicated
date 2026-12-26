@@ -6,10 +6,12 @@ pub mod file;
 pub mod heap;
 pub mod library;
 pub mod memory;
+pub mod net;
 pub mod ntdll;
 pub mod ole;
 pub mod reg;
 pub mod rtl;
+pub mod security;
 pub mod shell;
 pub mod sync;
 pub mod system;
@@ -25,7 +27,7 @@ pub fn all() -> Vec<Export> {
     for f in [
         sync::exports, thread::exports, heap::exports, memory::exports, rtl::exports, library::exports,
         system::exports, text::exports, file::exports, ntdll::exports, reg::exports, console::exports, winmm::exports,
-        ole::exports, shell::exports, crypto::exports, crypto::primitives::exports,
+        ole::exports, shell::exports, net::exports, security::exports, net::extensions::exports, crypto::exports, crypto::primitives::exports,
     ] {
         v.extend(f());
     }
@@ -41,8 +43,12 @@ pub fn all() -> Vec<Export> {
 }
 
 /// Functions some DLLs export by number only.
-pub fn ordinal(_dll: &str, _n: u16) -> Option<&'static str> {
-    None
+pub fn ordinal(dll: &str, n: u16) -> Option<&'static str> {
+    let t: &[(u16, &'static str)] = match dll {
+        "ws2_32.dll" => &net::ORDINALS,
+        _ => return None,
+    };
+    t.iter().find(|(i, _)| *i == n).map(|(_, s)| *s)
 }
 
 pub fn fidelity_label(f: Fidelity) -> &'static str {

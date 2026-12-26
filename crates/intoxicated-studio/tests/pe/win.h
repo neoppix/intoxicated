@@ -37,6 +37,8 @@ IMP void __stdcall WakeConditionVariable(void *);
 IMP int __stdcall WaitOnAddress(volatile void *, void *, U64, DWORD);
 IMP void __stdcall WakeByAddressAll(void *);
 IMP int __stdcall InitOnceExecuteOnce(void *, int (*)(void *, void *, void **), void *, void **);
+IMP HANDLE __stdcall CreateIoCompletionPort(HANDLE, HANDLE, U64, DWORD);
+IMP int __stdcall GetQueuedCompletionStatus(HANDLE, DWORD *, U64 *, void *, DWORD);
 IMP void *__stdcall ConvertThreadToFiber(void *);
 IMP void *__stdcall CreateFiber(U64, void (*)(void *), void *);
 IMP void __stdcall SwitchToFiber(void *);

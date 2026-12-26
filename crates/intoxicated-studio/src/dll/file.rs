@@ -132,9 +132,38 @@ pub struct File {
     pub path: PathBuf,
     append: bool,
     delete_on_close: bool,
-    /// Where completions go, with the caller's key.
+    link: Link,
+}
+
+/// The connection of a file or socket to a completion port.
+#[derive(Default)]
+pub struct Link {
+    /// The port, with the caller's key.
     port: Mutex<Option<(Arc<Object>, usize)>>,
-    skip_port_on_success: std::sync::atomic::AtomicBool,
+    pub skip_port_on_success: std::sync::atomic::AtomicBool,
+}
+
+impl Link {
+    /// Queues a completion unless the caller asked not to get one (low bit of
+    /// the event handle).
+    ///
+    /// # Safety
+    /// `ov` is a live OVERLAPPED.
+    pub unsafe fn deliver(&self, ov: *const Overlapped, bytes: u32, status: u32) {
+        self.deliver_as(ov, ov as usize, bytes, status);
+    }
+    /// The same with the fields read from a copy, for when the original may
+    /// be gone already.
+    ///
+    /// # Safety
+    /// `ov` is readable; `address` is only passed on.
+    pub unsafe fn deliver_as(&self, ov: *const Overlapped, address: usize, bytes: u32, status: u32) {
+        if (*ov).event & 1 == 0 {
+            if let Some((p, key)) = &*self.port.lock().unwrap() {
+                post(p, Packet { bytes, key: *key, overlapped: address, status });
+            }
+        }
+    }
 }
 
 impl Drop for File {
@@ -172,6 +201,14 @@ fn file(o: &Object) -> Option<&File> {
     if let Body::File(f) = &o.body { Some(f) } else { None }
 }
 
+fn link(o: &Object) -> Option<&Link> {
+    match &o.body {
+        Body::File(f) => Some(&f.link),
+        Body::Socket(s) => Some(&s.link),
+        _ => None,
+    }
+}
+
 /// The three standard handles sit in the slots reserved for them.
 pub fn install_std() {
     for (i, h) in STD.iter().enumerate() {
@@ -188,7 +225,7 @@ const STD: [usize; 3] = [4, 8, 12];
 
 impl File {
     fn new(fd: OwnedFd, path: PathBuf) -> File {
-        File { fd, path, append: false, delete_on_close: false, port: Mutex::new(None), skip_port_on_success: false.into() }
+        File { fd, path, append: false, delete_on_close: false, link: Link::default() }
     }
 }
 
@@ -262,10 +299,10 @@ unsafe fn create(name: &str, access: u32, disposition: u32, flags: u32) -> usize
 
 #[repr(C)]
 pub struct Overlapped {
-    internal: usize,
-    high: usize,
-    offset: u64,
-    event: usize,
+    pub internal: usize,
+    pub high: usize,
+    pub offset: u64,
+    pub event: usize,
 }
 
 /// Reports the outcome of an operation the way the handle asks for it.
@@ -289,10 +326,8 @@ unsafe fn complete(o: &Arc<Object>, f: &File, ov: *mut Overlapped, r: Result<usi
         } else {
             signal(o);
         }
-        if r.is_ok() && (*ov).event & 1 == 0 && !f.skip_port_on_success.load(std::sync::atomic::Ordering::Relaxed) {
-            if let Some((p, key)) = &*f.port.lock().unwrap() {
-                post(p, Packet { bytes: n as u32, key: *key, overlapped: ov as usize, status: status as u32 });
-            }
+        if r.is_ok() && !f.link.skip_port_on_success.load(std::sync::atomic::Ordering::Relaxed) {
+            f.link.deliver(ov, n as u32, status as u32);
         }
     }
     match r {
@@ -338,6 +373,9 @@ fn dequeue(port: &Object, max: usize, ms: u32) -> Vec<Packet> {
 
 unsafe fn transfer(h: usize, buf: usize, n: u32, out: *mut u32, ov: *mut Overlapped, write: bool) -> i32 {
     let Some(o) = object::get(h) else { return fail(6) };
+    if matches!(o.body, Body::Socket(_)) {
+        return super::net::transfer(h, buf, n, out, ov, write);
+    }
     let Some(f) = file(&o) else { return fail(6) };
     let fd = f.fd.as_raw_fd();
     let (p, len) = (buf as *mut libc::c_void, n as usize);
@@ -854,8 +892,8 @@ api! { exports "kernel32.dll";
         };
         if h != usize::MAX {
             let Some(t) = object::get(h) else { return fail(6) as usize };
-            let Some(f) = file(&t) else { return fail(87) as usize };
-            *f.port.lock().unwrap() = Some((o, key));
+            let Some(l) = link(&t) else { return fail(87) as usize };
+            *l.port.lock().unwrap() = Some((o, key));
         }
         handle
     }
@@ -867,7 +905,7 @@ api! { exports "kernel32.dll";
     [full] fn GetQueuedCompletionStatus(port: usize, bytes: *mut u32, key: *mut usize, ov: *mut usize, ms: u32) -> i32 {
         let Some(o) = object::get(port) else { *ov = 0; return fail(6) };
         match dequeue(&o, 1, ms).pop() {
-            Some(p) => { (*bytes, *key, *ov) = (p.bytes, p.key, p.overlapped); if p.status == 0 { 1 } else { fail(31) } }
+            Some(p) => { (*bytes, *key, *ov) = (p.bytes, p.key, p.overlapped); if p.status == 0 { 1 } else { fail(super::ntdll::status_to_error(p.status)) } }
             None => { *ov = 0; fail(258) }
         }
     }
@@ -887,15 +925,15 @@ api! { exports "kernel32.dll";
             super::sync::WaitForSingleObject(if ev != 0 { ev } else { h }, 50);
         }
         *n = (*ov).high as u32;
-        match st() { 0 => 1, 0xc000_0011 => fail(38), 0xc000_0120 => fail(995), 0xc000_014b => fail(109), _ => fail(31) }
+        match st() { 0 => 1, s => fail(super::ntdll::status_to_error(s as u32)) }
     }
     [full] fn SetFileCompletionNotificationModes(h: usize, m: u8) -> i32 {
         let Some(o) = object::get(h) else { return fail(6) };
-        if let Some(f) = file(&o) { if m & 1 != 0 { f.skip_port_on_success.store(true, std::sync::atomic::Ordering::Relaxed) } }
+        if let Some(f) = link(&o) { if m & 1 != 0 { f.skip_port_on_success.store(true, std::sync::atomic::Ordering::Relaxed) } }
         1
     }
-    [full] fn CancelIo(_h: usize) -> i32 { 1 }
-    [full] fn CancelIoEx(_h: usize, _ov: usize) -> i32 { fail(1168) }
+    [partial "for sockets, cancels for all threads"] fn CancelIo(h: usize) -> i32 { super::net::cancel(h, 0); 1 }
+    [full] fn CancelIoEx(h: usize, ov: usize) -> i32 { if super::net::cancel(h, ov) { 1 } else { fail(1168) } }
     [full] fn LockFileEx(h: usize, flags: u32, _r: u32, _lo: u32, _hi: u32, _ov: usize) -> i32 {
         let Some(o) = object::get(h) else { return fail(6) };
         let Some(f) = file(&o) else { return fail(6) };
