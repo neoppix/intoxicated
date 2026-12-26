@@ -82,5 +82,5 @@ files, were not tried.
 | Variable | Effect |
 | --- | --- |
 | `INTOXICATED_STUDIO_LOG=file` | writes the log there |
-| `INTOXICATED_STUDIO_TRACE=a,b` | traces areas: `modules`, `missing`, `files`, `window`, `paint`, `cursor`, `vulkan`, `audio`, `dialog`, `com`, `process` |
+| `INTOXICATED_STUDIO_TRACE=a,b` | traces areas: `modules`, `missing`, `files`, `window`, `paint`, `cursor`, `mouse`, `vulkan`, `audio`, `dialog`, `com`, `process` |
 | `INTOXICATED_STUDIO_CONTROL=path` | a socket that takes test input, see `src/win/control.rs` |

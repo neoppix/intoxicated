@@ -476,6 +476,8 @@ pub fn on_event(e: Event) {
         }
         Event::FocusIn(e) | Event::FocusOut(e) => {
             if matches!(e.mode, NotifyMode::GRAB | NotifyMode::UNGRAB) || matches!(e.detail, NotifyDetail::POINTER | NotifyDetail::INFERIOR) { return }
+            // Here and not on the owner's thread: a busy program must not keep the pointer.
+            if e.response_type & 0x7f == xproto::FOCUS_OUT_EVENT { user::unclip() }
             to(e.event, &|hwnd| Raw::Focus { hwnd, on: e.response_type & 0x7f == xproto::FOCUS_IN_EVENT });
         }
         Event::LeaveNotify(e) if e.mode == NotifyMode::NORMAL => to(e.event, &|hwnd| Raw::Leave { hwnd }),
@@ -504,9 +506,12 @@ pub fn on_event(e: Event) {
         Event::XinputRawMotion(e) => {
             let mut v = e.axisvalues_raw.iter();
             let mut d = [0i32; 2];
+            // Movement comes in fractions; what is left over counts next time.
+            static REST: Mutex<[i64; 2]> = Mutex::new([0; 2]);
+            let mut rest = REST.lock().unwrap();
             for (i, d) in d.iter_mut().enumerate() {
                 if e.valuator_mask.first().is_some_and(|m| m >> i & 1 != 0) {
-                    if let Some(f) = v.next() { *d = f.integral }
+                    if let Some(f) = v.next() { let t = rest[i] + ((f.integral as i64) << 32 | f.frac as i64); *d = (t / (1 << 32)) as i32; rest[i] = t % (1 << 32) }
                 }
             }
             if let Some((_, t)) = user::raw_target() { if d != [0, 0] { push(t, Raw::Delta { x: d[0], y: d[1] }) } }

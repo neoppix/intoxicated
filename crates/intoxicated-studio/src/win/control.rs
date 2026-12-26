@@ -78,7 +78,7 @@ fn pointer(button: Option<(u8, bool)>) -> bool {
 
 fn go(x: i32, y: i32) -> bool {
     let (a, b) = msg::CURSOR.load();
-    msg::CURSOR.store([x, y]);
+    msg::CURSOR.store(user::clipped([x, y]));
     // What a real mouse would report besides the position.
     if let Some((_, t)) = user::raw_target() { msg::inject(t, Raw::Delta { x: x - a, y: y - b }) }
     pointer(None)

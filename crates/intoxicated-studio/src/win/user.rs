@@ -856,18 +856,71 @@ pub unsafe fn clicked(h: usize, hit: isize, m: u32) {
     if r != 3 && r != 4 { activate(top, true) }
 }
 
-pub unsafe fn set_capture(h: usize) -> usize {
-    let q = msg::mine();
-    let old = q.set_capture(h);
+/// Where the pointer has to stay, and the unseen window that keeps it there.
+static CLIP: Mutex<(Option<Rect>, u32)> = Mutex::new((None, 0));
+
+pub fn clipped(p: [i32; 2]) -> [i32; 2] {
+    match CLIP.lock().unwrap().0 { Some(r) => [p[0].clamp(r[0], r[2] - 1), p[1].clamp(r[1], r[3] - 1)], None => p }
+}
+
+/// Holds the pointer for the window with the capture and inside the clip
+/// rectangle, whichever of the two there is. X has one grab for both.
+fn grab(capture: usize) {
+    let c = &x().c;
+    let clip = { let k = CLIP.lock().unwrap(); if k.0.is_some() { k.1 } else { x11rb::NONE } };
+    let h = if capture != 0 { capture } else if clip != 0 { root(msg::mine().active()) } else { 0 };
     let xid = with(h, |w| w.xid).unwrap_or(0);
-    if h != 0 && xid != 0 {
+    if xid == 0 {
+        let _ = c.ungrab_pointer(x11rb::CURRENT_TIME);
+    } else {
         // Clicks anywhere on the screen now go to this window.
         let ev = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
-        let _ = x().c.grab_pointer(true, xid, ev, GrabMode::ASYNC, GrabMode::ASYNC, x11rb::NONE, x11rb::NONE, x11rb::CURRENT_TIME).map(|c| c.reply());
-    } else if old != 0 {
+        let r = c.grab_pointer(true, xid, ev, GrabMode::ASYNC, GrabMode::ASYNC, clip, x11rb::NONE, x11rb::CURRENT_TIME).ok().and_then(|c| c.reply().ok());
+        trace!("mouse", "grab for {h:#x} inside {clip:#x}: {:?}", r.map(|r| r.status));
+    }
+    x11::flush();
+}
+
+/// ClipCursor. A program that turns a camera clips the pointer to one point
+/// and reads the raw movement.
+fn clip(r: Option<Rect>) {
+    let c = &x().c;
+    {
+        let mut k = CLIP.lock().unwrap();
+        let r = r.filter(|r| !is_empty(*r));
+        if k.0 == r { return }
+        k.0 = r;
+        if let Some(r) = r {
+            if k.1 == 0 {
+                let Ok(id) = c.generate_id() else { return };
+                let _ = c.create_window(0, id, x().root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, x11rb::COPY_FROM_PARENT, &CreateWindowAux::new().override_redirect(1));
+                k.1 = id;
+            }
+            // At the bottom of the stack it takes no clicks from anybody.
+            let _ = c.configure_window(k.1, &ConfigureWindowAux::new().x(r[0]).y(r[1]).width((r[2] - r[0]) as u32).height((r[3] - r[1]) as u32).stack_mode(StackMode::BELOW));
+            let _ = c.map_window(k.1);
+        } else {
+            let _ = c.unmap_window(k.1);
+        }
+    }
+    grab(msg::mine().capture());
+}
+
+/// The focus went elsewhere, which ends a clip.
+pub fn unclip() {
+    let mut k = CLIP.lock().unwrap();
+    if k.0.take().is_some() {
+        let _ = x().c.unmap_window(k.1);
         let _ = x().c.ungrab_pointer(x11rb::CURRENT_TIME);
         x11::flush();
     }
+}
+
+pub unsafe fn set_capture(h: usize) -> usize {
+    let q = msg::mine();
+    let old = q.set_capture(h);
+    trace!("mouse", "capture {h:#x}, was {old:#x}");
+    if h != 0 || old != 0 { grab(h) }
     if old != 0 && old != h { msg::send(old, 0x215, 0, h as isize); }
     old
 }
@@ -1229,6 +1282,7 @@ pub unsafe fn raw_input(dx: i32, dy: i32) {
     // RAWINPUT for a mouse: size, device, then relative movement.
     r.ring[i] = [0, 48, MOUSE as u32, 0, 0, 0, 0, 0, 0, dx as u32, dy as u32, 0];
     let id = RAW_HANDLE + i;
+    trace!("mouse", "raw {dx} {dy}");
     drop(r);
     msg::post(h, 0xff, 0, id as isize);
 }
@@ -1562,17 +1616,14 @@ api! { exports "user32.dll";
         if f & 2 != 0 { msg::mine().track(if f & 0x8000_0000 != 0 { 0 } else { h }) }
         1
     }
-    [full] fn GetCursorPos(p: *mut [i32; 2]) -> i32 { let (a, b, _) = x11::pointer(); *p = [a, b]; 1 }
-    [full] fn SetCursorPos(a: i32, b: i32) -> i32 { if super::control::ACTIVE.load(Relaxed) { msg::CURSOR.store([a, b]); return 1 } let _ = x().c.warp_pointer(x11rb::NONE, x().root, 0, 0, 0, 0, a as i16, b as i16); x11::flush(); msg::CURSOR.store([a, b]); 1 }
+    [full] fn GetCursorPos(p: *mut [i32; 2]) -> i32 { let (a, b, _) = x11::pointer(); *p = [a, b]; trace!("mouse", "asked, it is at {a} {b}"); 1 }
+    [full] fn SetCursorPos(a: i32, b: i32) -> i32 { let [a, b] = clipped([a, b]); trace!("mouse", "put at {a} {b}"); if super::control::ACTIVE.load(Relaxed) { msg::CURSOR.store([a, b]); return 1 } let _ = x().c.warp_pointer(x11rb::NONE, x().root, 0, 0, 0, 0, a as i16, b as i16); x11::flush(); msg::CURSOR.store([a, b]); 1 }
     [full] fn ClipCursor(r: *const Rect) -> i32 {
-        // The pointer is held inside the focused window's grab.
-        let c = &x().c;
-        if r.is_null() { if msg::mine().capture() == 0 { let _ = c.ungrab_pointer(x11rb::CURRENT_TIME); x11::flush(); } return 1 }
-        let h = root(msg::mine().active());
-        let Some(xid) = with(h, |w| w.xid) else { return 1 };
-        let _ = c.grab_pointer(true, xid, EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION, GrabMode::ASYNC, GrabMode::ASYNC, xid, x11rb::NONE, x11rb::CURRENT_TIME).map(|c| c.reply());
+        trace!("mouse", "clip to {:?}", r.as_ref());
+        clip(r.as_ref().copied());
         1
     }
+    [full] fn GetClipCursor(r: *mut Rect) -> i32 { let k = CLIP.lock().unwrap().0; *r = k.unwrap_or([0, 0, x().size.0 as i32, x().size.1 as i32]); 1 }
     [full] fn SetCursor(h: usize) -> usize { set_cursor(h) }
     [full] fn GetCursor() -> usize { CURSOR.load(Relaxed) }
     [full] fn GetCursorInfo(p: *mut u8) -> i32 { let c = CURSOR.load(Relaxed); let (a, b, _) = x11::pointer(); *(p.add(4) as *mut u32) = (c != 0) as u32; *(p.add(8) as *mut usize) = c; *(p.add(16) as *mut [i32; 2]) = [a, b]; 1 }
@@ -1741,6 +1792,7 @@ api! { exports "user32.dll";
             let ([page, usage], f, t) = (*(d as *const [u16; 2]), *(d.add(4) as *const u32), *(d.add(8) as *const usize));
             if (page, usage) != (1, 2) { warn_once!("raw input for usage {page}/{usage} is not supported"); continue }
             let on = f & 1 == 0;
+            trace!("mouse", "raw input {on} flags {f:#x} for {t:#x}");
             RAW.lock().unwrap().target = on.then_some(t);
             use x11rb::protocol::xinput::{self, ConnectionExt as _};
             let mask = if on { xinput::XIEventMask::RAW_MOTION } else { xinput::XIEventMask::from(0u32) };
