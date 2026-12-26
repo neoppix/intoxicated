@@ -37,8 +37,9 @@ between 2.7 and 2.8 GB. A large place from Roblox's servers opened and played
 with graphics at level 21, using about 4.4 GB.
 
 Studio renders with Vulkan on the graphics card, checked in its log and with
-`nvidia-smi pmon`. Not measured: frame rate. The virtual display copies every picture through the
-CPU, which is far slower than a real screen.
+`nvidia-smi pmon`. On a real desktop at 3440x1440 and graphics level 21 a
+playtest with 2500 parts ran at 60 frames per second, 1% low 57, and with 600
+more falling at 60, 1% low 52. Whether it goes above 60 was not tested.
 
 ## AI clients (MCP)
 

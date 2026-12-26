@@ -46,6 +46,16 @@ intoxicated-studio --update-studio  # fetch the newest Studio
 intoxicated-studio --mcp            # Studio's tools for Codex, Claude Code, ...
 ```
 
+It is on the `studio` branch only for now. To install that branch:
+
+```sh
+git clone --recursive --branch studio https://github.com/neoppix/intoxicated ~/intoxicated-studio
+env INTOXICATED_REPO=$HOME/intoxicated-studio sh ~/intoxicated-studio/install.sh
+```
+
+This also points the `intoxicated` command at the new checkout. Running the
+[usual installer](#install-the-development-branch) again points it back.
+
 The MCP server is started by the AI client, see
 [docs/STUDIO.md](docs/STUDIO.md#ai-clients-mcp) for the setup.
 
