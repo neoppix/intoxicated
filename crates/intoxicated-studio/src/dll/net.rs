@@ -13,10 +13,11 @@ use crate::object::{self, Body, Object, State};
 use crate::{abi, api, teb, trace, warn_once};
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
+pub mod afd;
 pub mod pipe;
 
 pub struct Socket {
@@ -29,6 +30,8 @@ pub struct Socket {
     nonblocking: AtomicBool,
     listening: AtomicBool,
     connecting: AtomicBool,
+    /// Why connecting failed, until the program asks: the kernel tells only once.
+    failure: AtomicI32,
     closed: AtomicBool,
     /// SO_RCVTIMEO and SO_SNDTIMEO in milliseconds, 0 for none.
     timeouts: [AtomicU32; 2],
@@ -40,6 +43,8 @@ struct Queues {
     read: VecDeque<Op>,
     write: VecDeque<Op>,
     watch: Watch,
+    /// Requests to the socket device.
+    polls: Vec<afd::Poll>,
 }
 
 /// What WSAEventSelect or WSAAsyncSelect asked for.
@@ -255,7 +260,7 @@ unsafe fn adopt(fd: i32, family: i32, kind: i32, protocol: i32) -> usize {
     let id = IDS.fetch_add(1, Relaxed);
     let s = Socket {
         fd: OwnedFd::from_raw_fd(fd), id, family, kind, protocol, link: Link::default(), nonblocking: false.into(),
-        listening: false.into(), connecting: false.into(), closed: false.into(), timeouts: [0.into(), 0.into()], queues: Default::default(),
+        listening: false.into(), connecting: false.into(), failure: 0.into(), closed: false.into(), timeouts: [0.into(), 0.into()], queues: Default::default(),
     };
     let o = Object::with(State::Event { manual: true, set: false }, Body::Socket(s), "");
     SOCKETS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id, Arc::downgrade(&o));
@@ -326,10 +331,11 @@ fn arm(s: &Socket, q: &Queues) {
         })
     };
     let connecting = s.connecting.load(SeqCst);
-    if !q.read.is_empty() || (!connecting && w.mask & w.armed & (FD_READ | FD_ACCEPT | FD_CLOSE) != 0) {
+    let (r, wr) = afd::wanted(&q.polls);
+    if r || !q.read.is_empty() || (!connecting && w.mask & w.armed & (FD_READ | FD_ACCEPT | FD_CLOSE) != 0) {
         add(libc::EVFILT_READ);
     }
-    if !q.write.is_empty() || w.mask & w.armed & if connecting { FD_CONNECT | FD_WRITE } else { FD_WRITE } != 0 {
+    if wr || !q.write.is_empty() || w.mask & w.armed & if connecting { FD_CONNECT | FD_WRITE } else { FD_WRITE } != 0 {
         add(libc::EVFILT_WRITE);
     }
     if !ch.is_empty() {
@@ -423,7 +429,7 @@ unsafe fn attempt(s: &Socket, k: &mut Kind) -> Option<Result<usize, i32>> {
             Some(Ok(0))
         }
         Kind::Connect { buf, len } => {
-            match connected(fd) {
+            match connected(s) {
                 None => return None,
                 Some(Err(e)) => { s.connecting.store(false, SeqCst); return Some(Err(e)) }
                 Some(Ok(())) => s.connecting.store(false, SeqCst),
@@ -434,13 +440,15 @@ unsafe fn attempt(s: &Socket, k: &mut Kind) -> Option<Result<usize, i32>> {
 }
 
 /// How a connection attempt ended, or None while it is under way.
-unsafe fn connected(fd: i32) -> Option<Result<(), i32>> {
+unsafe fn connected(s: &Socket) -> Option<Result<(), i32>> {
+    let fd = s.fd.as_raw_fd();
     let mut p = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
     if libc::poll(&mut p, 1, 0) <= 0 {
         return None;
     }
     let (mut e, mut n) = (0i32, 4u32);
     libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&mut e as *mut i32).cast(), &mut n);
+    if e != 0 { s.failure.store(e, SeqCst) } else { e = s.failure.load(SeqCst) }
     Some(if e == 0 { Ok(()) } else { Err(e) })
 }
 
@@ -506,6 +514,7 @@ unsafe fn ready(o: &Arc<Object>, write: bool) {
         done.push((list.pop_front().unwrap().ov, r));
     }
     notice(s, &mut q.watch, write);
+    let polls = afd::due(s, &mut q.polls);
     if !s.closed.load(SeqCst) {
         arm(s, &q);
     }
@@ -513,6 +522,7 @@ unsafe fn ready(o: &Arc<Object>, write: bool) {
     for (ov, r) in done {
         finish(o, ov, r, false);
     }
+    afd::answer(polls, 0);
 }
 
 /// Reports network events to whoever selected them.
@@ -524,7 +534,7 @@ unsafe fn notice(s: &Socket, w: &mut Watch, write: bool) {
     let mut hits: Vec<(u32, i32)> = Vec::new();
     if write {
         if s.connecting.load(SeqCst) {
-            match connected(fd) {
+            match connected(s) {
                 Some(r) => {
                     s.connecting.store(false, SeqCst);
                     hits.push((FD_CONNECT, r.err().unwrap_or(0)));
@@ -879,7 +889,17 @@ unsafe fn poll(v: &[(usize, i16)], ms: i32) -> Result<Vec<i16>, u32> {
     loop {
         let left = until.map_or(-1, |u| u.saturating_duration_since(Instant::now()).as_millis() as i32);
         let r = libc::poll(p.as_mut_ptr(), p.len() as u32, left);
-        if r >= 0 { return Ok(p.iter().map(|p| p.revents).collect()) }
+        if r >= 0 {
+            // A connection that failed hangs up, but only the socket's error
+            // tells it from one that ended.
+            for (p, o) in p.iter_mut().zip(&keep) {
+                let s = sock(o).unwrap();
+                if p.revents & libc::POLLHUP == 0 { continue }
+                if s.connecting.load(SeqCst) && connected(s).is_some() { s.connecting.store(false, SeqCst) }
+                if s.failure.load(SeqCst) != 0 { p.revents |= libc::POLLERR }
+            }
+            return Ok(p.iter().map(|p| p.revents).collect());
+        }
         if last() != libc::EINTR { return Err(wsa(last())) }
     }
 }
@@ -952,6 +972,7 @@ unsafe fn connect_to(h: usize, a: usize, n: i32) -> i32 {
     open!(h, o, s);
     let Some(to) = addr_in(a, n) else { return bad(10014) };
     trace!("net", "connect {h:#x} to {}", show(&to));
+    s.failure.store(0, SeqCst);
     let r = libc::connect(s.fd.as_raw_fd(), (&to.0 as *const libc::sockaddr_storage).cast(), to.1);
     if r == 0 {
         rearm(s, u32::MAX);
@@ -970,7 +991,7 @@ unsafe fn connect_to(h: usize, a: usize, n: i32) -> i32 {
         return bad(10035);
     }
     loop {
-        if let Some(r) = connected(s.fd.as_raw_fd()) {
+        if let Some(r) = connected(s) {
             s.connecting.store(false, SeqCst);
             return match r { Ok(()) => 0, Err(e) => bad(wsa(e)) };
         }
@@ -1076,7 +1097,8 @@ api! { exports "ws2_32.dll";
         // Operations end when the last handle goes; duplicates are rare
         // enough that the first close ends them here.
         s.closed.store(true, SeqCst);
-        s.queues.lock().unwrap().watch = Watch::default();
+        let polls = { let mut q = s.queues.lock().unwrap(); q.watch = Watch::default(); afd::closed(&mut q.polls) };
+        afd::answer(polls, 0);
         cancel_on(&o, s, 0);
         object::close(h);
         trace!("net", "close {h:#x}");
@@ -1183,7 +1205,7 @@ api! { exports "ws2_32.dll";
             Ok(Some((l, k))) => {
                 let (mut v, mut z) = (0i32, 4u32);
                 if libc::getsockopt(s.fd.as_raw_fd(), l, k, (&mut v as *mut i32).cast(), &mut z) != 0 { return bad(wsa(last())) }
-                if (level, name) == (0xffff, 0x1007) { v = if v == 0 { 0 } else { wsa(v) as i32 } }
+                if (level, name) == (0xffff, 0x1007) { let old = s.failure.load(SeqCst); if v == 0 { v = old } v = if v == 0 { 0 } else { wsa(v) as i32 } }
                 else if level == 0xffff && name < 0x1000 { v = (v != 0) as i32 }
                 let k = (*n).clamp(0, 4) as usize;
                 std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(), p as *mut u8, k);

@@ -43,7 +43,11 @@ There is no Wine in it. The first start downloads Studio from Roblox.
 ```sh
 intoxicated-studio                  # start Studio
 intoxicated-studio --update-studio  # fetch the newest Studio
+intoxicated-studio --mcp            # Studio's tools for Codex, Claude Code, ...
 ```
+
+The MCP server is started by the AI client, see
+[docs/STUDIO.md](docs/STUDIO.md#ai-clients-mcp) for the setup.
 
 It is experimental. Editing, playtesting, sound output and opening and saving
 place files were tested on FreeBSD 14.4 with an RTX 4070 Ti. See

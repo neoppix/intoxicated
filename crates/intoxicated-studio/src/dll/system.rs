@@ -394,6 +394,12 @@ api! { exports "kernel32.dll";
     [full] fn GetWindowsDirectoryA(out: *mut u8, cap: u32) -> u32 { give_narrow("C:\\Windows", out, cap) }
     [full] fn GetWindowsDirectoryW(out: *mut u16, cap: u32) -> u32 { give_wide("C:\\Windows", out, cap) }
     [full] fn GetComputerNameA(out: *mut u8, n: *mut u32) -> i32 { let r = give_narrow("FREEBSD", out, *n); let good = r < *n; *n = r; if good { 1 } else { fail(111) } }
+    [partial "the same name for every kind; there is no domain"] fn GetComputerNameExW(kind: u32, out: *mut u16, n: *mut u32) -> i32 {
+        let r = give_wide(if matches!(kind, 2 | 6) { "" } else { "FREEBSD" }, out, *n);
+        let good = r < *n;
+        *n = r;
+        if good { 1 } else { fail(234) }
+    }
     [full] fn GetComputerNameW(out: *mut u16, n: *mut u32) -> i32 { let r = give_wide("FREEBSD", out, *n); let good = r < *n; *n = r; if good { 1 } else { fail(111) } }
     [partial "reports mains power"] fn GetSystemPowerStatus(p: *mut u8) -> i32 { std::ptr::copy_nonoverlapping([1u8, 128, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255].as_ptr(), p, 12); 1 }
     [full] fn EncodePointer(p: usize) -> usize { p.rotate_left(17) ^ 0x5a5a_1234_9876_a5a5 }

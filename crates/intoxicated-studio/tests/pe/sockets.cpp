@@ -28,6 +28,7 @@ NET int __stdcall WSAEnumNetworkEvents(SOCKET, HANDLE, Net *);
 NET int __stdcall WSAGetOverlappedResult(SOCKET, Ov *, DWORD *, int, DWORD *);
 NET int __stdcall getaddrinfo(const char *, const char *, const void *, void **);
 NET void __stdcall freeaddrinfo(void *);
+NET int __stdcall getsockopt(SOCKET, int, int, char *, int *);
 
 typedef int (*ConnectEx)(SOCKET, const void *, int, void *, DWORD, DWORD *, Ov *);
 typedef int (*AcceptEx)(SOCKET, SOCKET, void *, DWORD, DWORD, DWORD, DWORD *, Ov *);
@@ -130,6 +131,26 @@ extern "C" void start() {
     if (!ok && WSAGetLastError() == 997) { ok = !GetQueuedCompletionStatus(port, &n, &key, &done, 2000) && done == &or_ && GetLastError() == 1225; }
     else ok = WSAGetLastError() == 10061;
     check(ok, "overlapped connection refused");
+
+    // The same without blocking: only the exception set hears of it, and the
+    // reason is still there afterwards.
+    SOCKET s4 = tcp(); unsigned on = 1; ioctlsocket(s4, 0x8004667e, &on);
+    connect(s4, &nobody, 16);
+    Set ws = {1, {s4}}, es = {1, {s4}}; int two[2] = {2, 0}, why = 0, whyn = 4;
+    ok = select(0, 0, &ws, &es, two) == 1 && ws.n == 0 && es.n == 1;
+    check(ok, "select: connection refused");
+    getsockopt(s4, 0xffff, 0x1007, (char *)&why, &whyn);
+    check(why == 10061, "the reason of a refused connection");
+
+    SOCKET s5 = tcp(); HANDLE ev5 = CreateEventW(0, 1, 0, 0);
+    WSAEventSelect(s5, ev5, 0x3b);
+    connect(s5, &nobody, 16);
+    ok = WaitForSingleObject(ev5, 2000) == 0; WSAEnumNetworkEvents(s5, ev5, &ne);
+    check(ok && ne.events & 16 && ne.errors[4] == 10061, "event select: connection refused");
+    ws = {1, {s5}}; es = {1, {s5}};
+    check(select(0, 0, &ws, &es, two) == 1 && es.n == 1, "select after the event of a refused connection");
+    why = 0; getsockopt(s5, 0xffff, 0x1007, (char *)&why, &whyn);
+    check(why == 10061, "the reason after the event");
 
     void *ai = 0;
     ok = getaddrinfo("127.0.0.1", "80", 0, &ai) == 0 && ai;

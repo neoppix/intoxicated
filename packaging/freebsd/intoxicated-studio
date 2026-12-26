@@ -3,6 +3,7 @@
 # Usage:
 #   intoxicated-studio                  # start Studio
 #   intoxicated-studio --update-studio  # fetch the newest Studio, then exit
+#   intoxicated-studio --mcp            # Studio's tools for an AI client
 #   intoxicated-studio 'roblox-studio-auth:...'
 #                                       # the link the browser opens after a
 #                                       # sign-in (intoxicated-studio.desktop)
@@ -13,11 +14,13 @@
 
 usage() {
   cat <<'EOF'
-usage: intoxicated-studio [--update-studio | --help | <link>]
+usage: intoxicated-studio [--update-studio | --mcp | --help | <link>]
 
   (nothing)         start Roblox Studio; the first start downloads it (about
                     700 MB unpacked)
   --update-studio   download the newest Studio, then exit
+  --mcp             Roblox's MCP server on standard input and output, for
+                    Codex, Claude Code and others; they start it themselves
   <link>            a roblox-studio-auth: link, opened by the browser
   --help            print this
 
@@ -127,6 +130,13 @@ case "${1:-}" in
     # A running Studio keeps the files it has open.
     [ -z "$old" ] || rm -rf "${CACHE:?}/$old"
     exit 0
+    ;;
+  --mcp)
+    # Standard output belongs to the client.
+    [ -x "$BIN" ] || die "$BIN is missing; build it with cargo build --release"
+    v=$(installed) || die "Roblox Studio is not installed yet; start intoxicated-studio once"
+    [ -f "$CACHE/$v/StudioMCP.exe" ] || die "this Studio has no MCP server; run intoxicated-studio --update-studio"
+    exec "$BIN" "$CACHE/$v/StudioMCP.exe" --stdio
     ;;
   --*) usage >&2; exit 2 ;;
 esac

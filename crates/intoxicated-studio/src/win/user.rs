@@ -360,6 +360,8 @@ fn x_create(h: usize) {
     let mut a = CreateWindowAux::new().event_mask(if parent == 0 { events() | EventMask::KEY_PRESS | EventMask::KEY_RELEASE | EventMask::FOCUS_CHANGE | EventMask::PROPERTY_CHANGE } else { events() })
         .bit_gravity(Gravity::NORTH_WEST).override_redirect(popup as u32).background_pixel(0);
     let (depth, visual) = match (argb, x.argb) { (true, Some((v, m))) => { a = a.colormap(m).border_pixel(0).background_pixel(0); (32, v) } _ => (x11rb::COPY_DEPTH_FROM_PARENT, x11rb::COPY_FROM_PARENT) };
+    // What a popup has not painted yet must not show as black.
+    if popup && !argb { a.background_pixel = None; a = a.background_pixmap(x11rb::NONE) }
     // Children of an ordinary window use the screen's format.
     let (depth, visual) = if parent != 0 && !argb { a = a.border_pixel(0).colormap(x.c.setup().roots[0].default_colormap); (x.depth, x.visual) } else { (depth, visual) };
     let _ = x.c.create_window(depth, id, px, (r[0] + off.0) as i16, (r[1] + off.1) as i16, (r[2] - r[0]).max(1) as u16, (r[3] - r[1]).max(1) as u16, 0, WindowClass::INPUT_OUTPUT, visual, &a);
@@ -581,7 +583,7 @@ pub fn presented(h: usize) { with(h, |w| w.presented += 1); }
 /// would be a black frame. Such a window stays off the screen until its first
 /// picture is there, and appears cut to the outline of that.
 fn hold(h: usize, xid: u32) {
-    if !covered(h) || x11::composited() { return }
+    if x11::composited() { return }
     let Some(turn) = with(h, |w| { w.waiting += 1; w.waiting }) else { return };
     let c = &x().c;
     let _ = c.shape_mask(shape::SO::SET, shape::SK::BOUNDING, xid, 0, 0, x11rb::NONE);
@@ -610,6 +612,32 @@ fn hold(h: usize, xid: u32) {
             }
             last = rows.iter().map(|r| (r.x, r.y, r.width)).collect();
         }
+    });
+}
+
+/// The same for a popup that paints itself: it appears with its first paint,
+/// so nobody sees it empty or on its way to its place.
+fn hold_plain(h: usize, xid: u32) {
+    let painted = move |a: &All| a.map.get(&h).map(|w| w.presented + w.children.iter().filter_map(|c| a.map.get(c)).map(|c| c.presented).sum::<u32>());
+    // Layered windows are painted while hidden, with an opacity of their own.
+    if with(h, |w| w.ex & 0x8_0000 != 0) != Some(false) { return }
+    let Some(before) = painted(&all()) else { return };
+    let Some(turn) = with(h, |w| { w.waiting += 1; w.waiting }) else { return };
+    let (blended, opacity) = (x11::composited(), x().atoms._NET_WM_WINDOW_OPACITY);
+    let c = &x().c;
+    let _ = if blended { c.change_property32(PropMode::REPLACE, xid, opacity, AtomEnum::CARDINAL, &[0]) } else { c.composite_redirect_window(xid, Redirect::MANUAL) };
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(1);
+        loop {
+            std::thread::sleep(Duration::from_millis(4));
+            let Some((visible, now, n)) = ({ let a = all(); a.map.get(&h).map(|w| (w.style & WS_VISIBLE != 0, w.waiting, painted(&a).unwrap_or(0))) }) else { return };
+            // Shown again: that has a watcher of its own.
+            if now != turn { return }
+            if n != before || !visible || Instant::now() > end { break }
+        }
+        let c = &x().c;
+        let _ = if blended { c.delete_property(xid, opacity) } else { c.composite_unredirect_window(xid, Redirect::MANUAL) };
+        x11::flush();
     });
 }
 
@@ -644,7 +672,7 @@ fn set_visible(h: usize, on: bool) {
     let c = &x().c;
     if on {
         if parent == 0 { hints(h) }
-        if popup { hold(h, xid) }
+        if popup { if covered(h) { hold(h, xid) } else { hold_plain(h, xid) } }
         let _ = c.map_window(xid);
         if popup { let _ = c.configure_window(xid, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)); }
     } else {

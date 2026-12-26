@@ -232,6 +232,7 @@ fn link(o: &Object) -> Option<&Link> {
     match &o.body {
         Body::File(f) => Some(&f.link),
         Body::Socket(s) => Some(&s.link),
+        Body::Afd(d) => Some(&d.link),
         _ => None,
     }
 }
@@ -706,7 +707,8 @@ unsafe fn information(h: usize, class: u32, out: *mut u8, n: u32) -> i32 {
         18 => { w.extend(m.dev().to_le_bytes()); w.extend(m.ino().to_le_bytes()); w.extend([0; 8]) }
         2 => {
             let s = to_windows(&f.path);
-            let v: Vec<u8> = s[2..].encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+            // Standard handles have no name.
+            let v: Vec<u8> = s.get(2..).unwrap_or("").encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
             w.extend((v.len() as u32).to_le_bytes());
             w.extend(v);
         }
@@ -922,6 +924,12 @@ api! { exports "kernel32.dll";
     [full] fn GetDriveTypeW(n: *const u16) -> u32 {
         let r = wide(n).to_uppercase();
         if r.is_empty() || r.starts_with("C:") || r.starts_with("Z:") { 3 } else { 1 }
+    }
+    [partial "drives only"] fn QueryDosDeviceW(name: *const u16, out: *mut u16, n: u32) -> u32 {
+        // A drive is a volume; the list ends with one more zero.
+        let t = match if name.is_null() { String::new() } else { wide(name).to_uppercase() }.as_str() { "" => "C:\0Z:\0", "C:" => "\\Device\\HarddiskVolume1\0", "Z:" => "\\Device\\HarddiskVolume2\0", _ => return fail(2) as u32 };
+        let r = give_wide(t, out, n);
+        if r < n { r + 1 } else { fail(122) as u32 }
     }
     [full] fn GetLogicalDrives() -> u32 { 1 << 2 | 1 << 25 }
     [full] fn GetVolumePathNameW(n: *const u16, out: *mut u16, cap: u32) -> i32 {

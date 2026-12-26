@@ -119,6 +119,7 @@ pub mod parts {
     api! { winrt "combase.dll";
         [full] fn RoInitialize(_k: u32) -> u32 { 0 }
         [full] fn RoUninitialize() {}
+        [full] fn CoTaskMemFree(p: usize) { super::super::heap::free(p) }
         [optional "no WinRT classes are installed; callers have a fallback"] fn RoActivateInstance(_n: usize, out: *mut usize) -> u32 { *out = 0; NO_CLASS }
         [full] fn WindowsCreateStringReference(s: *const u16, n: u32, header: *mut u8, out: *mut usize) -> u32 {
             *(header as *mut [u32; 4]) = [1, n, 0, 0];
@@ -160,6 +161,23 @@ pub mod parts {
         [full] fn GetNumaHighestNodeNumber(n: *mut u32) -> i32 { *n = 0; 1 }
         [full] fn GetVolumeNameForVolumeMountPointW(_p: usize, out: *mut u16, n: u32) -> i32 { let r = give_wide("\\\\?\\Volume{46524545-4253-4400-0000-000000000001}\\", out, n); if r < n { 1 } else { fail(111) } }
     }
-    pub fn all() -> Vec<crate::registry::Export> { [dbghelp, winrt, mf, setup, shell, psapi].into_iter().flat_map(|f| f()).collect() }
+    api! { modules "psapi.dll";
+        [partial "of this process"] fn EnumProcessModules(p: usize, out: *mut usize, cap: u32, need: *mut u32) -> i32 {
+            if p != object::CURRENT_PROCESS { return fail(5) }
+            let l = crate::modules::list();
+            for (i, m) in l.iter().take(cap as usize / 8).enumerate() { *out.add(i) = m.base }
+            *need = 8 * l.len() as u32;
+            1
+        }
+        [partial "of this process"] fn GetModuleFileNameExW(p: usize, h: usize, out: *mut u16, cap: u32) -> u32 { super::super::library::K32GetModuleFileNameExW(p, h, out, cap) }
+        [partial "of this process"] fn GetModuleInformation(p: usize, h: usize, out: *mut [usize; 3], n: u32) -> i32 {
+            if p != object::CURRENT_PROCESS { return fail(5) }
+            if n < 24 { return fail(122) }
+            let Some(m) = crate::modules::list().iter().find(|m| m.base == h) else { return fail(6) };
+            *out = [m.base, m.size, m.entry];
+            1
+        }
+    }
+    pub fn all() -> Vec<crate::registry::Export> { [modules, dbghelp, winrt, mf, setup, shell, psapi].into_iter().flat_map(|f| f()).collect() }
 }
 

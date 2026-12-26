@@ -42,6 +42,7 @@ pub enum Body {
     Find(Mutex<crate::dll::file::Find>),
     Port(crate::dll::file::Port),
     Socket(crate::dll::net::Socket),
+    Afd(crate::dll::net::afd::Device),
     Thread(crate::dll::thread::Control),
     /// A list of processes or a watched directory.
     Other(Box<dyn std::any::Any + Send + Sync>),

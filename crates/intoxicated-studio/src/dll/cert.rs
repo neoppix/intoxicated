@@ -106,6 +106,15 @@ api! { exports "crypt32.dll";
     [partial "roots here are good for every use"] fn CertGetEnhancedKeyUsage(_c: usize, _f: u32, u: *mut [usize; 2], n: *mut u32) -> i32 { if !u.is_null() && *n >= 16 { *u = [0, 0] } *n = 16; crate::teb::set_last_error(0x8009_2004); 1 }
     [partial "not restricted"] fn CertGetIntendedKeyUsage(_e: u32, _i: usize, _u: usize, _n: u32) -> i32 { crate::teb::set_last_error(0); 0 }
     [optional "contexts carry no extra properties"] fn CertGetCertificateContextProperty(_c: usize, _p: u32, _d: usize, _n: usize) -> i32 { fail(0x8009_2004) }
+    // Whoever asks here wants to know whether to trust a server. Nothing
+    // checks signatures yet, so the answer is always no, never yes.
+    [optional "chains are not verified: every certificate is refused"] fn CertCreateCertificateChainEngine(_c: usize, out: *mut usize) -> i32 { *out = 0; crate::warn_once!("a certificate chain was refused: chains cannot be verified yet"); fail(0x8009_2004) }
+    [full] fn CertFreeCertificateChainEngine(_e: usize) {}
+    [optional "chains are not verified: every certificate is refused"] fn CertGetCertificateChain(_e: usize, _c: usize, _t: usize, _s: usize, _p: usize, _f: u32, _r: usize, out: *mut usize) -> i32 { *out = 0; crate::warn_once!("a certificate chain was refused: chains cannot be verified yet"); fail(0x8009_2004) }
+    [full] fn CertFreeCertificateChain(_c: usize) {}
+    [optional "chains are not verified: every certificate is refused"] fn CertVerifyCertificateChainPolicy(_p: usize, _c: usize, _i: usize, _s: usize) -> i32 { fail(0x8009_2004) }
+    [optional "only the system's stores exist"] fn CertAddEncodedCertificateToStore(_s: usize, _e: u32, _d: usize, _n: u32, _a: u32, out: *mut usize) -> i32 { if !out.is_null() { *out = 0 } fail(5) }
+    [optional "contexts carry no extra properties"] fn CertSetCertificateContextProperty(_c: usize, _p: u32, _f: u32, _d: usize) -> i32 { fail(5) }
     [full] fn CryptUnprotectData(_in: usize, _d: usize, _e: usize, _r: usize, _p: usize, _f: u32, _out: usize) -> i32 { fail(13) }
 }
 

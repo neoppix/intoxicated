@@ -33,12 +33,42 @@ moving, turning and deleting parts, the command bar, server scripts, saving to
 a file, opening it after a restart, playing (walking, jumping, touching parts,
 falling blocks), stopping. One playtest ran for ten minutes. Signing in was
 tested on a real desktop. Memory stayed
-between 2.7 and 2.8 GB.
+between 2.7 and 2.8 GB. A large place from Roblox's servers opened and played
+with graphics at level 21, using about 4.4 GB.
 
 Not measured: frame rate. The virtual display copies every picture through the
 CPU, which is far slower than a real screen.
 
+## AI clients (MCP)
+
+Studio comes with an MCP server, `StudioMCP.exe`. It runs on the same runtime.
+
+1. In Studio, open MCP on the home page and turn on "Enable Studio as MCP
+   server". This also turns on "Data access", which gives Roblox your prompts;
+   turn that off again if you do not want it.
+2. Add the server to the client:
+
+```sh
+codex mcp add roblox -- intoxicated-studio --mcp
+claude mcp add roblox -- intoxicated-studio --mcp
+```
+
+3. Open a place. Studio connects within a few seconds of the client starting.
+
+A client can change the open place, so save first. Tested with Codex 0.173.0
+and Claude Code 2.1.337: running Luau and reading the result. Tested with a
+small client of our own: pictures of the viewport, starting and stopping a
+playtest, walking the character, and two clients at once. The first client
+hosts the connection for the others; when it quits, a call that another one is
+waiting for at that moment gets no answer.
+
+The other tools, such as those that generate meshes and textures or upload
+files, were not tried.
+
 ## Missing
+
+- The MCP server's usage reports to Roblox: Windows' certificate check is not
+  implemented, so that connection is refused. Its tools do not need it.
 
 - Microphone input and the list of devices changing while Studio runs.
 - Video, Direct3D, and pages inside Studio that need WebView2.

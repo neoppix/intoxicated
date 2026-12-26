@@ -358,6 +358,7 @@ unsafe fn blit(to: usize, x: i32, y: i32, w: i32, h: i32, from: usize, sx: i32, 
             } else {
                 put(&b, a, *xid, *depth, to, w, h);
             }
+            super::user::presented(*hwnd);
         }
         Target::Memory => {
             let Some(t) = bitmap(d.bitmap) else { return fail(6) };
