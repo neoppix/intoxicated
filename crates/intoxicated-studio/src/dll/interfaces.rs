@@ -1,6 +1,6 @@
 //! iphlpapi: network interfaces, from getifaddrs and the routing table.
 
-use super::{fail, give_wide, narrow, to_wide, wide};
+use super::{give_wide, narrow, to_wide, wide};
 use crate::api;
 use std::collections::BTreeMap;
 use std::ffi::CStr;
@@ -172,6 +172,4 @@ api! { exports "iphlpapi.dll";
     [optional "network changes are not announced"] fn NotifyUnicastIpAddressChange(_f: u32, _c: usize, _a: usize, _i: i32, h: *mut usize) -> u32 { quiet(h) }
     [optional "network changes are not announced"] fn NotifyRouteChange2(_f: u32, _c: usize, _a: usize, _i: i32, h: *mut usize) -> u32 { quiet(h) }
     [optional "network changes are not announced"] fn CancelMibChangeNotify2(_h: usize) -> u32 { 0 }
-    [optional "echo requests need a privileged socket"] fn IcmpCreateFile() -> usize { fail(5); usize::MAX }
-    [full] fn IcmpCloseHandle(_h: usize) -> i32 { fail(6) }
 }
