@@ -276,8 +276,12 @@ fn finish(d: &Setup, v: Vec<PathBuf>) -> (Vec<PathBuf>, bool) {
 
 fn found(program: &str) -> bool { std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file())) }
 
+/// Whether a folder lies in our own drive C:, where nobody would look for
+/// their files. The user's folders are elsewhere, where they exist.
+fn hidden(p: &Path) -> bool { file::to_native("C:\\").is_some_and(|c| p.starts_with(c)) }
+
 fn command(d: &Setup, kde: bool) -> Command {
-    let folder = d.folder.as_deref().and_then(file::to_native).filter(|p| p.is_dir()).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
+    let folder = d.folder.as_deref().and_then(file::to_native).filter(|p| p.is_dir() && !hidden(p)).or_else(|| std::env::var_os("HOME").map(PathBuf::from)).unwrap_or_else(|| "/".into());
     let folders = d.options & PICK_FOLDERS != 0;
     let many = d.options & MULTIPLE != 0 && !d.save;
     // The chosen type goes first: it is the one shown.

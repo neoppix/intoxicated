@@ -34,6 +34,21 @@ On top of that it can draw its own [visual effects](#visual-effects) under the
 HUD: reflections, depth of field, bloom, lens effects and sharpening, with a
 competitive and a cinematic mode, all optional.
 
+## Roblox Studio
+
+`intoxicated-studio` runs the official Windows build of Roblox Studio as a
+native FreeBSD process, through a loader and Windows functions of our own.
+There is no Wine in it. The first start downloads Studio from Roblox.
+
+```sh
+intoxicated-studio                  # start Studio
+intoxicated-studio --update-studio  # fetch the newest Studio
+```
+
+It is experimental. Editing, playtesting, sound output and opening and saving
+place files were tested on FreeBSD 14.4 with an RTX 4070 Ti. See
+[docs/STUDIO.md](docs/STUDIO.md) for how it works and what is missing.
+
 ## Get it running
 
 ### Supported platform
@@ -119,7 +134,10 @@ for this version. Start with a new checkout directory.
 ```sh
 # Build tools, native X11, native Vulkan loader, epoll for the engine's event
 # loop, and jq (the launcher edits flags.json)
-pkg install git rust cmake pkgconf libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq
+pkg install git rust cmake pkgconf fontconfig libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq
+
+# Only for Roblox Studio: its dialogs for opening and saving files (or kdialog)
+pkg install zenity
 
 # Audio needs no packages: the client writes to OSS (/dev/dsp) directly, and
 # sound(4) is part of base. It plays to /dev/dsp, which follows
