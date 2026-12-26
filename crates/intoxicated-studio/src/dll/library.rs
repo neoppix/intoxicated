@@ -43,7 +43,7 @@ unsafe fn proc_address(h: usize, sym: Symbol) -> usize {
         Some(m) => m.name.clone(),
         None => match modules::builtin_name(h) { Some(n) => n, None => return fail(126) as usize },
     };
-    match modules::resolve(&dll, &sym, 0) {
+    match modules::bound_address(&dll, &sym) {
         Some(a) => a,
         None => { trace!("probes", "GetProcAddress {dll}!{sym}: not there"); fail(127) as usize }
     }

@@ -27,6 +27,10 @@ pub fn install() {
             libc::sigaction(s, &a, std::ptr::null_mut());
         }
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        a.sa_sigaction = snapshot as usize;
+        a.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESTART;
+        libc::sigaction(libc::SIGINFO, &a, std::ptr::null_mut());
+        libc::sigaction(libc::SIGUSR2, &a, std::ptr::null_mut());
     }
 }
 
@@ -38,6 +42,50 @@ pub fn thread_stack() {
         let s = libc::stack_t { ss_sp: libc::malloc(N).cast(), ss_size: N, ss_flags: 0 };
         libc::sigaltstack(&s, std::ptr::null_mut());
     }
+}
+
+/// SIGINFO (Ctrl+T, or `kill -INFO`) prints what every thread is doing. The
+/// thread that gets it passes SIGUSR2 on to all others.
+unsafe extern "C" fn snapshot(sig: i32, _si: *mut libc::siginfo_t, uc: *mut libc::c_void) {
+    let errno = *libc::__error();
+    if sig == libc::SIGINFO {
+        for t in teb::pthreads() {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR2);
+        }
+    } else if teb::attached() {
+        let ctx = to_context(&(*(uc as *mut libc::ucontext_t)).uc_mcontext);
+        let mut s = format!("in {}\n", diag::symbolize(ctx.rip));
+        if native(ctx.rip as usize) {
+            s += &caller_hints(&ctx);
+        } else {
+            s += &diag::backtrace(&ctx);
+        }
+        diag::line("snapshot", &s);
+    }
+    *libc::__error() = errno;
+}
+
+/// A thread inside our code: the recorded call if there is one, then
+/// addresses on the stack that look like callers. The first is reliable.
+unsafe fn caller_hints(ctx: &Context) -> String {
+    let mut t = String::new();
+    let (_, hi) = teb::stack();
+    let mut n = 0;
+    let mut after = Vec::new();
+    for p in (ctx.rsp()..hi.min(ctx.rsp() + 0x3000)).step_by(8) {
+        let v = *(p as *const u64);
+        if n < 14 && modules::find_by_address(v as usize).is_some_and(|m| m.is_code(v as usize)) {
+            t += &format!("  ? {}\n", diag::symbolize(v));
+            n += 1;
+        }
+    }
+    let (base, top) = teb::records();
+    if top > base {
+        let r = teb::current_record();
+        after.push(format!("  recorded call: {}\n", registry::by_id(r.id as u32 & !abi::TRACED)));
+        after.push(diag::backtrace(&r.caller()));
+    }
+    t + &after.concat()
 }
 
 unsafe fn to_context(m: &libc::mcontext_t) -> Context {
@@ -84,18 +132,8 @@ unsafe extern "C" fn handler(sig: i32, si: *mut libc::siginfo_t, uc: *mut libc::
                 t += &format!("\n  last recorded call: {}", registry::by_id(r.id as u32 & !abi::TRACED));
                 diag::fatal(&t, Some(&r.caller()));
             }
-            // Fast calls leave no record. The return address of the native
-            // frame is somewhere above rsp; list what looks like one.
-            t += "\n  return addresses on the stack:";
-            let (_, hi) = teb::stack();
-            let mut n = 0;
-            for p in (ctx.rsp()..hi.min(ctx.rsp() + 4096)).step_by(8) {
-                let v = *(p as *const u64);
-                if n < 12 && modules::find_by_address(v as usize).is_some() {
-                    t += &format!("\n    {}", diag::symbolize(v));
-                    n += 1;
-                }
-            }
+            t += "\n  likely callers:\n";
+            t += &caller_hints(&ctx);
         }
         t += &format!("\n{}", diag::registers(&ctx));
         diag::fatal(&t, None);

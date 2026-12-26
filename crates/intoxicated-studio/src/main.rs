@@ -61,6 +61,7 @@ fn prepare(o: &Options) -> std::io::Result<()> {
             }
         }
     }
+    dll::reg::open(o.data.join("registry.txt"));
     dll::file::set_cwd("C:\\Studio");
     let tmp = dll::file::TEMP.trim_end_matches('\\');
     for (k, v) in [

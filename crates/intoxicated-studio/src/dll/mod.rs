@@ -1,14 +1,21 @@
 //! Our implementations of Windows DLLs, one file per area.
 
+pub mod console;
+pub mod crypto;
 pub mod file;
 pub mod heap;
 pub mod library;
 pub mod memory;
+pub mod ntdll;
+pub mod ole;
+pub mod reg;
 pub mod rtl;
+pub mod shell;
 pub mod sync;
 pub mod system;
 pub mod text;
 pub mod thread;
+pub mod winmm;
 
 use crate::registry::{Export, Fidelity};
 use crate::teb;
@@ -17,7 +24,8 @@ pub fn all() -> Vec<Export> {
     let mut v = Vec::new();
     for f in [
         sync::exports, thread::exports, heap::exports, memory::exports, rtl::exports, library::exports,
-        system::exports, text::exports, file::exports,
+        system::exports, text::exports, file::exports, ntdll::exports, reg::exports, console::exports, winmm::exports,
+        ole::exports, shell::exports, crypto::exports, crypto::primitives::exports,
     ] {
         v.extend(f());
     }
@@ -25,7 +33,7 @@ pub fn all() -> Vec<Export> {
     // ntdll carries the Rtl functions as well as kernel32 does.
     let rtl: Vec<Export> = v
         .iter()
-        .filter(|e| e.name.starts_with("Rtl"))
+        .filter(|e| e.dll == "kernel32.dll" && e.name.starts_with("Rtl"))
         .map(|e| Export { dll: "ntdll.dll", name: e.name, addr: e.addr, fidelity: e.fidelity, callback: e.callback })
         .collect();
     v.extend(rtl);

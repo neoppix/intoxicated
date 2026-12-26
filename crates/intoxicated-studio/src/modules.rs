@@ -42,6 +42,12 @@ impl Module {
         // SAFETY: the whole image stays mapped for the life of the process.
         unsafe { std::slice::from_raw_parts(self.base as *const u8, self.size) }
     }
+    /// Whether an address lies in a function that has unwind data, which is
+    /// what a genuine return address does.
+    pub fn is_code(&self, a: usize) -> bool {
+        // SAFETY: the table was checked when the module was loaded.
+        unsafe { crate::unwind::search(self.pdata.0 as *const _, self.pdata.1, (a - self.base) as u32) }.is_some()
+    }
     pub fn nearest_export(&self, rva: usize) -> Option<(&str, usize)> {
         let i = self.sorted.partition_point(|e| e.0 <= rva).checked_sub(1)?;
         let (at, n) = &self.sorted[i];
@@ -71,6 +77,14 @@ fn publish(m: &'static Module) {
     let at = l.partition_point(|x| x.base < m.base);
     l.insert(at, m);
     MODULES.store(Box::into_raw(Box::new(l)), Ordering::Release);
+    crate::dll::ntdll::link(m.base, m.base + m.entry, m.size, &crate::dll::file::to_windows(&m.path), &m.name);
+    if m.is_dll {
+        return;
+    }
+    // On Windows these two are always the next ones after the program.
+    for n in ["ntdll.dll", "kernel32.dll"] {
+        builtin_handle(n);
+    }
 }
 
 pub fn find_by_address(a: usize) -> Option<&'static Module> {
@@ -145,16 +159,17 @@ pub fn find(name: &str) -> Option<&'static Module> {
     list().iter().find(|m| m.name == n).copied()
 }
 
-/// A handle for one of our own DLLs: a page with just enough of a header that
-/// code checking for "MZ" is satisfied.
+/// A handle for one of our own DLLs: a page with a valid header
+/// and nothing in it.
 pub fn builtin_handle(name: &str) -> Option<usize> {
     let c = canonical(name);
-    let n = redirect(&c).unwrap_or("kernel32.dll").to_string();
-    if !registry::table().has_dll(&n) {
+    // An API set keeps its name: its functions may be in any of our DLLs.
+    let n = redirect(&c).unwrap_or(&c).to_string();
+    if redirect(&c).is_some() && !registry::table().has_dll(&n) {
         return None;
     }
     let mut b = BUILTIN.lock().unwrap();
-    Some(*b.get_or_insert_with(HashMap::new).entry(n).or_insert_with(|| {
+    Some(*b.get_or_insert_with(HashMap::new).entry(n).or_insert_with_key(|n| {
         // SAFETY: fresh anonymous page, 64 KB aligned like any module.
         unsafe {
             let p = libc::mmap(std::ptr::null_mut(), 4096, 3, libc::MAP_PRIVATE | libc::MAP_ANON | (16 << 24), -1, 0);
@@ -163,6 +178,18 @@ pub fn builtin_handle(name: &str) -> Option<usize> {
             std::ptr::copy_nonoverlapping(b"MZ".as_ptr(), p, 2);
             *p.add(0x3c) = 0x40;
             std::ptr::copy_nonoverlapping(b"PE\0\0\x64\x86".as_ptr(), p.add(0x40), 6);
+            // No sections, and an optional header with empty directories.
+            let w = |o: usize, v: u32| (p.add(0x40 + o) as *mut u32).write_unaligned(v);
+            w(20, 0x2022_00f0);
+            w(24, 0x20b);
+            w(24 + 24, p as usize as u32);
+            w(24 + 28, (p as usize >> 32) as u32);
+            w(24 + 32, 4096);
+            w(24 + 36, 512);
+            w(24 + 56, 4096);
+            w(24 + 60, 512);
+            w(24 + 108, 16);
+            crate::dll::ntdll::link(p as usize, 0, 4096, &format!("C:\\Windows\\System32\\{n}"), n);
             p as usize
         }
     }))
@@ -391,8 +418,9 @@ fn map_and_bind(name: &str) -> Result<&'static Module, LoadError> {
     Ok(m)
 }
 
-/// `resolve` for modules that are mapped but not yet initialised.
-fn bound_address(dll: &str, sym: &Symbol) -> Option<usize> {
+/// Looks an export up without initialising anything: import binding happens
+/// before initialisers run, and GetProcAddress is called from inside them.
+pub fn bound_address(dll: &str, sym: &Symbol) -> Option<usize> {
     if let Some(m) = redirect(dll).and_then(find) {
         match m.exports.get(sym)? {
             Target::Rva(r) => return Some(m.base + r),

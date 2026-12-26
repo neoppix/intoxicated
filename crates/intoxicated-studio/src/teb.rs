@@ -31,6 +31,7 @@ extern "C" {
 pub struct Host {
     pub teb: usize,
     pub tid: u32,
+    pub pthread: usize,
     pub object: std::sync::OnceLock<std::sync::Arc<crate::object::Object>>,
     /// Queued user APCs, and the futex word to poke while the thread waits
     /// alertably.
@@ -107,6 +108,8 @@ pub fn attach(lo: usize, hi: usize) -> &'static Host {
     let host: &'static Host = Box::leak(Box::new(Host {
         teb,
         tid,
+        // SAFETY: no preconditions.
+        pthread: unsafe { libc::pthread_self() } as usize,
         object: Default::default(),
         apcs: Default::default(),
         alert: 0.into(),
@@ -168,6 +171,12 @@ pub fn set_fiber(f: usize) {
 
 pub fn fiber() -> usize {
     gs!(0x20)
+}
+
+/// For signal handlers: never waits for the list.
+pub fn pthreads() -> Vec<usize> {
+    // SAFETY: as in `each`.
+    THREADS.try_lock().map(|l| l.iter().map(|t| unsafe { (*(*t as *const Host)).pthread }).collect()).unwrap_or_default()
 }
 
 /// Runs `f` for every thread that has a TEB.

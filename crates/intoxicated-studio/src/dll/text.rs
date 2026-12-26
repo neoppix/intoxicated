@@ -229,6 +229,7 @@ unsafe fn date_time(t: *const [u16; 8], fmt: *const u16, default: &str, out: *mu
 }
 
 api! { exports "kernel32.dll";
+    [full] fn AreFileApisANSI() -> i32 { 1 }
     [full] fn GetACP() -> u32 { 65001 }
     [full] fn GetOEMCP() -> u32 { 65001 }
     [full] fn IsValidCodePage(c: u32) -> i32 { (c == 65001 || single_byte(c).is_some()) as i32 }
