@@ -1,0 +1,14 @@
+[package]
+name = "intoxicated-studio"
+description = "Runs the Windows build of Roblox Studio as a native FreeBSD process"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "intoxicated-studio"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"

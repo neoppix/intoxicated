@@ -208,6 +208,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "intoxicated-studio"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"

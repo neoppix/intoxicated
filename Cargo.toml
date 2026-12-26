@@ -4,6 +4,7 @@ members = [
     "crates/intoxicated-fetch",
     "crates/intoxicated-linker-sys",
     "crates/intoxicated-runtime",
+    "crates/intoxicated-studio",
 ]
 
 [workspace.package]
