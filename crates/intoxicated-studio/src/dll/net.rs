@@ -346,6 +346,13 @@ fn arm(s: &Socket, q: &Queues) {
 
 /// Tries an operation. None means it has to wait.
 unsafe fn attempt(s: &Socket, k: &mut Kind) -> Option<Result<usize, i32>> {
+    // Until it is connected a socket neither sends nor receives. The kernel is
+    // not asked: its answer would be why the connection failed, told only once,
+    // and whoever waits for the connection would take it for a good one.
+    if s.kind == libc::SOCK_STREAM && matches!(k, Kind::Send { .. } | Kind::Recv { .. }) {
+        let made = if s.connecting.load(SeqCst) { matches!(connected(s), Some(Ok(()))) } else { s.failure.load(SeqCst) == 0 };
+        if !made { return Some(Err(libc::ENOTCONN)) }
+    }
     let fd = s.fd.as_raw_fd();
     let again = |r: isize| -> Option<Result<usize, i32>> {
         if r >= 0 {
@@ -1134,6 +1141,13 @@ api! { exports "ws2_32.dll";
     [full] fn bind(h: usize, a: usize, n: i32) -> i32 {
         open!(h, _o, s);
         let Some(a) = addr_in(a, n) else { return bad(10014) };
+        // Windows gives a port again while finished connections of its last
+        // owner linger. Here that takes this option, which still refuses a
+        // port somebody listens on.
+        if s.kind == libc::SOCK_STREAM && s.family != libc::AF_UNIX {
+            let on = 1i32;
+            libc::setsockopt(s.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, (&on as *const i32).cast(), 4);
+        }
         if libc::bind(s.fd.as_raw_fd(), (&a.0 as *const libc::sockaddr_storage).cast(), a.1) != 0 { return bad(wsa(last())) }
         if s.kind == libc::SOCK_DGRAM { rearm(s, FD_READ | FD_WRITE) }
         0

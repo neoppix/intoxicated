@@ -161,6 +161,7 @@ extern "C" void start() {
         SOCKET s6 = tcp(); ioctlsocket(s6, 0x8004667e, &on);
         WSAEventSelect(s6, ev5, 0x3b);
         connect(s6, &nobody, 16);
+        send(s6, "", 0, 0);
         WSAEventSelect(s6, ev5, 0x3b);
         if (WaitForSingleObject(ev5, 1000) != 0) silent++;
         WSAEnumNetworkEvents(s6, ev5, &ne);
@@ -198,6 +199,14 @@ extern "C" void start() {
     GetProcessTimes((HANDLE)-1, &made, &gone, &k0, &u0); SleepEx(300, 0);
     GetProcessTimes((HANDLE)-1, &made, &gone, &k1, &u1);
     check(ok && k1 + u1 - k0 - u0 < 500000, "FD_CLOSE comes once and costs nothing after");
+
+    SOCKET l9 = tcp(); In4 at9 = local(l9); listen(l9, 5);
+    SOCKET a9 = tcp(); connect(a9, &at9, 16); SOCKET b9 = accept(l9, 0, 0);
+    closesocket(b9); closesocket(l9);
+    SOCKET c9 = tcp(), d9 = tcp();
+    ok = bind(c9, &at9, 16) == 0 && listen(c9, 5) == 0;
+    check(ok, "a port is free again while an old connection lingers");
+    check(bind(d9, &at9, 16) == -1 && WSAGetLastError() == 10048, "a port somebody listens on is not");
 
     void *ai = 0;
     ok = getaddrinfo("127.0.0.1", "80", 0, &ai) == 0 && ai;
