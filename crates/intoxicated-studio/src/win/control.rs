@@ -8,7 +8,7 @@
 //!   press NAME | release NAME | key NAME[+NAME...] | text WORDS | windows
 
 use super::msg::{self, Raw};
-use super::{user, x11};
+use super::{keys, user, x11};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
@@ -47,6 +47,8 @@ fn modifier(code: u8) -> u16 { match code - 8 { 42 => 1, 29 => 4, 56 => 8, 125 =
 fn key(code: u8, down: bool) -> bool {
     let Some(t) = user::input_thread() else { return false };
     // As in X, the state tells what was held before this event.
+    keys::follow(STATE.load(Relaxed));
+    keys::press(keys::vk(code, STATE.load(Relaxed)), down);
     msg::inject(t, Raw::Key { state: STATE.load(Relaxed), code, down });
     if down { STATE.fetch_or(modifier(code), Relaxed); } else { STATE.fetch_and(!modifier(code), Relaxed); }
     std::thread::sleep(Duration::from_millis(8));
@@ -68,6 +70,7 @@ fn pointer(button: Option<(u8, bool)>) -> bool {
     let Some((hwnd, tid)) = user::under((x, y)) else { return false };
     let (at, state) = ([x, y], STATE.load(Relaxed));
     let time = msg::now();
+    if let Some((b, down)) = button { if let Some(vk) = [1u8, 4, 2].get(b as usize - 1) { keys::press(*vk, down) } }
     msg::inject(tid, match button { Some((button, down)) => Raw::Button { hwnd, at, state, button, down, time }, None => Raw::Motion { hwnd, at, state } });
     if let Some((b @ 1..=3, down)) = button { let m = 0x80 << b; if down { STATE.fetch_or(m, Relaxed); } else { STATE.fetch_and(!m, Relaxed); } }
     true

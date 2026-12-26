@@ -148,7 +148,12 @@ pub mod parts {
             let f = if f.is_null() { String::new() } else { wide(f) };
             if !f.starts_with("https://") && !f.starts_with("http://") { warn_once!("only web addresses can be opened"); fail(1155); return 31 }
             trace!("process", "opening a web address");
-            match std::process::Command::new("xdg-open").arg(f).spawn() { Ok(mut c) => { std::thread::spawn(move || c.wait()); 42 } Err(_) => { fail(2); 2 } }
+            let mut c = std::process::Command::new("xdg-open");
+            // Lets the browser come to the front where the window manager
+            // allows it; others mark it as wanting attention.
+            let t = crate::win::msg::CLICKED.load(Relaxed);
+            if t != 0 { c.env("DESKTOP_STARTUP_ID", format!("intoxicated-studio-{}_TIME{t}", std::process::id())); }
+            match c.arg(f).spawn() { Ok(mut c) => { std::thread::spawn(move || c.wait()); 42 } Err(_) => { fail(2); 2 } }
         }
     }
     api! { psapi "kernel32.dll";

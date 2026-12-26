@@ -11,7 +11,7 @@ use crate::object::{self, Object, State};
 use crate::{abi, teb, trace};
 use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::{self, ButtonMask, NotifyDetail, NotifyMode};
@@ -69,12 +69,16 @@ impl Default for Keys {
     }
 }
 
+/// An input message with the keyboard as it was at that moment. The thread
+/// sees that state once it takes the message, not before.
+type Cooked = (Msg, Option<Box<[u8; 256]>>);
+
 #[derive(Default)]
 struct Inner {
     posted: VecDeque<Msg>,
     sent: VecDeque<Sent>,
     raw: VecDeque<Raw>,
-    cooked: VecDeque<Msg>,
+    cooked: VecDeque<Cooked>,
     timers: Vec<Timer>,
     quit: Option<usize>,
     /// Something arrived since the thread last looked.
@@ -85,6 +89,8 @@ struct Inner {
     pub hover: usize,
     track: usize,
     keys: Keys,
+    /// The same including input still waiting in `cooked`.
+    ahead: Keys,
     click: (usize, u32, u8, [i32; 2]),
 }
 pub struct Queue {
@@ -146,7 +152,7 @@ impl Queue {
         let mut g = self.lock();
         let q = &mut *g;
         q.posted.retain(|m| m.hwnd != h);
-        q.cooked.retain(|m| m.hwnd != h);
+        q.cooked.retain(|m| m.0.hwnd != h);
         q.timers.retain(|t| t.hwnd != h);
         for s in [&mut q.capture, &mut q.hover, &mut q.track] { if *s == h { *s = 0 } }
     }
@@ -284,10 +290,16 @@ pub unsafe fn peek(f: Filter, remove: bool) -> Option<Msg> {
         {
             let mut l = q.lock();
             for posted in [true, false] {
-                let list = if posted { &mut l.posted } else { &mut l.cooked };
-                if let Some(i) = list.iter().position(|m| f.takes(m)) {
-                    let m = list[i];
-                    if remove { list.remove(i); }
+                if posted {
+                    if let Some(i) = l.posted.iter().position(|m| f.takes(m)) {
+                        let m = l.posted[i];
+                        if remove { l.posted.remove(i); }
+                        drop(l);
+                        return Some(taken(&q, m));
+                    }
+                } else if let Some(i) = l.cooked.iter().position(|m| f.takes(&m.0)) {
+                    let m = l.cooked[i].0;
+                    if remove { if let Some((_, Some(k))) = l.cooked.remove(i) { l.keys.0 = *k } }
                     drop(l);
                     return Some(taken(&q, m));
                 }
@@ -438,6 +450,10 @@ pub fn wake(tid: u32) {
     if let Some(q) = of(tid) { q.wake() }
 }
 
+/// X time of the last click, which proves to the window manager that a
+/// program started now was asked for.
+pub static CLICKED: AtomicU32 = AtomicU32::new(0);
+
 /// Whether any of our windows has the X focus.
 pub static FOCUSED: AtomicBool = AtomicBool::new(false);
 
@@ -475,6 +491,7 @@ pub fn on_event(e: Event) {
             let down = e.response_type & 0x7f == xproto::BUTTON_PRESS_EVENT;
             let vk = match e.detail { 1 => 1, 2 => 4, 3 => 2, 8 => 5, 9 => 6, _ => 0 };
             if vk != 0 { keys::press(vk, down) }
+            CLICKED.store(e.time, Relaxed);
             CURSOR.store([e.root_x as i32, e.root_y as i32]);
             to(e.event, &|hwnd| Raw::Button { hwnd, at: [e.root_x as i32, e.root_y as i32], state: u16::from(e.state), button: e.detail, down, time: e.time });
         }
@@ -555,7 +572,7 @@ unsafe fn digest(q: &Queue, r: Raw) {
             {
                 let mut l = q.lock();
                 let vk = match button { 1 => 1, 3 => 2, 2 => 4, 8 => 5, _ => 6 };
-                l.keys.0[vk] = if down { 0x80 | (l.keys.0[vk] ^ 1) & 1 } else { l.keys.0[vk] & 1 };
+                l.ahead.0[vk] = if down { 0x80 | (l.ahead.0[vk] ^ 1) & 1 } else { l.ahead.0[vk] & 1 };
             }
             mouse(q, hwnd, at, base + !down as u32, keys, Some((button, down, time)));
         }
@@ -565,7 +582,9 @@ unsafe fn digest(q: &Queue, r: Raw) {
 }
 
 fn cook(q: &Queue, m: Msg) {
-    q.lock().cooked.push_back(m);
+    let mut l = q.lock();
+    let k = Some(Box::new(l.ahead.0));
+    l.cooked.push_back((m, k));
 }
 
 /// The window that gets a mouse message and the part of it that was hit.
@@ -611,7 +630,7 @@ unsafe fn mouse(q: &Queue, hwnd: usize, at: [i32; 2], msg: u32, w: usize, press:
         cook(q, message(h, msg - 0x200 + 0xa0, w, lparam(at)));
     }
     // The pointer position travels with the message.
-    if let Some(m) = q.lock().cooked.back_mut() { if m.hwnd == h { m.pt = at } }
+    if let Some(m) = q.lock().cooked.back_mut() { if m.0.hwnd == h { m.0.pt = at } }
 }
 
 unsafe fn key(q: &Queue, state: u16, code: u8, down: bool) {
@@ -622,14 +641,14 @@ unsafe fn key(q: &Queue, state: u16, code: u8, down: bool) {
     let (was, alt, ctrl, target);
     {
         let mut l = q.lock();
-        was = l.keys.0[vk as usize] & 0x80 != 0;
+        was = l.ahead.0[vk as usize] & 0x80 != 0;
         for v in [vk, plain] {
-            let k = &mut l.keys.0[v as usize];
+            let k = &mut l.ahead.0[v as usize];
             *k = if down { if *k & 0x80 == 0 { (*k ^ 1) | 0x80 } else { *k } } else { *k & 1 };
             if v == plain && vk == plain { break }
         }
-        if !down && vk != plain && l.keys.0[(vk ^ 1) as usize] & 0x80 != 0 { l.keys.0[plain as usize] |= 0x80 }
-        (alt, ctrl) = (l.keys.0[0x12] & 0x80 != 0, l.keys.0[0x11] & 0x80 != 0);
+        if !down && vk != plain && l.ahead.0[(vk ^ 1) as usize] & 0x80 != 0 { l.ahead.0[plain as usize] |= 0x80 }
+        (alt, ctrl) = (l.ahead.0[0x12] & 0x80 != 0, l.ahead.0[0x11] & 0x80 != 0);
         target = if l.focus != 0 { l.focus } else { l.active };
     }
     if target == 0 { return }
@@ -642,7 +661,8 @@ unsafe fn key(q: &Queue, state: u16, code: u8, down: bool) {
 /// Keys held while the focus goes away never send their release.
 pub fn release_keys(q: &Queue) {
     let mut l = q.lock();
-    l.keys.0.iter_mut().for_each(|k| *k &= 1);
+    let Inner { keys, ahead, .. } = &mut *l;
+    keys.0.iter_mut().chain(ahead.0.iter_mut()).for_each(|k| *k &= 1);
     drop(l);
     keys::release_all();
 }
@@ -656,7 +676,7 @@ pub fn translate(m: &Msg) -> bool {
         let mut b = [0u16; 2];
         let msg = if m.msg == 0x100 { 0x102 } else { 0x106 };
         let mut g = q.lock();
-        for u in c.encode_utf16(&mut b).iter().rev() { g.cooked.push_front(Msg { msg, w: *u as usize, ..*m }) }
+        for u in c.encode_utf16(&mut b).iter().rev() { g.cooked.push_front((Msg { msg, w: *u as usize, ..*m }, None)) }
     }
     true
 }
