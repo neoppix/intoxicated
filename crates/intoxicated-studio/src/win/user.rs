@@ -1116,6 +1116,15 @@ fn set_cursor(h: usize) -> usize {
     let q = msg::mine();
     let c = x_cursor(h);
     if old != h { trace!("cursor", "{h:#x} is X cursor {c:#x} over {:#x}: {}", q.hover(), match icon(h) { None => "hidden".into(), Some(Icon::Named(n)) => n.to_string(), Some(Icon::Image { w, h, hot, pixels, .. }) => format!("{w}x{h} at {hot:?}, {} visible pixels", pixels.iter().filter(|p| **p >> 24 != 0).count()) }) }
+    show_cursor(&q, c);
+    old
+}
+
+/// There is one shape on Windows, whatever the pointer is over. In X each
+/// window has its own and one without shows that of the window around it.
+pub fn follow_cursor(q: &msg::Queue) { show_cursor(q, x_cursor(CURSOR.load(Relaxed))) }
+
+fn show_cursor(q: &msg::Queue, c: u32) {
     for w in [q.hover(), q.capture()] {
         let xid = with(w, |v| if v.xcursor != c { v.xcursor = c; v.xid } else { 0 }).unwrap_or(0);
         if xid != 0 {
@@ -1123,7 +1132,6 @@ fn set_cursor(h: usize) -> usize {
             x11::flush();
         }
     }
-    old
 }
 
 fn window_icon(h: usize, i: usize) {

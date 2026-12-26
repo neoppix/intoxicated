@@ -191,10 +191,36 @@ pub fn themed_cursor(name: &str) -> u32 {
     let x = x();
     let mut m = C.lock().unwrap();
     *m.get_or_insert_with(HashMap::new).entry(name.into()).or_insert_with(|| {
-        let Ok(db) = x11rb::resource_manager::new_from_default(&x.c) else { return 0 };
-        let h = x11rb::cursor::Handle::new(&x.c, 0, &db).ok().and_then(|c| c.reply().ok());
-        h.and_then(|h| h.load_cursor(&x.c, name).ok()).unwrap_or(0)
+        use x11rb::resource_manager::{new_from_default, Database};
+        let load = |db: &Database| {
+            let h = x11rb::cursor::Handle::new(&x.c, 0, db).ok()?.reply().ok()?;
+            h.load_cursor(&x.c, name).ok().filter(|c| *c != 0)
+        };
+        let own = new_from_default(&x.c).ok();
+        // Without a theme of the user's own there is often none called
+        // "default" either. Then the one GTK programs use, then the shapes
+        // every X server has.
+        own.as_ref().and_then(load).or_else(|| {
+            let size = own.as_ref().and_then(|d| d.get_value::<u32>("Xcursor.size", "").ok().flatten()).unwrap_or(24);
+            load(&Database::new_from_data(format!("Xcursor.theme: Adwaita\nXcursor.size: {size}\n").as_bytes()))
+        }).or_else(|| font_cursor(name)).unwrap_or(0)
     })
+}
+
+/// A shape from the X server's cursor font, by its place in there.
+fn font_cursor(name: &str) -> Option<u32> {
+    let glyph = match name {
+        "xterm" => 152, "watch" | "left_ptr_watch" => 150, "crosshair" => 34, "sb_up_arrow" => 114, "fleur" => 52,
+        "bottom_right_corner" => 14, "bottom_left_corner" => 12,
+        "sb_h_double_arrow" => 108, "sb_v_double_arrow" => 116, "hand2" => 60, "question_arrow" => 92,
+        "crossed_circle" => 0, _ => 68,
+    };
+    let c = &x().c;
+    let (f, id) = (c.generate_id().ok()?, c.generate_id().ok()?);
+    c.open_font(f, b"cursor").ok()?;
+    c.create_glyph_cursor(id, f, f, glyph, glyph + 1, 0, 0, 0, !0, !0, !0).ok()?.check().ok()?;
+    let _ = c.close_font(f);
+    Some(id)
 }
 
 pub fn blank_cursor() -> u32 {

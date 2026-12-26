@@ -627,6 +627,7 @@ unsafe fn mouse(q: &Queue, hwnd: usize, at: [i32; 2], msg: u32, w: usize, press:
         if !captured { user::clicked(h, hit, msg) }
     }
     if !captured { send(h, 0x20, h, ((msg as isize) << 16) | hit & 0xffff); }
+    user::follow_cursor(q);
     if hit == 1 || captured {
         let o = user::client_origin(h);
         cook(q, message(h, msg, w, lparam([at[0] - o.0, at[1] - o.1])));
