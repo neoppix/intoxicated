@@ -51,3 +51,6 @@ tools/discord-bridge/node_modules/
 
 # Intoxicated Settings, built by install.sh or by hand with cmake.
 settings/build/
+
+# Crash dumps hold whatever was in memory, logins included.
+*.core
