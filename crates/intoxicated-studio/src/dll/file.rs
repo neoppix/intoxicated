@@ -98,6 +98,8 @@ fn descend(dir: &Path, rest: &str) -> PathBuf {
 }
 
 pub fn to_native(p: &str) -> Option<PathBuf> {
+    // An empty path is nothing on Windows, not the current directory.
+    if p.is_empty() { return None }
     let f = full(p);
     let low = f.to_lowercase();
     for m in MOUNTS.read().unwrap().iter() {
@@ -1032,6 +1034,9 @@ mod tests {
         assert!(matches("a?c", "abc"));
         assert!(!matches("a?c", "abbc"));
     }
+
+    #[test]
+    fn an_empty_path_is_no_place() { assert!(to_native("").is_none()) }
 
     #[test]
     fn paths_are_normalised_and_translated() {
