@@ -240,8 +240,8 @@ pub mod parts {
     }
     api! { dwmapi "dwmapi.dll";
         [full] fn DwmIsCompositionEnabled(out: *mut i32) -> u32 { *out = 1; OK }
-        [optional "frames and shadows belong to the window manager"] fn DwmExtendFrameIntoClientArea(_h: usize, _m: usize) -> u32 { OK }
-        [optional "frames and shadows belong to the window manager"] fn DwmEnableBlurBehindWindow(_h: usize, _b: usize) -> u32 { OK }
+        [optional "frames and shadows belong to the window manager"] fn DwmExtendFrameIntoClientArea(h: usize, m: *const [i32; 4]) -> u32 { crate::trace!("window", "frame of {h:#x} extended by {:?}", m.as_ref()); OK }
+        [optional "frames and shadows belong to the window manager"] fn DwmEnableBlurBehindWindow(h: usize, b: *const [u32; 2]) -> u32 { crate::trace!("window", "blur behind {h:#x}: {:?}", b.as_ref()); OK }
         [optional "frames and shadows belong to the window manager"] fn DwmSetWindowAttribute(_h: usize, _a: u32, _p: usize, _n: u32) -> u32 { OK }
         [optional "frames and shadows belong to the window manager"] fn DwmDefWindowProc(_h: usize, _m: u32, _w: usize, _l: isize, _r: usize) -> i32 { 0 }
         [partial "bounds and rendering state"] fn DwmGetWindowAttribute(h: usize, a: u32, p: *mut u8, n: u32) -> u32 {

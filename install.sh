@@ -48,9 +48,10 @@ APKDIR="${XDG_CACHE_HOME:-$HOME/.cache}/intoxicated/apk"
 INSTALL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/intoxicated/install.conf"
 
 # Built, run, or loaded at run time by the client and the launcher.
-PACKAGES="git rust cmake pkgconf libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq"
+PACKAGES="git rust cmake pkgconf fontconfig libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq"
 # For roblox.com's Play button: the link handler and the desktop database.
-DESKTOP_PACKAGES="xdg-utils desktop-file-utils"
+# zenity shows Studio's dialogs for opening and saving files.
+DESKTOP_PACKAGES="xdg-utils desktop-file-utils zenity"
 
 case ":$PATH:" in
   *:/usr/local/bin:*) ;;
@@ -370,7 +371,7 @@ checkout() {
 # The launcher looks for the checkout at ~/intoxicated; another place is
 # written into the installed copy.
 launcher_copy() {
-  src="$REPO/packaging/freebsd/intoxicated"
+  src="$REPO/packaging/freebsd/$1"
   if [ "$REPO" = "$HOME/intoxicated" ]; then
     printf '%s\n' "$src"
     return
@@ -412,10 +413,13 @@ install_files() {
   else
     step "Installing the launcher and the desktop entry"
   fi
-  launcher=$(launcher_copy)
+  launcher=$(launcher_copy intoxicated) || exit 1
+  studio=$(launcher_copy intoxicated-studio) || exit 1
   FILES=""
   wanted 755 "$launcher" "$PREFIX/bin/intoxicated"
   wanted 644 "$REPO/packaging/freebsd/intoxicated.desktop" "$PREFIX/share/applications/intoxicated.desktop"
+  wanted 755 "$studio" "$PREFIX/bin/intoxicated-studio"
+  wanted 644 "$REPO/packaging/freebsd/intoxicated-studio.desktop" "$PREFIX/share/applications/intoxicated-studio.desktop"
   wanted 644 "$REPO/packaging/branding/intoxicated-logo.png" "$PREFIX/share/pixmaps/intoxicated.png"
   if [ "$SETTINGS_BUILT" = yes ]; then
     wanted 755 "$REPO/settings/build/intoxicated-settings" "$PREFIX/bin/intoxicated-settings"
@@ -429,7 +433,7 @@ install_files() {
   else
     note "already up to date"
   fi
-  [ "$launcher" = "$REPO/packaging/freebsd/intoxicated" ] || rm -f "$launcher"
+  [ "$launcher" = "$REPO/packaging/freebsd/intoxicated" ] || rm -f "$launcher" "$studio"
 }
 
 # The effects are the runtime's one default feature, so without them every

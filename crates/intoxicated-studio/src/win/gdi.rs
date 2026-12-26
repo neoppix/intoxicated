@@ -342,13 +342,15 @@ unsafe fn blit(to: usize, x: i32, y: i32, w: i32, h: i32, from: usize, sx: i32, 
     if let Some(c) = d.clip { r = intersect(r, c) }
     let at = |r: Rect| (r[0] - x + sx, r[1] - y + sy);
     match &d.target {
-        Target::Window { xid, depth, size, offset, .. } => {
+        Target::Window { hwnd, xid, depth, size, offset } => {
             r = intersect(r, [0, 0, size.0, size.1]);
             if is_empty(r) { return 1 }
             if rop & 0xffffff != 0xcc0020 { warn_once!("raster operation {rop:#x} on a window is not supported"); return fail(87) }
             let (w, h, a) = (r[2] - r[0], r[3] - r[1], at(r));
             let to = (r[0] + offset.0, r[1] + offset.1);
             if *depth == 32 {
+                // Never seen: a child is about to show the real picture.
+                if super::user::covered(*hwnd) { return 1 }
                 // A plain copy is opaque, whatever the unused byte holds.
                 let Some(t) = Bitmap::new(w, h, 32, true, true, vec![]) else { return fail(8) };
                 for y in 0..h { for x in 0..w { t.set(x, y, b.get(a.0 + x, a.1 + y) | 0xff00_0000) } }

@@ -1,0 +1,147 @@
+#!/bin/sh
+# Intoxicated Studio: Roblox Studio on FreeBSD.
+# Usage:
+#   intoxicated-studio                  # start Studio
+#   intoxicated-studio --update-studio  # fetch the newest Studio, then exit
+#   intoxicated-studio 'roblox-studio-auth:...'
+#                                       # the link the browser opens after a
+#                                       # sign-in (intoxicated-studio.desktop)
+#
+# Studio comes from Roblox's own servers, as the packages its Windows
+# installer fetches, each checked against Roblox's list of checksums. Nothing
+# of it is part of Intoxicated.
+
+usage() {
+  cat <<'EOF'
+usage: intoxicated-studio [--update-studio | --help | <link>]
+
+  (nothing)         start Roblox Studio; the first start downloads it (about
+                    700 MB unpacked)
+  --update-studio   download the newest Studio, then exit
+  <link>            a roblox-studio-auth: link, opened by the browser
+  --help            print this
+
+Environment: INTOXICATED_REPO is the checkout (default ~/intoxicated),
+INTOXICATED_STUDIO_LOG=<file> writes the runtime's log there.
+EOF
+}
+
+die() { echo "intoxicated-studio: $*" >&2; exit 1; }
+
+REPO="${INTOXICATED_REPO:-$HOME/intoxicated}"
+BIN="$REPO/target/release/intoxicated-studio"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/intoxicated/studio"
+CDN=https://setup.rbxcdn.com
+ASK=https://clientsettingscdn.roblox.com/v2/client-version/WindowsStudio64
+
+# Where each package goes, as Roblox's installer places them.
+place_of() {
+  case $1 in
+    RobloxStudio|Libraries|LibrariesQt5|redist|WebView2) echo . ;;
+    ApplicationConfig|BuiltInPlugins|BuiltInStandalonePlugins|StudioFonts|Plugins|ssl|shaders) echo "$1" ;;
+    content-textures2) echo content/textures ;;
+    content-textures3) echo PlatformContent/pc/textures ;;
+    content-terrain) echo PlatformContent/pc/terrain ;;
+    content-platform-fonts) echo PlatformContent/pc/fonts ;;
+    content-platform-dictionaries) echo PlatformContent/pc/shared_compression_dictionaries ;;
+    content-api-docs) echo content/api_docs ;;
+    content-*) echo "content/${1#content-}" ;;
+    extracontent-luapackages) echo ExtraContent/LuaPackages ;;
+    extracontent-*) echo "ExtraContent/${1#extracontent-}" ;;
+    studiocontent-*) echo "StudioContent/${1#studiocontent-}" ;;
+    *) return 1 ;;
+  esac
+}
+
+# The archives name files with backslashes, which tar keeps as part of names.
+slashes() {
+  find "$1" -name '*\\*' -print | while IFS= read -r f; do
+    n=$(printf '%s' "${f#"$1"/}" | tr '\\' /)
+    case "/$n/" in */../*) die "unsafe file name in a package: $n" ;; esac
+    case $n in
+      */) rmdir "$f" 2>/dev/null || rm -f "$f" ;;
+      *) mkdir -p "$1/${n%/*}" && mv "$f" "$1/$n" || exit 1 ;;
+    esac
+  done
+}
+
+newest() {
+  v=$(fetch -qo - "$ASK" | sed -n 's/.*"clientVersionUpload":"\(version-[0-9a-f]*\)".*/\1/p')
+  [ -n "$v" ] || die "Roblox did not say which version is current"
+  echo "$v"
+}
+
+download() {
+  v=$1
+  new="$CACHE/new-$v"
+  zips="$new.zips"
+  rm -rf "$new"
+  mkdir -p "$new" "$zips" || exit 1
+  echo "Fetching Roblox Studio ($v) from Roblox"
+  fetch -qo "$zips/list" "$CDN/$v-rbxPkgManifest.txt" || die "the package list cannot be fetched"
+  # Four lines each: name, MD5, packed size, unpacked size.
+  tr -d '\r' < "$zips/list" | awk 'NR > 1 && NF { l[n++] = $1; if (n == 4) { print l[0], l[1]; n = 0 } }' > "$zips/packages"
+  [ -s "$zips/packages" ] || die "the package list is empty"
+  while read -r file sum; do
+    name=${file%.zip}
+    # Loose files are the bootstrapper, which this script stands in for.
+    [ "$name" != "$file" ] || continue
+    to=$(place_of "$name") || { echo "  skipped $name: not known to this version of Intoxicated"; continue; }
+    if [ "$(md5 -q "$zips/$file" 2>/dev/null)" != "$sum" ]; then
+      printf '  %s\n' "$name"
+      try=0
+      until fetch -qo "$zips/$file" "$CDN/$v-$file"; do
+        try=$((try + 1))
+        [ $try -lt 6 ] || die "$name cannot be fetched"
+        sleep $((try * 2))
+      done
+      [ "$(md5 -q "$zips/$file")" = "$sum" ] || die "$name is damaged: its checksum differs"
+    fi
+    mkdir -p "$new/$to"
+    # tar mentions the leading slashes it removes from every archive.
+    tar -xf "$zips/$file" -C "$new/$to" 2>"$zips/errors" || { cat "$zips/errors" >&2; die "$name cannot be unpacked"; }
+    slashes "$new/$to" || die "$name cannot be unpacked"
+  done < "$zips/packages"
+  [ -f "$new/RobloxStudioBeta.exe" ] || die "the packages hold no Studio"
+  printf '<?xml version="1.0" encoding="UTF-8"?>\r\n<Settings>\r\n\t<ContentFolder>content</ContentFolder>\r\n\t<BaseUrl>http://www.roblox.com</BaseUrl>\r\n</Settings>\r\n' > "$new/AppSettings.xml"
+  # Studio draws with Direct3D unless told otherwise.
+  mkdir -p "$new/ClientSettings"
+  printf '{"FFlagDebugGraphicsPreferVulkan":"True"}\n' > "$new/ClientSettings/ClientAppSettings.json"
+  mv "$new" "$CACHE/$v" || exit 1
+  rm -rf "$zips"
+  echo "$v" > "$CACHE/current"
+}
+
+installed() {
+  v=$(cat "$CACHE/current" 2>/dev/null)
+  [ -n "$v" ] && [ -f "$CACHE/$v/RobloxStudioBeta.exe" ] && echo "$v"
+}
+
+case "${1:-}" in
+  --help|-h) usage; exit 0 ;;
+  --update-studio)
+    v=$(newest) || exit 1
+    if [ "$(installed)" = "$v" ]; then echo "Roblox Studio is current ($v)"; exit 0; fi
+    old=$(installed)
+    download "$v"
+    # A running Studio keeps the files it has open.
+    [ -z "$old" ] || rm -rf "${CACHE:?}/$old"
+    exit 0
+    ;;
+  --*) usage >&2; exit 2 ;;
+esac
+
+[ -x "$BIN" ] || die "$BIN is missing; build it with cargo build --release"
+[ -n "${DISPLAY:-}" ] || die "no X display (DISPLAY is not set)"
+if ! v=$(installed); then
+  v=$(newest) || exit 1
+  download "$v"
+fi
+
+# The browser hands a finished sign-in back through this link type.
+if [ -z "${1:-}" ] && command -v xdg-mime >/dev/null 2>&1; then
+  h=x-scheme-handler/roblox-studio-auth
+  [ -n "$(xdg-mime query default $h)" ] || xdg-mime default intoxicated-studio.desktop $h 2>/dev/null
+fi
+
+exec "$BIN" "$CACHE/$v/RobloxStudioBeta.exe" "$@"

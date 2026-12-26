@@ -91,10 +91,11 @@ api! { exports "ole32.dll";
     [partial "program names (ProgIDs) are never registered"] fn CLSIDFromString(s: *const u16, out: *mut Guid) -> u32 {
         match parse_guid(&wide(s)) { Some(g) => { *out = g; 0 } None => 0x8004_01f3 }
     }
-    [partial "sound devices only"] fn CoCreateInstance(c: *const Guid, _outer: usize, _ctx: u32, i: *const Guid, out: *mut usize) -> u32 {
+    [partial "sound devices and file dialogs only"] fn CoCreateInstance(c: *const Guid, _outer: usize, _ctx: u32, i: *const Guid, out: *mut usize) -> u32 {
         if out.is_null() { return 0x8000_4003 }
         *out = 0;
         if COM.get().0 != 0 && parse_guid(super::audio::ENUMERATOR_CLASS).as_ref() == Some(&*c) { return super::audio::enumerator(&*i, out) }
+        if COM.get().0 != 0 { if let Some(r) = super::dialog::create(&*c, &*i, out) { return r } }
         static SEEN: std::sync::Mutex<Vec<Guid>> = std::sync::Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap();
         if !seen.contains(&*c) {

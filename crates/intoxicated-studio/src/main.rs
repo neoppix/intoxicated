@@ -52,7 +52,7 @@ fn prepare(o: &Options) -> std::io::Result<()> {
     dll::file::mount("C:\\Studio", app);
     if let Some(h) = std::env::var_os("HOME") {
         let h = PathBuf::from(h);
-        for d in ["Documents", "Desktop", "Downloads", "Pictures"] {
+        for d in ["Documents", "Desktop", "Downloads", "Pictures", "Music", "Videos"] {
             let n = h.join(d);
             if n.is_dir() {
                 dll::file::mount(&format!("{user}\\{d}"), &n);

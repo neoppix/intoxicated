@@ -26,6 +26,8 @@ x11rb::atom_manager! {
 }
 
 pub struct X {
+    /// The selection a compositor of this screen owns.
+    compositor: u32,
     pub c: XCBConnection,
     pub root: u32,
     pub depth: u8,
@@ -71,7 +73,10 @@ fn connect() -> Result<X, Box<dyn std::error::Error>> {
     c.change_window_attributes(s.root, &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE))?;
     c.flush()?;
     trace!("window", "X display ready: depth {}, shared memory {shm}, raw motion {raw_motion}", s.root_depth);
-    Ok(X { root: s.root, depth: s.root_depth, visual: s.root_visual, argb, atoms, shm, raw_motion, size: (s.width_in_pixels, s.height_in_pixels), c })
+    // The extension has to be asked for before it is used.
+    let _ = x11rb::protocol::composite::query_version(&c, 0, 4)?.reply();
+    let compositor = c.intern_atom(false, format!("_NET_WM_CM_S{n}").as_bytes())?.reply()?.atom;
+    Ok(X { compositor, root: s.root, depth: s.root_depth, visual: s.root_visual, argb, atoms, shm, raw_motion, size: (s.width_in_pixels, s.height_in_pixels), c })
 }
 
 fn read() {
@@ -170,6 +175,12 @@ pub fn set_cardinals(w: u32, p: u32, kind: impl Into<u32>, v: &[u32]) {
 pub fn get_atoms(w: u32, p: u32) -> Vec<u32> {
     let c = &x().c;
     c.get_property(false, w, p, AtomEnum::ANY, 0, 64).ok().and_then(|c| c.reply().ok()).and_then(|r| r.value32().map(|v| v.collect())).unwrap_or_default()
+}
+
+/// Whether something blends transparent windows with what is behind them.
+pub fn composited() -> bool {
+    let x = x();
+    x.c.get_selection_owner(x.compositor).ok().and_then(|c| c.reply().ok()).is_some_and(|r| r.owner != 0)
 }
 
 /// Cursor shapes by the names cursor themes use.

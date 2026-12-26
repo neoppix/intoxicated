@@ -13,8 +13,10 @@ use crate::{api, teb, trace, warn_once};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::render::ConnectionExt as _;
+use x11rb::protocol::composite::{ConnectionExt as _, Redirect};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{ConnectionExt as _, *};
 use x11rb::wrapper::ConnectionExt as _;
@@ -85,6 +87,9 @@ pub struct Window {
     own_frame: bool,
     asked_default: bool,
     mapped: bool,
+    /// Counts pictures the program presented here, and what waits for one.
+    presented: u32,
+    waiting: u32,
 }
 
 #[derive(Default)]
@@ -110,6 +115,9 @@ fn all() -> Guard {
 }
 
 /// Runs `f` on a window. Must not call into the program.
+/// The X window of a window, for other programs.
+pub fn native_window(h: usize) -> Option<u32> { with(h, |w| w.xid).filter(|x| *x != 0) }
+
 pub fn with<R>(h: usize, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
     all().map.get_mut(&h).map(f)
 }
@@ -285,7 +293,8 @@ unsafe fn create(n: New) -> usize {
     // menu or window buttons is a main window that draws its own frame.
     let main = n.style & 0x000b_0000 != 0 || n.ex & 0x4_0000 != 0;
     let popup = !child && !main && n.style & WS_CAPTION != WS_CAPTION && n.style & WS_THICKFRAME == 0 && (n.style & WS_POPUP != 0 || n.ex & EX_TOOLWINDOW != 0);
-    let argb = !silent && popup && x().argb.is_some();
+    // What is inside a transparent window has to be able to be transparent.
+    let argb = !silent && if child { with(parent, |p| p.argb) == Some(true) } else { popup && x().argb.is_some() };
     let r = [px, py, px + w, py + h];
     let mut style = n.style & !WS_VISIBLE;
     if !child && style & WS_POPUP == 0 { style |= WS_CAPTION }
@@ -296,7 +305,7 @@ unsafe fn create(n: New) -> usize {
         a.map.insert(hwnd, Window {
             parent, owner, style, ex: n.ex, id: n.menu, user: 0, instance: n.instance, extra: vec![0; c.window_extra.max(0) as usize + 8],
             proc: c.proc, unicode: c.unicode, rect: r, client: [0, 0, w, h], tid, xid: 0, argb, popup, text: text.clone(), props: HashMap::new(), dirty: [0; 4],
-            erase: true, normal: r, children: vec![], xcursor: 0, own_frame: false, asked_default: false, mapped: false, class: c.clone(),
+            erase: true, normal: r, children: vec![], xcursor: 0, own_frame: false, asked_default: false, mapped: false, presented: 0, waiting: 0, class: c.clone(),
         });
         if parent == 0 { a.top.insert(0, hwnd) } else if let Some(p) = a.map.get_mut(&parent) { p.children.insert(0, hwnd) }
         hwnd
@@ -352,9 +361,13 @@ fn x_create(h: usize) {
         .bit_gravity(Gravity::NORTH_WEST).override_redirect(popup as u32).background_pixel(0);
     let (depth, visual) = match (argb, x.argb) { (true, Some((v, m))) => { a = a.colormap(m).border_pixel(0).background_pixel(0); (32, v) } _ => (x11rb::COPY_DEPTH_FROM_PARENT, x11rb::COPY_FROM_PARENT) };
     // Children of an ordinary window use the screen's format.
-    let (depth, visual) = if parent != 0 { a = a.border_pixel(0).colormap(x.c.setup().roots[0].default_colormap); (x.depth, x.visual) } else { (depth, visual) };
+    let (depth, visual) = if parent != 0 && !argb { a = a.border_pixel(0).colormap(x.c.setup().roots[0].default_colormap); (x.depth, x.visual) } else { (depth, visual) };
     let _ = x.c.create_window(depth, id, px, (r[0] + off.0) as i16, (r[1] + off.1) as i16, (r[2] - r[0]).max(1) as u16, (r[3] - r[1]).max(1) as u16, 0, WindowClass::INPUT_OUTPUT, visual, &a);
     { let mut a = all(); a.xids.insert(id, h); a.map.get_mut(&h).unwrap().xid = id; }
+    // X forgets what is below a menu, and the program needs a while to draw
+    // it again. This has the server keep the whole picture, as a compositor
+    // would.
+    if parent == 0 && !popup && !x11::composited() { let _ = x.c.composite_redirect_window(id, Redirect::AUTOMATIC); }
     if parent == 0 {
         x11::set_atoms(id, x.atoms.WM_PROTOCOLS, &[x.atoms.WM_DELETE_WINDOW, x.atoms._NET_WM_PING]);
         x11::set_cardinals(id, x.atoms._NET_WM_PID, AtomEnum::CARDINAL, &[std::process::id()]);
@@ -550,12 +563,88 @@ fn stack(h: usize, after: usize) {
     let _ = x().c.configure_window(xid, &c);
 }
 
+/// Whether a child fills a transparent window. The child's picture is the
+/// window then, and what the window paints itself is only a placeholder.
+pub fn covered(h: usize) -> bool {
+    let a = all();
+    let Some(w) = a.map.get(&h).filter(|w| w.argb && w.popup) else { return false };
+    let (x, y) = (w.client[2] - w.client[0], w.client[3] - w.client[1]);
+    w.children.iter().filter_map(|c| a.map.get(c)).any(|c| c.argb && c.rect[0] <= 0 && c.rect[1] <= 0 && c.rect[2] >= x && c.rect[3] >= y)
+}
+
+pub fn transparent(h: usize) -> bool { with(h, |w| w.argb) == Some(true) }
+
+/// A picture for this window is on its way to the screen.
+pub fn presented(h: usize) { with(h, |w| w.presented += 1); }
+
+/// Without a compositor nobody blends a transparent window, and its shadow
+/// would be a black frame. Such a window stays off the screen until its first
+/// picture is there, and appears cut to the outline of that.
+fn hold(h: usize, xid: u32) {
+    if !covered(h) || x11::composited() { return }
+    let Some(turn) = with(h, |w| { w.waiting += 1; w.waiting }) else { return };
+    let c = &x().c;
+    let _ = c.shape_mask(shape::SO::SET, shape::SK::BOUNDING, xid, 0, 0, x11rb::NONE);
+    // Redirected by hand: the window draws as ever, but nobody shows it.
+    let _ = c.composite_redirect_window(xid, Redirect::MANUAL);
+    std::thread::spawn(move || {
+        let end = Instant::now() + Duration::from_secs(3);
+        let mut last = Vec::new();
+        loop {
+            std::thread::sleep(Duration::from_millis(8));
+            let Some((visible, now, r, drawn)) = ({
+                let a = all();
+                a.map.get(&h).map(|w| (w.style & WS_VISIBLE != 0, w.waiting, w.rect, w.children.iter().any(|c| a.map.get(c).is_some_and(|c| c.presented > 0))))
+            }) else { return };
+            // Shown again: that has a watcher of its own.
+            if now != turn { return }
+            let rows = if drawn { picture(xid, r[2] - r[0], r[3] - r[1]).map(|b| outline(&b, (0, 0), b.w, b.h)).unwrap_or_default() } else { vec![] };
+            let steady = !rows.is_empty() && rows.iter().map(|r| (r.x, r.y, r.width)).eq(last.iter().copied());
+            if steady { let _ = x().c.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, xid, 0, 0, &rows); }
+            if steady || !visible || Instant::now() > end {
+                trace!("paint", "{h:#x} appears, cut to {} rows, ready {steady}", rows.len());
+                // The server copies the picture to the screen by itself.
+                let _ = x().c.composite_unredirect_window(xid, Redirect::MANUAL);
+                x11::flush();
+                return;
+            }
+            last = rows.iter().map(|r| (r.x, r.y, r.width)).collect();
+        }
+    });
+}
+
+/// What a redirected window holds, children included.
+fn picture(xid: u32, w: i32, h: i32) -> Option<gdi::Bitmap> {
+    let c = &x().c;
+    let p = c.generate_id().ok()?;
+    c.composite_name_window_pixmap(xid, p).ok()?.check().ok()?;
+    let b = gdi::grab(p, (0, 0), w, h);
+    let _ = c.free_pixmap(p);
+    b
+}
+
+/// The parts of a picture that are more solid than transparent.
+fn outline(b: &gdi::Bitmap, from: (i32, i32), w: i32, h: i32) -> Vec<Rectangle> {
+    let mut rows = Vec::new();
+    for y in 0..h {
+        let mut x0 = -1;
+        for x in 0..=w {
+            // SAFETY: the caller keeps w and h inside the bitmap.
+            let on = x < w && unsafe { b.get(from.0 + x, from.1 + y) } >> 24 > 127;
+            if on && x0 < 0 { x0 = x }
+            if !on && x0 >= 0 { rows.push(Rectangle { x: x0 as i16, y: y as i16, width: (x - x0) as u16, height: 1 }); x0 = -1 }
+        }
+    }
+    rows
+}
+
 fn set_visible(h: usize, on: bool) {
     let Some((xid, was, popup, parent)) = with(h, |w| { let was = w.style & WS_VISIBLE != 0; if on { w.style |= WS_VISIBLE } else { w.style &= !WS_VISIBLE } (w.xid, was, w.popup, w.parent) }) else { return };
     if xid == 0 || was == on { return }
     let c = &x().c;
     if on {
         if parent == 0 { hints(h) }
+        if popup { hold(h, xid) }
         let _ = c.map_window(xid);
         if popup { let _ = c.configure_window(xid, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE)); }
     } else {
@@ -1229,7 +1318,7 @@ fn from_point(p: (i32, i32)) -> usize {
 
 unsafe fn give_msg(p: *mut msg::Msg, m: msg::Msg) -> i32 { *p = m; (m.msg != 0x12) as i32 }
 
-unsafe fn dispatch(m: *const msg::Msg) -> isize {
+pub unsafe fn dispatch(m: *const msg::Msg) -> isize {
     let m = &*m;
     if m.msg == 0x113 && m.l != 0 { abi::call_pe(m.l as usize, m.hwnd, 0x113, m.w, msg::now() as usize); return 0 }
     match with(m.hwnd, |w| w.proc) { Some(f) => { trace!("messages", "dispatch {:#x} to {:#x}: {:#x}, {:#x}", m.msg, m.hwnd, m.w, m.l); msg::call(f, m.hwnd, m.msg, m.w, m.l) } None => 0 }
@@ -1287,15 +1376,15 @@ unsafe fn layered(h: usize, pos: *const [i32; 2], size: *const [i32; 2], src: us
     let (w, hh) = (s[0].min(b.w - f[0]), s[1].min(b.h - f[1]));
     if w <= 0 || hh <= 0 { return 1 }
     if let Some(k) = blend.as_ref() { if k[2] != 255 { x11::set_cardinals(xid, x().atoms._NET_WM_WINDOW_OPACITY, AtomEnum::CARDINAL, &[k[2] as u32 * 0x0101_0101]) } }
-    if argb {
-        gdi::put(&b, (f[0], f[1]), xid, 32, (0, 0), w, hh);
+    if argb && x11::composited() {
+        // A compositor may have been started since the outline was cut.
+        let _ = x().c.shape_mask(shape::SO::SET, shape::SK::BOUNDING, xid, 0, 0, x11rb::NONE);
     } else {
-        // Without a compositor or alpha format, the outline is cut instead.
-        let mut rows = Vec::new();
-        for y in 0..hh { let mut x0 = -1; for x in 0..=w { let on = x < w && b.get(f[0] + x, f[1] + y) >> 24 > 127; if on && x0 < 0 { x0 = x } if !on && x0 >= 0 { rows.push(Rectangle { x: x0 as i16, y: y as i16, width: (x - x0) as u16, height: 1 }); x0 = -1 } } }
+        // Nobody blends: what is more transparent than not is cut away.
+        let rows = outline(&b, f.into(), w, hh);
         let _ = x().c.shape_rectangles(shape::SO::SET, shape::SK::BOUNDING, ClipOrdering::YX_BANDED, xid, 0, 0, &rows);
-        gdi::put(&b, (f[0], f[1]), xid, x().depth, (0, 0), w, hh);
     }
+    gdi::put(&b, (f[0], f[1]), xid, if argb { 32 } else { x().depth }, (0, 0), w, hh);
     with(h, |w| w.dirty = [0; 4]);
     1
 }

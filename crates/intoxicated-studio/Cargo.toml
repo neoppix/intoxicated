@@ -12,4 +12,4 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
-x11rb = { version = "0.13", features = ["allow-unsafe-code", "shm", "xinput", "randr", "xfixes", "shape", "cursor", "render", "xkb"] }
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "shm", "xinput", "randr", "xfixes", "shape", "composite", "cursor", "render", "xkb"] }

@@ -3,8 +3,10 @@
 pub mod acl;
 pub mod audio;
 pub mod cert;
+pub mod com;
 pub mod console;
 pub mod crypto;
+pub mod dialog;
 pub mod file;
 pub mod heap;
 pub mod interfaces;

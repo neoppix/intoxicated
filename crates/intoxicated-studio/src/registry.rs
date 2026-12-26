@@ -56,7 +56,8 @@ pub struct Table {
     exports: Vec<Export>,
     by_dll: HashMap<&'static str, HashMap<&'static str, usize>>,
     any: HashMap<&'static str, usize>,
-    /// Names given to ids past the export list: imports nobody implements.
+    /// Names given to ids past the export list: imports nobody implements,
+    /// and COM methods.
     missing: Mutex<Vec<String>>,
     thunks: Mutex<HashMap<usize, usize>>,
     pub arena: ThunkArena,
@@ -108,6 +109,13 @@ impl Table {
         *self.thunks.lock().unwrap().entry(i).or_insert_with(|| {
             self.arena.transition(e.addr, i as u32 | if traced { TRACED } else { 0 })
         })
+    }
+    /// The address of a COM method that calls back into Windows code.
+    pub fn method(&self, addr: usize, label: String) -> usize {
+        let mut m = self.missing.lock().unwrap();
+        let id = self.exports.len() + m.len();
+        m.push(label);
+        self.arena.transition(addr, id as u32)
     }
     /// An address that reports `label` as missing when it is called.
     pub fn missing(&self, label: String) -> usize {

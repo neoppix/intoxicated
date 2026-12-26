@@ -13,7 +13,7 @@ use crate::{api, trace, warn_once};
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::xcb_ffi::XCBConnection;
 
@@ -224,6 +224,8 @@ unsafe extern "win64" fn create_surface(inst: usize, info: *const [usize; 5], _a
     let i = Info { kind: 1_000_005_000, next: 0, flags: 0, connection: c.get_raw_xcb_connection(), window: w };
     let Some(f) = native::<unsafe extern "C" fn(usize, *const Info, usize, *mut u64) -> i32>(inst, c"vkCreateXcbSurfaceKHR") else { return FAILED };
     let r = f(inst, &i, 0, out);
+    // A handle may come back after its surface is gone.
+    if r == 0 { let s = &mut CLEAR.lock().unwrap().surfaces; if user::transparent(h) { s.insert(*out, (h, 0)); } else { s.remove(&*out); } }
     trace!("vulkan", "surface for window {h:#x}: {r}");
     r
 }
@@ -234,23 +236,49 @@ unsafe extern "win64" fn presentation_support(dev: usize, family: u32) -> u32 {
 }
 static INSTANCE: OnceLock<usize> = OnceLock::new();
 
-/// The commands that put pictures on the screen, watched when tracing.
+/// Surfaces and swapchains of transparent windows. A surface has its window
+/// and the ways its alpha can be used.
+#[derive(Default)]
+struct Clear { surfaces: HashMap<u64, (usize, u32)>, swapchains: HashMap<u64, usize> }
+static CLEAR: LazyLock<Mutex<Clear>> = LazyLock::new(Mutex::default);
+
+/// The commands that put pictures on the screen.
 unsafe extern "win64" fn create_swapchain(dev: usize, info: *const u8, _alloc: usize, out: *mut u64) -> i32 {
     // VkSwapchainCreateInfoKHR: images 32, format 36, extent 44, mode 88.
     let g = |o: usize| *(info.add(o) as *const u32);
-    let r = std::mem::transmute::<usize, unsafe extern "C" fn(usize, *const u8, usize, *mut u64) -> i32>(CREATE.load(Relaxed))(dev, info, 0, out);
+    // The surface is at 24, the use of alpha at 84.
+    let mut i = *(info as *const [u64; 13]);
+    let clear = CLEAR.lock().unwrap().surfaces.get(&i[3]).copied();
+    if let Some((_, ways)) = clear {
+        // Premultiplied, or as the window has it, which X takes the same way.
+        if let Some(way) = [2u32, 8].into_iter().find(|w| ways & w != 0) { *(i.as_mut_ptr() as *mut u32).add(21) = way }
+    }
+    let r = std::mem::transmute::<usize, unsafe extern "C" fn(usize, *const u64, usize, *mut u64) -> i32>(CREATE.load(Relaxed))(dev, i.as_ptr(), 0, out);
+    if r == 0 { CLEAR.lock().unwrap().swapchains.remove(&*out); }
+    if let (0, Some((h, ways))) = (r, clear) {
+        trace!("vulkan", "window {h:#x} is transparent, alpha can be used in ways {ways:#x}");
+        CLEAR.lock().unwrap().swapchains.insert(*out, h);
+    }
     trace!("vulkan", "swapchain {}x{}, {} images, format {}, mode {}: {r}", g(44), g(48), g(32), g(36), g(88));
     r
 }
 unsafe extern "win64" fn present(q: usize, info: *const usize) -> i32 {
     let r = std::mem::transmute::<usize, unsafe extern "C" fn(usize, *const usize) -> i32>(PRESENT.load(Relaxed))(q, info);
+    // VkPresentInfoKHR: count 32, swapchains 40. 1000001003 is suboptimal.
+    if r == 0 || r == 1_000_001_003 {
+        let c = CLEAR.lock().unwrap();
+        if !c.swapchains.is_empty() {
+            for i in 0..*(info.add(4) as *const u32) as usize { if let Some(h) = c.swapchains.get(&*(*info.add(5) as *const u64).add(i)) { user::presented(*h) } }
+        }
+    }
     let n = FRAMES.fetch_add(1, Relaxed);
     if r != 0 || n % 600 == 0 { trace!("vulkan", "frame {n} presented: {r}") }
     r
 }
 unsafe extern "win64" fn capabilities(dev: usize, surface: u64, out: *mut u32) -> i32 {
     let r = std::mem::transmute::<usize, unsafe extern "C" fn(usize, u64, *mut u32) -> i32>(CAPS.load(Relaxed))(dev, surface, out);
-    let c = std::slice::from_raw_parts(out, 8);
+    let c = std::slice::from_raw_parts(out, 12);
+    if let Some(s) = CLEAR.lock().unwrap().surfaces.get_mut(&surface) { s.1 = c[11] }
     trace!("vulkan", "surface is {}x{}, {} to {} images: {r}", c[2], c[3], c[0], c[1]);
     r
 }
@@ -266,7 +294,6 @@ fn watched(n: &CStr, p: usize) -> Option<usize> {
         b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => (&CAPS, capabilities as *const () as usize),
         _ => return None,
     };
-    if !crate::diag::on("vulkan") { return None }
     at.store(p, Relaxed);
     Some(f)
 }

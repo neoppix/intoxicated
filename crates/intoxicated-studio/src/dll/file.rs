@@ -1040,17 +1040,18 @@ mod tests {
 
     #[test]
     fn paths_are_normalised_and_translated() {
+        // A drive of its own: other tests map C:.
         let d = std::env::temp_dir().join(format!("intox-paths-{}", std::process::id()));
         std::fs::create_dir_all(d.join("Sub Dir")).unwrap();
-        mount("C:", &d);
-        set_cwd("C:\\Sub Dir");
-        assert_eq!(full("a/../b\\.\\c"), "C:\\Sub Dir\\b\\c");
-        assert_eq!(full("\\x"), "C:\\x");
-        assert_eq!(full("\\\\?\\C:\\x"), "C:\\x");
-        assert_eq!(full("C:\\..\\..\\x"), "C:\\x");
-        let n = to_native("c:\\SUB DIR\\new.txt").unwrap();
+        mount("Q:", &d);
+        set_cwd("Q:\\Sub Dir");
+        assert_eq!(full("a/../b\\.\\c"), "Q:\\Sub Dir\\b\\c");
+        assert_eq!(full("\\x"), "Q:\\x");
+        assert_eq!(full("\\\\?\\Q:\\x"), "Q:\\x");
+        assert_eq!(full("Q:\\..\\..\\x"), "Q:\\x");
+        let n = to_native("q:\\SUB DIR\\new.txt").unwrap();
         assert_eq!(n, d.canonicalize().unwrap().join("Sub Dir/new.txt"));
-        assert_eq!(to_windows(&d.join("Sub Dir")), "C:\\Sub Dir");
+        assert_eq!(to_windows(&d.join("Sub Dir")), "Q:\\Sub Dir");
         std::fs::remove_dir_all(d).unwrap();
     }
 }

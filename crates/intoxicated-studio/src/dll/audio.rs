@@ -7,6 +7,7 @@
 //! is switched off) does not end the stream: time goes on in silence and the
 //! device is tried again. Recording is not offered.
 
+use super::com::{self, is, query, release, table, Com, NO_INTERFACE};
 use super::ole::{parse_guid, task_string, Guid};
 use super::{heap, wide};
 use crate::object::{self, Object, State};
@@ -20,8 +21,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const OK: u32 = 0;
-const NO_INTERFACE: u32 = 0x8000_4002;
-const POINTER: u32 = 0x8000_4003;
 const NOT_FOUND: u32 = 0x8007_0490;
 const INVALID: u32 = 0x8007_0057;
 const NOT_INITIALIZED: u32 = 0x8889_0001;
@@ -36,10 +35,6 @@ const EVENT_NOT_SET: u32 = 0x8889_0014;
 
 // ---- objects ---------------------------------------------------------------
 
-/// A COM object: the table of its methods comes first.
-#[repr(C)]
-struct Com { table: *const usize, refs: AtomicU32, ids: &'static [&'static str], body: Body }
-
 enum Body {
     Enumerator,
     Collection(Vec<Device>),
@@ -51,45 +46,10 @@ enum Body {
     Stream(Arc<Stream>),
 }
 
-fn give(table: &'static [usize], ids: &'static [&'static str], body: Body) -> usize {
-    Box::into_raw(Box::new(Com { table: table.as_ptr(), refs: AtomicU32::new(1), ids, body })) as usize
-}
+fn give(table: &'static [usize], ids: &'static [&'static str], body: Body) -> usize { com::give(table, ids, body) }
 
-const UNKNOWN: &str = "{00000000-0000-0000-C000-000000000046}";
-const AGILE: &str = "{94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}";
-
-fn is(g: &Guid, s: &str) -> bool { parse_guid(s).as_ref() == Some(g) }
-
-unsafe extern "win64" fn query(this: *const Com, id: *const Guid, out: *mut usize) -> u32 {
-    if out.is_null() { return POINTER }
-    if is(&*id, UNKNOWN) || is(&*id, AGILE) || (*this).ids.iter().any(|s| is(&*id, s)) {
-        add(this);
-        *out = this as usize;
-        return OK;
-    }
-    if matches!((*this).body, Body::Device(_)) && is(&*id, ENDPOINT_ID) {
-        *out = give(endpoint_table(), &[ENDPOINT_ID], Body::Endpoint);
-        return OK;
-    }
-    *out = 0;
-    trace!("audio", "no interface {}", *id);
-    NO_INTERFACE
-}
-unsafe extern "win64" fn add(this: *const Com) -> u32 { (*this).refs.fetch_add(1, Relaxed) + 1 }
-unsafe extern "win64" fn release(this: *mut Com) -> u32 {
-    let n = (*this).refs.fetch_sub(1, AcqRel) - 1;
-    if n == 0 { drop(Box::from_raw(this)) }
-    n
-}
-
-macro_rules! table {
-    ($name:ident: $($f:expr),*) => {
-        fn $name() -> &'static [usize] {
-            static T: OnceLock<Vec<usize>> = OnceLock::new();
-            T.get_or_init(|| vec![query as *const () as usize, add as *const () as usize, release as *const () as usize $(, $f as *const () as usize)*])
-        }
-    };
-}
+/// A device is also an endpoint, which is an object of its own here.
+fn endpoint(id: &Guid) -> usize { if is(id, ENDPOINT_ID) { give(endpoint_table(), &[ENDPOINT_ID], Body::Endpoint) } else { 0 } }
 
 // ---- devices ---------------------------------------------------------------
 
@@ -137,7 +97,7 @@ pub unsafe fn enumerator(id: &Guid, out: *mut usize) -> u32 {
     r
 }
 
-fn device(d: Device) -> usize { give(device_table(), &[DEVICE_ID], Body::Device(d)) }
+fn device(d: Device) -> usize { com::give_with(device_table(), &[DEVICE_ID], Body::Device(d), endpoint) }
 
 table!(enumerator_table: enum_endpoints, default_endpoint, get_device, notify, notify);
 table!(collection_table: count, item);
@@ -169,16 +129,16 @@ unsafe extern "win64" fn get_device(_t: *const Com, id: *const u16, out: *mut us
 /// Callbacks about changed devices: accepted, but changes are not reported.
 unsafe extern "win64" fn notify(_t: *const Com, _client: usize) -> u32 { OK }
 
-unsafe extern "win64" fn count(t: *const Com, out: *mut u32) -> u32 { if let Body::Collection(v) = &(*t).body { *out = v.len() as u32 } OK }
+unsafe extern "win64" fn count(t: *const Com, out: *mut u32) -> u32 { if let Body::Collection(v) = (*t).body::<Body>() { *out = v.len() as u32 } OK }
 unsafe extern "win64" fn item(t: *const Com, i: u32, out: *mut usize) -> u32 {
     *out = 0;
-    let Body::Collection(v) = &(*t).body else { return INVALID };
+    let Body::Collection(v) = (*t).body::<Body>() else { return INVALID };
     let Some(d) = v.get(i as usize) else { return INVALID };
     *out = device(d.clone());
     OK
 }
 
-unsafe fn of(t: *const Com) -> &'static Device { match &(*t).body { Body::Device(d) | Body::Properties(d) => d, _ => unreachable!("not a device") } }
+unsafe fn of(t: *const Com) -> &'static Device { match (*t).body::<Body>() { Body::Device(d) | Body::Properties(d) => d, _ => unreachable!("not a device") } }
 
 unsafe extern "win64" fn activate(t: *const Com, id: *const Guid, _ctx: u32, _params: usize, out: *mut usize) -> u32 {
     *out = 0;
@@ -387,8 +347,8 @@ table!(render_table: get_buffer, release_buffer);
 table!(clock_table: frequency, position, characteristics);
 table!(volume_table: set_volume, get_volume, set_mute, get_mute);
 
-unsafe fn client(t: *const Com) -> &'static Client { match &(*t).body { Body::Client(c) => c, _ => unreachable!("not a client") } }
-unsafe fn stream(t: *const Com) -> &'static Arc<Stream> { match &(*t).body { Body::Stream(s) => s, _ => unreachable!("not a stream") } }
+unsafe fn client(t: *const Com) -> &'static Client { match (*t).body::<Body>() { Body::Client(c) => c, _ => unreachable!("not a client") } }
+unsafe fn stream(t: *const Com) -> &'static Arc<Stream> { match (*t).body::<Body>() { Body::Stream(s) => s, _ => unreachable!("not a stream") } }
 macro_rules! ready { ($t:ident) => { match client($t).stream.get() { Some(s) => s, None => return NOT_INITIALIZED } }; }
 
 unsafe extern "win64" fn initialize(t: *const Com, share: u32, flags: u32, length: i64, _period: i64, f: *const u8, _session: usize) -> u32 {

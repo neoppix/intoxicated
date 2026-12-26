@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Roblox Studio (Intoxicated)
+Comment=Create Roblox experiences
+Exec=intoxicated-studio %u
+Icon=intoxicated
+Terminal=false
+Categories=Development;
+MimeType=x-scheme-handler/roblox-studio-auth;
+StartupWMClass=Intoxicated Studio

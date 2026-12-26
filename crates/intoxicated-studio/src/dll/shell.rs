@@ -6,7 +6,7 @@ use crate::{api, warn_once};
 
 fn known(g: &Guid) -> Option<String> {
     let home = |s: &str| system::env("USERPROFILE").map(|h| h + s);
-    let table: [(&str, Option<String>); 17] = [
+    let table: [(&str, Option<String>); 19] = [
         ("{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}", system::env("LOCALAPPDATA")),
         ("{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}", system::env("APPDATA")),
         ("{A520A1A4-1780-4FF6-BD18-167343C5AF16}", home("\\AppData\\LocalLow")),
@@ -16,6 +16,8 @@ fn known(g: &Guid) -> Option<String> {
         ("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", home("\\Desktop")),
         ("{374DE290-123F-4565-9164-39C4925E467B}", home("\\Downloads")),
         ("{33E28130-4E1E-4676-835A-98395C3BC3BB}", home("\\Pictures")),
+        ("{4BD8D571-6D19-48D3-BE97-422220080E43}", home("\\Music")),
+        ("{18989B1D-99B5-455B-841C-AB7C74E4DDFC}", home("\\Videos")),
         ("{F38BF404-1D43-42F2-9305-67DE0B28FC23}", system::env("SystemRoot")),
         ("{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}", system::env("SystemRoot").map(|r| r + "\\System32")),
         ("{905E63B6-C1BF-494E-B29C-65B732D3D21A}", system::env("ProgramFiles")),
@@ -101,6 +103,7 @@ pub fn split(line: &str) -> Vec<String> {
 }
 
 api! { exports "shell32.dll";
+    [partial "places in the file system only"] fn SHCreateItemFromParsingName(p: *const u16, _bind: usize, id: *const Guid, out: *mut usize) -> u32 { super::dialog::parse_item(p, &*id, out) }
     [full] fn SHGetKnownFolderPath(g: *const Guid, flags: u32, _token: usize, out: *mut usize) -> u32 {
         *out = 0;
         let Some(p) = known(&*g) else { warn_once!("known folder {} is not mapped", *g); return 0x8007_0002 };
