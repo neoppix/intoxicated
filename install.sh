@@ -414,12 +414,18 @@ install_files() {
     step "Installing the launcher and the desktop entry"
   fi
   launcher=$(launcher_copy intoxicated) || exit 1
-  studio=$(launcher_copy intoxicated-studio) || exit 1
+  # A checkout from before Studio has none of its files.
+  studio=""
+  if [ -f "$REPO/packaging/freebsd/intoxicated-studio" ]; then
+    studio=$(launcher_copy intoxicated-studio) || exit 1
+  fi
   FILES=""
   wanted 755 "$launcher" "$PREFIX/bin/intoxicated"
   wanted 644 "$REPO/packaging/freebsd/intoxicated.desktop" "$PREFIX/share/applications/intoxicated.desktop"
-  wanted 755 "$studio" "$PREFIX/bin/intoxicated-studio"
-  wanted 644 "$REPO/packaging/freebsd/intoxicated-studio.desktop" "$PREFIX/share/applications/intoxicated-studio.desktop"
+  if [ -n "$studio" ]; then
+    wanted 755 "$studio" "$PREFIX/bin/intoxicated-studio"
+    wanted 644 "$REPO/packaging/freebsd/intoxicated-studio.desktop" "$PREFIX/share/applications/intoxicated-studio.desktop"
+  fi
   wanted 644 "$REPO/packaging/branding/intoxicated-logo.png" "$PREFIX/share/pixmaps/intoxicated.png"
   if [ "$SETTINGS_BUILT" = yes ]; then
     wanted 755 "$REPO/settings/build/intoxicated-settings" "$PREFIX/bin/intoxicated-settings"
@@ -433,7 +439,7 @@ install_files() {
   else
     note "already up to date"
   fi
-  [ "$launcher" = "$REPO/packaging/freebsd/intoxicated" ] || rm -f "$launcher" "$studio"
+  [ "$launcher" = "$REPO/packaging/freebsd/intoxicated" ] || rm -f "$launcher" ${studio:+"$studio"}
 }
 
 # The effects are the runtime's one default feature, so without them every

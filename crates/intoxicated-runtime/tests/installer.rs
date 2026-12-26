@@ -336,6 +336,20 @@ fn a_fresh_install_clones_installs_builds_and_fetches() {
 /// installed with the other packages; the app is built as the user with
 /// cmake and installed with the launcher's files.
 #[test]
+fn studio_is_installed_when_the_checkout_has_it() {
+    let s = Setup::new("studio");
+    let dir = s.root.join("upstream/packaging/freebsd");
+    fs::write(dir.join("intoxicated-studio"), LAUNCHER).unwrap();
+    fs::write(dir.join("intoxicated-studio.desktop"), "[Desktop Entry]\n").unwrap();
+    s.upstream_commit("studio", LAUNCHER);
+    let o = s.run(&[YES]);
+    assert_eq!(o.status, 0, "{o:#?}");
+    let prefix = s.root.join("prefix");
+    assert_eq!(fs::read_to_string(prefix.join("bin/intoxicated-studio")).unwrap(), LAUNCHER);
+    assert!(prefix.join("share/applications/intoxicated-studio.desktop").is_file());
+}
+
+#[test]
 fn a_fresh_install_with_intoxicated_settings() {
     let s = Setup::new("settings-fresh");
     let o = s.run(&[YES, ("FAKE_MISSING", "jq qt6-base"), ("FAKE_QT_SIZE", "65.9MiB")]);
@@ -488,7 +502,7 @@ fn an_unbootstrapped_pkg_is_bootstrapped_and_everything_installed() {
     let first: Vec<&str> = o.batches[0].lines().skip(1).collect();
     assert_eq!(first[0], "env ASSUME_ALWAYS_YES=yes pkg bootstrap");
     assert!(first[1].starts_with("pkg install -y git rust cmake "), "{first:?}");
-    assert!(first[1].ends_with(" jq xdg-utils desktop-file-utils qt6-base"), "{first:?}");
+    assert!(first[1].ends_with(" jq xdg-utils desktop-file-utils zenity qt6-base"), "{first:?}");
 }
 
 #[test]
