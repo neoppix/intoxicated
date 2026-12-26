@@ -2,7 +2,7 @@
 //! not registered, which is a documented answer, and the class is reported.
 
 use super::{heap, to_wide, wide};
-use crate::{api, warn_once};
+use crate::api;
 use std::cell::Cell;
 
 #[repr(C)]
@@ -91,15 +91,23 @@ api! { exports "ole32.dll";
     [partial "program names (ProgIDs) are never registered"] fn CLSIDFromString(s: *const u16, out: *mut Guid) -> u32 {
         match parse_guid(&wide(s)) { Some(g) => { *out = g; 0 } None => 0x8004_01f3 }
     }
-    [partial "no classes are registered"] fn CoCreateInstance(c: *const Guid, _outer: usize, _ctx: u32, i: *const Guid, out: *mut usize) -> u32 {
+    [partial "sound devices only"] fn CoCreateInstance(c: *const Guid, _outer: usize, _ctx: u32, i: *const Guid, out: *mut usize) -> u32 {
         if out.is_null() { return 0x8000_4003 }
         *out = 0;
-        warn_once!("COM class {} (interface {}) is not implemented", *c, *i);
+        if COM.get().0 != 0 && parse_guid(super::audio::ENUMERATOR_CLASS).as_ref() == Some(&*c) { return super::audio::enumerator(&*i, out) }
+        static SEEN: std::sync::Mutex<Vec<Guid>> = std::sync::Mutex::new(Vec::new());
+        let mut seen = SEEN.lock().unwrap();
+        if !seen.contains(&*c) {
+            seen.push(*c);
+            crate::diag::line("warning", &format!("COM class {} (interface {}) is not implemented", *c, *i));
+        }
         if COM.get().0 == 0 { 0x8004_01f0 } else { 0x8004_0154 }
     }
     [partial "only values that own no memory or a CoTaskMem string"] fn PropVariantClear(p: *mut u8) -> u32 {
         match *(p as *const u16) {
             0..=7 | 10 | 11 | 16..=23 | 64 => {}
+            // VT_BLOB keeps its size first.
+            65 => heap::free(*(p.add(16) as *const usize)),
             30 | 31 | 72 => heap::free(*(p.add(8) as *const usize)),
             t => crate::diag::fatal(&format!("PropVariantClear of type {t} is not implemented"), None),
         }

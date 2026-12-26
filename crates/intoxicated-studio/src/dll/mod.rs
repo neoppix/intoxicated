@@ -1,6 +1,7 @@
 //! Our implementations of Windows DLLs, one file per area.
 
 pub mod acl;
+pub mod audio;
 pub mod cert;
 pub mod console;
 pub mod crypto;

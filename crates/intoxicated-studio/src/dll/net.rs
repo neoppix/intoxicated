@@ -1208,6 +1208,16 @@ api! { exports "ws2_32.dll";
                 (0xffff, 0x80) => { let v = *(p as *const [u16; 2]); let v = [v[0] as i32, v[1] as i32]; libc::setsockopt(fd, l, k, v.as_ptr().cast(), 8) }
                 // SO_REUSEADDR on Windows lets several sockets share a port.
                 (0xffff, 4) => { libc::setsockopt(fd, l, libc::SO_REUSEPORT, p as *const _, 4); libc::setsockopt(fd, l, k, p as *const _, 4) }
+                // SO_SNDBUF and SO_RCVBUF. Windows takes any size, FreeBSD
+                // refuses what is over kern.ipc.maxsockbuf: give the most.
+                (0xffff, 0x1001 | 0x1002) => {
+                    let mut v = *(p as *const i32);
+                    loop {
+                        let r = libc::setsockopt(fd, l, k, (&v as *const i32).cast(), 4);
+                        if r == 0 || last() != libc::ENOBUFS || v < 8192 { break r }
+                        v -= v / 8;
+                    }
+                }
                 _ if n == 1 => { let v = *(p as *const u8) as i32; libc::setsockopt(fd, l, k, (&v as *const i32).cast(), 4) }
                 _ => libc::setsockopt(fd, l, k, p as *const _, n as u32),
             },
