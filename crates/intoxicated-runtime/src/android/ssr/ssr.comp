@@ -3421,6 +3421,8 @@ void main() {
 // sharp, farther away soft, as the sun is not a point. Sixteen points, the
 // same every four frames (points picked at random kept soft edges shifting):
 // four a frame where an edge is or may be, one where the last frames agree.
+// All sixteen at once, and nothing kept, where what casts it moves: kept
+// frames dragged a haze behind whoever walked.
 // Kept over frames at the same place; put on the picture by the apply.
 const float SUN_FRAMES = 16.0;
 
@@ -3428,6 +3430,14 @@ const float SUN_FRAMES = 16.0;
 // half sphere, of sixteen, so that things stand on the floor where no sun
 // reaches it. 1 where nothing is within CONTACT_REACH studs.
 const float CONTACT_REACH = 5.0;
+
+// Whether a ray of this pass met something that moves.
+bool g_met_moving = false;
+
+void note_moving(uint tri) {
+    vec4 m = tri_motion[tri];
+    g_met_moving = g_met_moving || (m.w > 0.0 ? dot(m.xyz, m.xyz) > 1e-5 : of_character(tri));
+}
 
 float open_near(vec3 X, vec3 n, uint j, float turn) {
     float a = turn + 2.3999632 * float(j);
@@ -3437,7 +3447,11 @@ float open_near(vec3 X, vec3 n, uint j, float turn) {
     uint tri;
     vec2 uv;
     float t = trace_ray(X, d, 0.01, CONTACT_REACH, tri, uv);
-    return t > 0.0 ? t / CONTACT_REACH : 1.0;
+    if (t > 0.0) {
+        note_moving(tri);
+        return t / CONTACT_REACH;
+    }
+    return 1.0;
 }
 
 // Whether point `j` of the sixteen is seen from X; `turn` turns them all.
@@ -3448,7 +3462,11 @@ float sees_sun(vec3 X, vec3 to_sun, uint j, float turn) {
     vec3 d = normalize(to_sun + r * (cos(a) * u + sin(a) * cross(to_sun, u)));
     uint tri;
     vec2 uv;
-    return trace_ray(X, d, 0.01, SHADOW_REACH, tri, uv) > 0.0 ? 0.0 : 1.0;
+    if (trace_ray(X, d, 0.01, SHADOW_REACH, tri, uv) > 0.0) {
+        note_moving(tri);
+        return 0.0;
+    }
+    return 1.0;
 }
 
 void main() {
@@ -3472,6 +3490,8 @@ void main() {
         vec3 to_sun = normalize(-frame_block[16].xyz);
         if (N != vec3(0.0)) {
             float frames_ = 0.0, before = -1.0, open_before = 1.0;
+            // Below 2 in the frames kept: something moving was met there.
+            bool moved = false;
             vec3 rp = X - prev_pos.xyz;
             vec3 v = vec3(dot(rp, prev_right.xyz), dot(rp, prev_up.xyz), dot(rp, prev_forward.xyz));
             if (prev_camera.w > 0.0 && v.z > 0.0) {
@@ -3481,6 +3501,12 @@ void main() {
                     uvec2 e = odd ? sun_a[at.y * hs.x + at.x] : sun_b[at.y * hs.x + at.x];
                     vec2 old = unpackHalf2x16(e.x);
                     vec2 more = unpackHalf2x16(e.y);
+                    // Beside a moving shadow it arrives next.
+                    for (int k = 0; k < 4 && sun_size > 0.0; ++k) {
+                        uvec2 o = uvec2(clamp(ivec2(at) + 2 * ivec2((k & 1) * 2 - 1, (k >> 1) * 2 - 1), ivec2(0), ivec2(hs) - 1));
+                        float f = unpackHalf2x16(odd ? sun_a[o.y * hs.x + o.x].x : sun_b[o.y * hs.x + o.x].x).y;
+                        moved = moved || (f > 0.0 && f < 2.0);
+                    }
                     // A block of a floor seen flat reaches far into the
                     // depth: its own other pixels are the same place. Taken
                     // for another one, it started over every frame, in dark
@@ -3499,16 +3525,36 @@ void main() {
             vec3 O = X + n * (0.03 + 0.002 * dist);
             uint half_ = frame & 7u;
             float open_ = 0.5 * (open_near(O, n, half_, turn) + open_near(O, n, 8u + half_, turn));
+            bool whole = false;
             if (dot(n, to_sun) > 0.0) {
                 uint k = frame & 3u;
                 // First one near the rim, where an edge is met first.
                 seen = sees_sun(O, to_sun, 12u + k, turn);
-                bool agreed = frames_ >= 8.0 && abs(before - seen) < 0.004;
+                bool agreed = frames_ >= 8.0 && !moved && abs(before - seen) < 0.004;
                 if (sun_size > 0.0 && !agreed) {
                     seen = 0.25 * (seen + sees_sun(O, to_sun, k, turn) + sees_sun(O, to_sun, 4u + k, turn) + sees_sun(O, to_sun, 8u + k, turn));
+                    // (Also in the first frames at a new place, which were
+                    // rough with four.)
+                    whole = g_met_moving || moved || frames_ < 4.0 || abs(seen - before) > 0.3;
+                    if (whole) {
+                        float sum = 4.0 * seen;
+                        for (uint j = 0u; j < 16u; ++j) {
+                            sum += (j & 3u) != k ? sees_sun(O, to_sun, j, turn) : 0.0;
+                        }
+                        seen = sum / 16.0;
+                    }
                 }
             }
-            if (before >= 0.0) {
+            if (g_met_moving) {
+                float sum = 2.0 * open_;
+                for (uint j = 0u; j < 8u; ++j) {
+                    sum += j != half_ ? open_near(O, n, j, turn) + open_near(O, n, 8u + j, turn) : 0.0;
+                }
+                open_ = sum / 16.0;
+                frames_ = 0.0;
+            } else if (before >= 0.0 && whole) {
+                open_ = mix(open_before, open_, 1.0 / (min(frames_, 3.0) + 1.0));
+            } else if (before >= 0.0) {
                 // A shadow that moves: all four points say one thing and what
                 // was kept another. Blended over sixteen frames it dragged
                 // behind whoever walked. (In a still soft edge the four, one
@@ -3519,7 +3565,9 @@ void main() {
                 float open_frames = min(frames_, mix(SUN_FRAMES, 3.0, smoothstep(0.25, 0.5, abs(open_ - open_before))));
                 open_ = mix(open_before, open_, 1.0 / (open_frames + 1.0));
             }
-            result = uvec2(packHalf2x16(vec2(seen, frames_ + 1.0)), packHalf2x16(vec2(min(P.z * g_near, 60000.0), open_)));
+            // (A place seen for the first time is no moving one: 2.)
+            float kept = g_met_moving ? 1.0 : max(frames_ + 1.0, 2.0);
+            result = uvec2(packHalf2x16(vec2(seen, kept)), packHalf2x16(vec2(min(P.z * g_near, 60000.0), open_)));
         }
     }
     if (odd) { sun_b[i] = result; } else { sun_a[i] = result; }
