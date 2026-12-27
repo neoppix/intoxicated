@@ -554,6 +554,11 @@ What to know before turning it on:
   brightness the screen shows such colours at on average), `mix` blends in
   a quarter of the screen's colour where the screen shows the hit, `screen`
   takes the screen's colour there; devctl `rt shade lit|own|mix|screen`.
+- Something that reflects, seen in a reflection, reflects too: the ray goes on
+  up to twice more, with coarser textures each time and shadows only the first
+  time (`INTOXICATED_RT_BOUNCES` or devctl `rt bounces`, 0 to 3; INFERRED: the
+  look and the cost with mirrors facing each other, only tried on an open
+  floor). Characters and terrain do not reflect, but show in what does.
 - Interface drawn in the world, such as leaderboards, name tags and trophy
   icons, does not reflect, nor do particles or see-through parts (of what
   the game draws blended, only characters and Neon parts are traced, where
