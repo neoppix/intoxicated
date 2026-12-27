@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a server list with private servers and their settings. A click on an
+  experience's servers used to open the browser and leave an empty page in
+  the app.
 - Fix a crash with the Potato preset: `FIntSSAOMipLevels` at 0 crashed the
   game when the graphics quality rose, by hand or at Roblox's settings reload
   every two minutes. The client now never sends less than 1.

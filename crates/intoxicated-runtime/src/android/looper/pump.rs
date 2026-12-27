@@ -228,6 +228,7 @@ impl Host for Live {
         crate::cookie_jar::tick();
         crate::engine_log::poll();
         crate::deeplink::tick();
+        crate::webview::tick();
         crate::android::clipboard::pump_pending();
         crate::power::tick();
     }

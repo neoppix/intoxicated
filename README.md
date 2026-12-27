@@ -716,6 +716,23 @@ writes the cached triangles out. A cached part is dropped only once the view
 has shown its place empty, with nothing drawn in front of it, for 8 frames in
 a row while the frame did not draw it.
 
+## Server list
+
+**View** beside Servers on an experience's page opens a list like the one on
+roblox.com: your private servers, the servers your friends are in and all
+others, sorted by players, with or without the full ones. **Join** takes the
+running client there. The pencil beside a private server of your own opens its
+settings: the name, who may join, the members and the link.
+
+Viewing and joining are tested. Saving changes to a private server is new and
+has not been tried on a live one yet, so check the result on roblox.com.
+
+The list is a window of [Intoxicated Settings](#intoxicated-settings), which
+has to be installed; without it the page opens in your browser. The client
+fetches the servers itself with the session you are signed in with. That
+session is sent to Roblox's own API hosts only and is never given to the
+window.
+
 ## Intoxicated Settings
 
 An optional desktop app for what is otherwise set by hand. FastFlags: presets

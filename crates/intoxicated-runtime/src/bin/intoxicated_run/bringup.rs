@@ -906,11 +906,23 @@ fn arm_bus_consumers(lib: linker::Library) {
 /// because it can carry credentials in its query string.
 fn install_browser_presenter() {
     println!("  webview: openWindow will open in your browser");
-    intoxicated_runtime::webview::set_presenter(|request| {
-        match intoxicated_runtime::desktop::open_url(&request.url) {
+    fn browser(url: &str) {
+        match intoxicated_runtime::desktop::open_url(url) {
             Ok(()) => println!("  webview: openWindow handed to the browser"),
             Err(e) => println!("  webview: openWindow could not be opened: {e}"),
         }
+    }
+    intoxicated_runtime::webview::set_presenter(|request| {
+        // An experience's servers have a window of their own.
+        if let Some(universe) = intoxicated_runtime::servers::universe_of(&request.url) {
+            intoxicated_runtime::webview::close_page();
+            let url = request.url.clone();
+            match intoxicated_runtime::servers::open(universe, move || browser(&url)) {
+                Ok(()) => return println!("  webview: openWindow answered with the server list"),
+                Err(e) => println!("  servers: {e}; using the browser"),
+            }
+        }
+        browser(&request.url);
     });
 }
 

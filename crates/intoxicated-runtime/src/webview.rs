@@ -21,12 +21,13 @@
 //!
 //! Measured on 2.748: the subscription is live, and an `openWindow` published
 //! on the engine's bus (`INTOXICATED_WEBVIEW_TEST`) arrives, parses and reaches
-//! the hand-off. That a real click in the app shell publishes one in this
-//! shape is INFERRED; none was captured.
+//! the hand-off. So does a real one: a click on an experience's servers was
+//! captured, and [`crate::servers`] answers that page with its own window.
 
 use std::ffi::{c_char, c_void};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use intoxicated_linker_sys as linker;
 
@@ -205,6 +206,35 @@ impl Keys {
 static KEYS: OnceLock<Keys> = OnceLock::new();
 /// The bus id `openWindow` was subscribed under.
 static BUS_ID: OnceLock<String> = OnceLock::new();
+/// `publishRaw` and the id of `handleWindowClose`, for [`tick`].
+static CLOSED: OnceLock<(usize, String)> = OnceLock::new();
+/// When the page the app shell shows is to be closed.
+static CLOSE_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Tell the app shell its web page was closed, so it leaves the empty page it
+/// put up for it. Published from the looper a moment later: the page is still
+/// opening when `openWindow` arrives.
+pub fn close_page() {
+    *CLOSE_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now() + Duration::from_millis(600));
+}
+
+/// One looper tick.
+pub fn tick() {
+    let mut at = CLOSE_AT.lock().unwrap_or_else(|p| p.into_inner());
+    if !at.is_some_and(|at| Instant::now() >= at) {
+        return;
+    }
+    *at = None;
+    drop(at);
+    let Some((publish_raw, id)) = CLOSED.get() else {
+        println!("  webview: this build has no handleWindowClose; the empty page stays");
+        return;
+    };
+    match bus::publish(*publish_raw as *mut c_void, id, "{}") {
+        Ok(()) => println!("  webview: told the app its page was closed"),
+        Err(e) => println!("  webview: handleWindowClose could not be published: {e}"),
+    }
+}
 
 /// A parsed `openWindow`. `Debug` shows the scheme and host, never the URL.
 pub struct WindowRequest {
@@ -373,6 +403,14 @@ pub fn arm(symbol: impl Fn(&str) -> Option<*mut c_void>) {
             return;
         }
     };
+    if let (Some(publish_raw), Some(closed)) = (symbol(bus::PUBLISH_RAW), vocabulary.get("handle-window-close")) {
+        match linker::game_activity::call_static_two_strings_ret_string(get_message_id, bus::MESSAGE_BUS_CLASS, protocol, closed) {
+            Ok(id) => {
+                let _ = CLOSED.set((publish_raw as usize, id));
+            }
+            Err(e) => println!("  webview: getMessageId for handleWindowClose failed: {e}"),
+        }
+    }
     let Some(do_subscribe_raw) = symbol(bus::DO_SUBSCRIBE_RAW) else {
         println!("  webview: MessageBus.doSubscribeRaw is not exported; openWindow will do nothing");
         return;
