@@ -243,6 +243,8 @@ struct Module {
     grid: bool,
     /// One that reads its shadow map of the sun too.
     sun: bool,
+    /// It has a picture of its bumps (`spirv::reads_bump_map`).
+    bumps: bool,
     /// Where its roughness comes from (`spirv::roughness_map`).
     rough: Option<(u32, u32)>,
     /// And its picture of the sky.
@@ -285,6 +287,8 @@ pub(crate) struct Pipeline {
     pub grid: bool,
     /// It reads its shadow map of the sun too.
     pub sun: bool,
+    /// It has a picture of its bumps.
+    pub bumps: bool,
     /// Its roughness picture's binding and channel.
     pub rough: Option<(u32, u32)>,
     /// And the engine's picture of the sky.
@@ -351,6 +355,8 @@ struct Gpu {
     /// The metal and roughness pictures that go with them: (the colour's
     /// serial, view, layout, the roughness is in red and there is no metal).
     rough_maps: Vec<(u32, u64, u32, bool)>,
+    /// The pictures of the bumps that go with them, the last word unused.
+    bump_maps: Vec<(u32, u64, u32, bool)>,
     /// Every captured draw this frame: (first triangle, triangles, a key
     /// from its pipeline, index count and instances), for matching draws
     /// across frames (the trace's motion).
@@ -587,9 +593,10 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
         let emission = if !vertex && xfb { spirv::fragment_emission(words) } else { None };
         let grid = !vertex && xfb && spirv::reads_light_grid(words);
         let sun = grid && spirv::reads_sun_map(words);
+        let bumps = grid && spirv::reads_bump_map(words);
         let rough = if grid { spirv::roughness_map(words) } else { None };
         let sky = !vertex && xfb && spirv::reads_sky(words);
-        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sun, rough, sky });
+        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sun, bumps, rough, sky });
     }
     rc
 }
@@ -639,7 +646,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, rough: None, sky: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, bumps: false, rough: None, sky: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -671,6 +678,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
                 p.grid = m.is_some_and(|m| m.grid);
                 p.sun = m.is_some_and(|m| m.sun);
                 p.rough = m.and_then(|m| m.rough);
+                p.bumps = m.is_some_and(|m| m.bumps);
                 p.sky = m.is_some_and(|m| m.sky);
             }
             s if s & (STAGE_TESSELLATION | STAGE_GEOMETRY) != 0 => fail(&mut p, "a tessellation or geometry stage"),
@@ -1345,6 +1353,7 @@ pub(crate) fn pass_beginning(pass: &Pass) {
         g.materials.clear();
         g.textures.clear();
         g.rough_maps.clear();
+        g.bump_maps.clear();
         g.motion_draws.clear();
         g.frame_block = None;
         g.sky = None;
@@ -1579,6 +1588,10 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         None => texture = None,
                     }
                 }
+                let bump_map = p.as_ref().filter(|p| p.bumps).and_then(|_| {
+                    let c = st.cmds.get(&(cmd as usize))?;
+                    bound_view(&st, c, spirv::GRID_SET, spirv::BUMP_MAP).filter(|v| v.0 != 0)
+                });
                 let rough_map = p.as_ref().and_then(|p| p.rough).and_then(|(binding, channel)| {
                     let c = st.cmds.get(&(cmd as usize))?;
                     let (view, layout) = bound_view(&st, c, spirv::GRID_SET, binding).filter(|v| v.0 != 0)?;
@@ -1601,7 +1614,12 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         if !g.textures.iter().any(|t| t.0 == serial) && g.textures.len() < MAX_TEXTURES {
                             g.textures.push((serial, view, layout));
                         }
-                        if g.textures.len() + g.rough_maps.len() < MAX_TEXTURES && !g.rough_maps.iter().any(|m| m.0 == serial) {
+                        if let Some((view, layout)) = bump_map {
+                            if g.textures.len() + g.rough_maps.len() + g.bump_maps.len() < MAX_TEXTURES && !g.bump_maps.iter().any(|m| m.0 == serial) {
+                                g.bump_maps.push((serial, view, layout, false));
+                            }
+                        }
+                        if g.textures.len() + g.rough_maps.len() + g.bump_maps.len() < MAX_TEXTURES && !g.rough_maps.iter().any(|m| m.0 == serial) {
                             if let Some((view, layout, red)) = rough_map {
                                 g.rough_maps.push((serial, view, layout, red));
                             }
@@ -1776,8 +1794,10 @@ pub(crate) fn frame_textures(device: usize) -> (Vec<[u32; 4]>, Vec<(u32, u64, u3
 }
 
 /// This frame's metal and roughness pictures (see `Gpu::rough_maps`).
-pub(crate) fn frame_rough_maps(device: usize) -> Vec<(u32, u64, u32, bool)> {
-    state().gpus.iter().find(|g| g.device == device).map(|g| g.rough_maps.clone()).unwrap_or_default()
+/// and those of the bumps.
+#[allow(clippy::type_complexity)]
+pub(crate) fn frame_surface_maps(device: usize) -> [Vec<(u32, u64, u32, bool)>; 2] {
+    state().gpus.iter().find(|g| g.device == device).map(|g| [g.rough_maps.clone(), g.bump_maps.clone()]).unwrap_or_default()
 }
 
 /// This frame's captured draws on `device`: (first triangle, triangles, key).
@@ -2097,6 +2117,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         materials: Vec::new(),
         textures: Vec::new(),
         rough_maps: Vec::new(),
+        bump_maps: Vec::new(),
         motion_draws: Vec::new(),
         frame_block: None,
         light_grid: None,

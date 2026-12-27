@@ -1060,6 +1060,14 @@ pub(crate) fn roughness_map(words: &[u32]) -> Option<(u32, u32)> {
     })
 }
 
+/// Whether a lit fragment shader has the engine's picture of the surface's
+/// bumps, at binding 4 of `GRID_SET`: a normal as `2 * xyz - 1`, along the
+/// colour's coordinates.
+pub(crate) const BUMP_MAP: u32 = 4;
+pub(crate) fn reads_bump_map(words: &[u32]) -> bool {
+    reads_light_grid(words) && reads_texture(words, BUMP_MAP, DIM_2D)
+}
+
 /// Whether a fragment shader reads the engine's picture of the whole sky, a
 /// cube map its lit shaders reflect.
 pub(crate) fn reads_sky(words: &[u32]) -> bool {

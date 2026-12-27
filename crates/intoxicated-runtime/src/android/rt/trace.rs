@@ -474,6 +474,24 @@ const FLAG_WORLD: u32 = 1 << 25;
 /// `rt materials on|off`.
 pub const MATERIALS_ENV: &str = "INTOXICATED_RT_MATERIALS";
 const FLAG_MATERIALS: u32 = 1 << 19;
+/// Reflections follow the bumps of the surface (`ssr.comp` `bumped`): on
+/// unless `INTOXICATED_RT_BUMPS=0`; devctl `rt bumps on|off`.
+pub const BUMPS_ENV: &str = "INTOXICATED_RT_BUMPS";
+const FLAG_BUMPS: u32 = 1 << 27;
+static BUMPS_ON: OnceLock<AtomicBool> = OnceLock::new();
+
+fn bumps_switch() -> &'static AtomicBool {
+    BUMPS_ON.get_or_init(|| AtomicBool::new(std::env::var(BUMPS_ENV).map_or(true, |v| v.trim() != "0")))
+}
+
+pub(crate) fn bumps_on() -> bool {
+    bumps_switch().load(Relaxed)
+}
+
+pub(crate) fn set_bumps(on: bool) {
+    bumps_switch().store(on, Relaxed);
+}
+
 static MATERIALS_ON: OnceLock<AtomicBool> = OnceLock::new();
 
 fn materials_switch() -> &'static AtomicBool {
@@ -911,6 +929,8 @@ pub(crate) struct Stats {
     pub materials: usize,
     /// The metal and roughness pictures bound.
     pub rough_maps: usize,
+    /// And those of the bumps.
+    pub bump_maps: usize,
     /// The engine's shadow map of the sun was bound.
     pub sun: bool,
 }
@@ -1534,7 +1554,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
     g.tris = make_buffer(&g.buffers, d, &types, TRI_BYTES * listed(), usage, false)?;
     g.slots = make_buffer(&g.buffers, d, &types, SLOT_BYTES * slots() as u64, usage, false)?;
     g.draws = make_buffer(&g.buffers, d, &types, DRAWS_BYTES, usage, false)?;
-    g.tex_map = make_buffer(&g.buffers, d, &types, 16 * TEX_MAP as u64, usage, false)?;
+    g.tex_map = make_buffer(&g.buffers, d, &types, 24 * TEX_MAP as u64, usage, false)?;
     g.env = make_buffer(&g.buffers, d, &types, ENV_BYTES, usage, false)?;
     g.gi = [
         make_buffer(&g.buffers, d, &types, g.gi_room, usage, false)?,
@@ -1683,7 +1703,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         DescriptorBufferInfo { buffer: g.tris.buffer, offset: 0, range: TRI_BYTES * listed() },
         DescriptorBufferInfo { buffer: g.slots.buffer, offset: 0, range: SLOT_BYTES * slots() as u64 },
         DescriptorBufferInfo { buffer: g.draws.buffer, offset: 0, range: DRAWS_BYTES },
-        DescriptorBufferInfo { buffer: g.tex_map.buffer, offset: 0, range: 16 * TEX_MAP as u64 },
+        DescriptorBufferInfo { buffer: g.tex_map.buffer, offset: 0, range: 24 * TEX_MAP as u64 },
         DescriptorBufferInfo { buffer: g.env.buffer, offset: 0, range: ENV_BYTES },
         DescriptorBufferInfo { buffer: g.gi[0].buffer, offset: 0, range: g.gi_room },
         DescriptorBufferInfo { buffer: g.gi[1].buffer, offset: 0, range: g.gi_room },
@@ -1959,15 +1979,19 @@ pub(crate) fn record(
     let mut map = g.kept.table(&serials);
     // The metal and roughness pictures after the colours', in a second table
     // from the colour's serial (bit 31: roughness in red, no metal).
-    let mut rough_maps = capture::frame_rough_maps(device);
+    let [mut rough_maps, mut bump_maps] = capture::frame_surface_maps(device);
     rough_maps.truncate((TEXTURES as usize).saturating_sub(textures.len()));
     map.extend(rough_table(&rough_maps, textures.len()));
+    // Then those of the bumps, in a third.
+    bump_maps.truncate((TEXTURES as usize).saturating_sub(textures.len() + rough_maps.len()));
+    map.extend(rough_table(&bump_maps, textures.len() + rough_maps.len()));
+    st.stats.bump_maps = bump_maps.len();
     st.stats.rough_maps = rough_maps.len();
     st.stats.kept = g.kept.layers.len();
     let mut infos: Vec<DescriptorImageInfo> = textures
         .iter()
         .map(|&(_, view, layout)| (view, layout))
-        .chain(rough_maps.iter().map(|&(_, view, layout, _)| (view, layout)))
+        .chain(rough_maps.iter().chain(&bump_maps).map(|&(_, view, layout, _)| (view, layout)))
         .map(|(view, layout)| DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 })
         .collect();
     infos.resize_with(TEXTURES as usize, || DescriptorImageInfo { sampler: g.sampler, view: g.dummies[0].2, layout: LAYOUT_SHADER_READ_ONLY });
@@ -2064,7 +2088,7 @@ pub(crate) fn record(
     if !matched.is_empty() {
         (f.cmd_update_buffer)(cmd, g.motion_draws.buffer, 0, 16 * matched.len() as u64, matched.as_ptr().cast());
     }
-    (f.cmd_update_buffer)(cmd, g.tex_map.buffer, 0, 16 * TEX_MAP as u64, map.as_ptr().cast());
+    (f.cmd_update_buffer)(cmd, g.tex_map.buffer, 0, 24 * TEX_MAP as u64, map.as_ptr().cast());
     if !dummy_was_ready {
         // Our images, never written, in the layout their descriptors name.
         let b = g.dummies.map(|(image, _, _)| super::super::frame_capture::ImageMemoryBarrier {
@@ -2186,6 +2210,9 @@ pub(crate) fn record(
         tp.flags |= FLAG_SKY;
     }
     tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
+    if bumps_on() {
+        tp.flags |= FLAG_BUMPS;
+    }
     if materials_on() {
         tp.flags |= FLAG_MATERIALS;
     }
@@ -2463,12 +2490,13 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shadows={} sun_map={} surface_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shadows={} sun_map={} surface_maps={} bump_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         if shadows_on() { "on" } else { "off" },
         if s.sun { "bound" } else { "none" },
         s.rough_maps,
+        s.bump_maps,
         SHADES[shade().load(Relaxed)],
         if s.light { "bound" } else { "none" },
         if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
