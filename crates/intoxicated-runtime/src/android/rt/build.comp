@@ -584,8 +584,22 @@ void main() {
         float row = floor(xfb[VERTEX_VEC4 * 3u * i + 4u].z + 0.5);
         d.y = row >= 0.0 && row <= 3.0 ? d.y | (uint(row) << 27) : 0u;
     }
-    if (d.w > 1u) {
-        float scale = uintBitsToFloat(draws[MATERIALS + (d.w >> 1) - 1u].x);
+    uint material = (d.w >> 1) & 0xffffu;
+    if ((d.w >> 31) != 0u) {
+        // A surface's own picture (`capture::DRAW_SURFACE`): the corners
+        // take its tint, and their fourth bytes the part's colour, which
+        // shows where the picture is see-through (bit 28 of the code; bit
+        // 27: there the picture shows without the tint).
+        vec2 how = material != 0u ? uintBitsToFloat(draws[MATERIALS + material - 1u].xy) : vec2(0.0);
+        d.y |= how.y > 0.5 ? 1u << 27 : how.x > 0.5 ? 1u << 28 : 0u;
+        vec3 part = xfb[VERTEX_VEC4 * 3u * i + 1u].rgb;
+        for (uint k = 0u; k < 3u; ++k) {
+            uint tint = uint(clamp(xfb[VERTEX_VEC4 * (3u * i + k) + 4u].w, 0.0, 16777215.0));
+            col[k] = (tint & 0xffffffu) | (pack_colour(vec4(part[k], 0.0, 0.0, 0.0)) << 24);
+            tris[TRI_VEC4 * i + k].w = uintBitsToFloat(col[k]);
+        }
+    } else if (material != 0u) {
+        float scale = uintBitsToFloat(draws[MATERIALS + material - 1u].x);
         if (scale != 0.0 && !isnan(scale) && !isinf(scale)) {
             for (uint k = 0u; k < 3u; ++k) {
                 uv[k] *= scale;

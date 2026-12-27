@@ -898,7 +898,17 @@ vec3 hit_colour(uint tri, vec2 uv, float t) {
                 lod = min(lod, 5.0);
             }
             vec4 tex = textureLod(textures[nonuniformEXT(place)], st, lod);
-            c *= mode == 1u ? tex.rgb : vec3(2.0 * tex.x);
+            if (mode == 1u && (code & (3u << 27)) != 0u) {
+                // A surface's own picture that is see-through in places:
+                // there the part's colour shows (the corners' fourth bytes,
+                // `rt/build.comp` INSERT), or the picture without its tint.
+                vec3 part = unpackUnorm4x8(floatBitsToUint(tris[at].w)).aaa;
+                part.y = unpackUnorm4x8(floatBitsToUint(tris[at + 1u].w)).a;
+                part.z = unpackUnorm4x8(floatBitsToUint(tris[at + 2u].w)).a;
+                c = (code & (1u << 28)) != 0u ? mix(part, tex.rgb * c, tex.a) : tex.rgb * mix(vec3(1.0), c, tex.a);
+            } else {
+                c *= mode == 1u ? tex.rgb : vec3(2.0 * tex.x);
+            }
         }
     }
     return any(isnan(c)) ? vec3(0.5) : clamp(c, 0.0, 1.0);

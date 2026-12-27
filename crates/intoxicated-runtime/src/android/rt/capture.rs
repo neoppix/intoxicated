@@ -118,6 +118,9 @@ pub(crate) const SERIAL_MASK: u32 = (1 << 27) - 1;
 /// goes in the two bits below (`build.comp` INSERT).
 pub(crate) const CODE_STUDS: u32 = 1 << 29;
 pub(crate) const MODE_COLOUR: u32 = 1 << 30;
+/// In a draw's fourth word: its texture is a surface's own picture (see
+/// `spirv::VertexInfo::tint`).
+pub(crate) const DRAW_SURFACE: u32 = 1 << 31;
 pub(crate) const MODE_DETAIL: u32 = 2 << 30;
 /// The engine's terrain: no colour captured; the trace learns it from the
 /// screen (see `build.comp` INSERT and `ssr.comp`'s GI pass).
@@ -258,6 +261,9 @@ pub(crate) struct Pipeline {
     pub scaled: bool,
     /// Its texture is the studs' picture.
     pub studs: bool,
+    /// Its texture is a surface's own picture, under a tint of its own (see
+    /// `spirv::VertexInfo::tint`).
+    pub surface: bool,
     /// It blends: its triangles count only where their colour's alpha says
     /// they are opaque (see `build.comp` INSERT).
     pub blends: bool,
@@ -327,7 +333,7 @@ struct Gpu {
     draws: Vec<[u32; 4]>,
     /// Where the material blocks that scale textures are this frame (buffer,
     /// offset); a draw names its own by place + 1 above its blend bit.
-    materials: Vec<(u64, u64)>,
+    materials: Vec<(u64, u64, u64)>,
     textures: Vec<(u32, u64, u32)>,
     /// Every captured draw this frame: (first triangle, triangles, a key
     /// from its pipeline, index count and instances), for matching draws
@@ -612,7 +618,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, blends: false, emission: 0, terrain: false, grid: false, sky: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sky: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -650,10 +656,12 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
     }
     if let (Some(Some(v)), Some(a)) = (vertex, fragment) {
         if let Some(o) = v.outputs {
-            if o.colour == a.colour && if a.studs { o.studs == Some(a.uv) } else { o.uv == Some(a.uv) } {
+            let surface = o.tint == Some(a.colour) && !a.scalar && !a.studs;
+            if (o.colour == a.colour || surface) && if a.studs { o.studs == Some(a.uv) } else { o.uv == Some(a.uv) } {
                 p.albedo = Some((a.set, a.binding, a.scalar));
                 p.scaled = a.scaled;
                 p.studs = a.studs;
+                p.surface = surface;
             }
         }
     }
@@ -1142,15 +1150,16 @@ fn bound_view(st: &State, c: &Cmd, set: u32, binding: u32) -> Option<(u64, u32)>
     }
 }
 
-/// Where the material's uniform block bound in `c` is: (buffer, offset).
-fn material_block(st: &State, c: &Cmd) -> Option<(u64, u64)> {
-    if let Some(&b) = c.pushed_blocks.get(&spirv::MATERIAL_BINDING) {
+/// Where one of the material's uniform blocks bound in `c` is: (buffer,
+/// offset).
+fn material_block(st: &State, c: &Cmd, binding: u32) -> Option<(u64, u64)> {
+    if let Some(&b) = c.pushed_blocks.get(&binding) {
         return Some(b);
     }
     let blocks = st.set_blocks.get(&c.sets[spirv::MATERIAL_SET as usize])?;
-    let &(buffer, offset, dynamic) = blocks.get(&spirv::MATERIAL_BINDING)?;
+    let &(buffer, offset, dynamic) = blocks.get(&binding)?;
     // Its dynamic offset comes after those of the lower bindings.
-    let place = blocks.range(..spirv::MATERIAL_BINDING).filter(|(_, b)| b.2).count();
+    let place = blocks.range(..binding).filter(|(_, b)| b.2).count();
     let moved = if dynamic { *c.set0_dynamic.get(place)? as u64 } else { 0 };
     (buffer != 0).then_some((buffer, offset + moved))
 }
@@ -1519,8 +1528,12 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                 // Its material's place in the list; without one the scale
                 // is not known and the texture is left out.
                 let mut material = 0;
-                if texture.is_some() && p.as_ref().is_some_and(|p| p.scaled) {
-                    let block = st.cmds.get(&(cmd as usize)).and_then(|c| material_block(&st, c));
+                let surface = texture.is_some() && p.as_ref().is_some_and(|p| p.surface);
+                if surface || (texture.is_some() && p.as_ref().is_some_and(|p| p.scaled)) {
+                    // A surface's own picture: how it goes with the part's
+                    // colour, two numbers; else the scale, one.
+                    let (binding, bytes) = if surface { (spirv::SURFACE_BINDING, 8) } else { (spirv::MATERIAL_BINDING, 4) };
+                    let block = st.cmds.get(&(cmd as usize)).and_then(|c| material_block(&st, c, binding)).map(|(b, at)| (b, at, bytes));
                     let g = st.gpus.iter_mut().find(|g| g.device == device).expect("found above");
                     let place = block.and_then(|b| {
                         g.materials.iter().rposition(|m| *m == b).or_else(|| {
@@ -1532,6 +1545,8 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                     });
                     match place {
                         Some(i) => material = i as u32 + 1,
+                        // Without it the picture is taken as it is.
+                        None if surface => {}
                         None => texture = None,
                     }
                 }
@@ -1583,7 +1598,7 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                 if frame_block.is_some() {
                     g.frame_block = frame_block;
                 }
-                let blended = u32::from(p.as_ref().is_some_and(|p| p.blends)) | material << 1;
+                let blended = u32::from(p.as_ref().is_some_and(|p| p.blends)) | material << 1 | if surface { DRAW_SURFACE } else { 0 };
                 let emission = p.as_ref().map_or(0, |p| p.emission);
                 if g.draws.last().map_or((0, 0, 0), |d| (d[1], d[2], d[3])) != (code, blended, emission) {
                     g.draws.push([(g.bytes / TRIANGLE_BYTES) as u32, code, blended, emission]);
@@ -1724,7 +1739,7 @@ pub(crate) fn frame_block(device: usize) -> Option<(u64, u64, u64)> {
 }
 
 /// Where this frame's material blocks are (see `Gpu::materials`).
-pub(crate) fn frame_materials(device: usize) -> Vec<(u64, u64)> {
+pub(crate) fn frame_materials(device: usize) -> Vec<(u64, u64, u64)> {
     state().gpus.iter().find(|g| g.device == device).map(|g| g.materials.clone()).unwrap_or_default()
 }
 

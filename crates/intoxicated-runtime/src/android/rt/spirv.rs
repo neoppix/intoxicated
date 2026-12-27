@@ -48,6 +48,7 @@ use std::collections::{HashMap, HashSet};
 /// The first word of every SPIR-V module.
 pub(crate) const MAGIC: u32 = 0x0723_0203;
 
+const OP_EXT_INST_IMPORT: u16 = 11;
 const OP_EXT_INST: u16 = 12;
 const OP_ENTRY_POINT: u16 = 15;
 const OP_EXECUTION_MODE: u16 = 16;
@@ -103,6 +104,9 @@ pub(crate) const UV_OFFSET: u32 = 64;
 /// Where the row of the studs' picture the surface takes is (the third
 /// component of its studs output, see `studs_output`).
 pub(crate) const STUDS_OFFSET: u32 = 72;
+/// Where the tint of a surface's own pictures is (see `tint_output`): red,
+/// green and blue, 0 to 255 each, as one whole number, red lowest.
+pub(crate) const TINT_OFFSET: u32 = 76;
 /// Where the vertex normal in the world is (when the shader has one).
 pub(crate) const NORMAL_OFFSET: u32 = 80;
 /// The vertex input the engine's shaders take their texture coordinates
@@ -278,6 +282,8 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
     // The studs' row goes in an output of our own as well: the shader's has
     // it in a vec3, too long for the place left beside the coordinates.
     let studs = studs_output(words, &list, &flow).filter(|_| location + 1 < OUTPUT_LOCATIONS && uv_output(words, &list, &flow).is_some());
+    let first_own = location + 1 + u32::from(studs.is_some());
+    let tint = tint_output(words, &list, &flow).filter(|_| first_own < OUTPUT_LOCATIONS).zip(glsl(words, &list));
     let mut bound = words[3];
     let mut new_id = || {
         bound += 1;
@@ -327,6 +333,36 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
         captured.push((var, STUDS_OFFSET));
         (s, var, value)
     });
+    let tint = tint.map(|(t, glsl)| {
+        let (pointer, var) = (new_id(), new_id());
+        globals.push(op(OP_TYPE_POINTER, &[pointer, STORAGE_OUTPUT, float]));
+        globals.push(op(OP_VARIABLE, &[pointer, var, STORAGE_OUTPUT]));
+        decorations.push(op(OP_DECORATE, &[var, DECORATION_LOCATION, first_own]));
+        captured.push((var, TINT_OFFSET));
+        let mut constant = |v: f32| {
+            let id = new_id();
+            globals.push(op(OP_CONSTANT, &[float, id, v.to_bits()]));
+            id
+        };
+        let [zero, one, half, most] = [0.0, 1.0, 0.5, 255.0].map(&mut constant);
+        let places = [1.0, 256.0, 65536.0].map(&mut constant);
+        // floor(clamp(c, 0, 1) * 255 + 0.5) of each, times its place, summed.
+        let mut code = Vec::new();
+        let mut sum = zero;
+        for (k, place) in places.into_iter().enumerate() {
+            let [c, held, scaled, up, whole, put, next] = [(); 7].map(|()| new_id());
+            code.extend(op(OP_COMPOSITE_EXTRACT, &[float, c, t.value, k as u32]));
+            code.extend(op(OP_EXT_INST, &[float, held, glsl, GLSL_CLAMP, c, zero, one]));
+            code.extend(op(OP_F_MUL, &[float, scaled, held, most]));
+            code.extend(op(OP_F_ADD, &[float, up, scaled, half]));
+            code.extend(op(OP_EXT_INST, &[float, whole, glsl, GLSL_FLOOR, up]));
+            code.extend(op(OP_F_MUL, &[float, put, whole, place]));
+            code.extend(op(OP_F_ADD, &[float, next, sum, put]));
+            sum = next;
+        }
+        code.extend(op(OP_STORE, &[var, sum]));
+        (t.store, var, code)
+    });
     for (v, offset) in captured {
         decorations.push(op(OP_DECORATE, &[v, DECORATION_XFB_BUFFER, 0]));
         decorations.push(op(OP_DECORATE, &[v, DECORATION_XFB_STRIDE, STRIDE]));
@@ -351,6 +387,7 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
             let mut e = w(i).to_vec();
             e.push(world_out);
             e.extend(row.iter().map(|r| r.1));
+            e.extend(tint.iter().map(|t| t.1));
             e[0] = ((e.len() as u32) << 16) | OP_ENTRY_POINT as u32;
             out.extend(e);
         } else {
@@ -359,6 +396,9 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
         if let Some((s, var, value)) = row.as_ref().filter(|r| r.0.store == n) {
             out.extend(op(OP_COMPOSITE_EXTRACT, &[float, *value, s.value, 2]));
             out.extend(op(OP_STORE, &[*var, *value]));
+        }
+        if let Some((_, _, code)) = tint.as_ref().filter(|t| t.0 == n) {
+            out.extend_from_slice(code);
         }
         if matches!(i.op, OP_F_SUB | OP_COMPOSITE_CONSTRUCT) && i.len >= 3 && w(i)[2] == after {
             // Right after the camera vector (or the projected position) is
@@ -619,6 +659,8 @@ pub(crate) struct VertexInfo {
     /// The output with a surface's studs: the coordinates (x four times
     /// over) and the row of the studs' picture.
     pub studs: Option<u32>,
+    /// The output with the tint of the surface's own pictures.
+    pub tint: Option<u32>,
     /// It passes on a vertex normal: a lit mesh, not a flat interface quad.
     pub normal: bool,
     /// It places its vertices by bones (a character), not by the part's own
@@ -629,7 +671,8 @@ pub(crate) struct VertexInfo {
     pub terrain: bool,
 }
 
-struct Studs {
+/// An output stored once and whole.
+struct Stored {
     location: u32,
     /// Where the output is stored (the instruction's place in the module),
     /// the value stored and its type.
@@ -639,7 +682,7 @@ struct Studs {
 
 /// The output that holds a surface's studs: the vec3 made from the texture
 /// coordinates, stored once and whole.
-fn studs_output(words: &[u32], list: &[Inst], flow: &Flow) -> Option<Studs> {
+fn studs_output(words: &[u32], list: &[Inst], flow: &Flow) -> Option<Stored> {
     let (float, _, _) = float_types(words, list)?;
     let vec3 = list
         .iter()
@@ -651,7 +694,31 @@ fn studs_output(words: &[u32], list: &[Inst], flow: &Flow) -> Option<Studs> {
         .into_iter()
         .find(|&(_, v)| flow.stores.get(&v).is_some_and(|s| s.len() == 1 && !flow.memories(s[0]).is_disjoint(&inputs)))?;
     let store = list.iter().position(|i| i.op == OP_STORE && i.len >= 3 && words[i.at + 1] == var)?;
-    Some(Studs { location, store, value: words[list[store].at + 2] })
+    Some(Stored { location, store, value: words[list[store].at + 2] })
+}
+
+/// The output that holds the tint of a surface's own pictures (the engine's
+/// SurfaceAppearance): a `vec3` that is the same for the whole part, so made
+/// from no vertex input. Its fragment shaders multiply the picture with it,
+/// and take the part's colour only where the picture is see-through.
+fn tint_output(words: &[u32], list: &[Inst], flow: &Flow) -> Option<Stored> {
+    let (_, vec3, _) = float_types(words, list)?;
+    let inputs: HashSet<u32> =
+        flow.vars.iter().filter(|v| v.2 == STORAGE_INPUT && !flow.builtins.contains(&v.0)).map(|v| v.0).collect();
+    let (location, var) = flow.outputs_of(Some(vec3?)).into_iter().find(|&(_, v)| {
+        flow.stores.get(&v).is_some_and(|s| {
+            let from = flow.memories(s[0]);
+            s.len() == 1 && !from.is_empty() && from.is_disjoint(&inputs)
+        })
+    })?;
+    let store = list.iter().position(|i| i.op == OP_STORE && i.len >= 3 && words[i.at + 1] == var)?;
+    Some(Stored { location, store, value: words[list[store].at + 2] })
+}
+
+/// The module's import of the GLSL functions.
+fn glsl(words: &[u32], list: &[Inst]) -> Option<u32> {
+    let name: Vec<u32> = b"GLSL.std.450\0\0\0\0".chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    list.iter().find(|i| i.op == OP_EXT_INST_IMPORT && i.len == 6 && words[i.at + 2..i.at + 6] == name[..]).map(|i| words[i.at + 1])
 }
 
 /// Whether a vertex shader draws the engine's terrain: its position input
@@ -686,7 +753,7 @@ pub(crate) fn vertex_info(words: &[u32]) -> Option<VertexInfo> {
     let list = instructions(words).ok()?;
     let flow = Flow::new(words, &list);
     let Some(colour) = colour_output(words, &list, &flow) else {
-        return is_terrain(words, &list, &flow).then_some(VertexInfo { colour: u32::MAX, uv: None, studs: None, normal: false, skinned: false, terrain: true });
+        return is_terrain(words, &list, &flow).then_some(VertexInfo { colour: u32::MAX, uv: None, studs: None, tint: None, normal: false, skinned: false, terrain: true });
     };
     let camera = camera_vector_output(words, &list, &flow);
     let output = camera.as_ref().map_or(0, |c| c.output);
@@ -694,6 +761,7 @@ pub(crate) fn vertex_info(words: &[u32]) -> Option<VertexInfo> {
         colour: *flow.loc.get(&colour)?,
         uv: uv_output(words, &list, &flow).map(|(l, _)| l),
         studs: studs_output(words, &list, &flow).map(|s| s.location),
+        tint: tint_output(words, &list, &flow).map(|t| t.location),
         normal: normal_output(words, &list, &flow, output, colour).is_some(),
         skinned: camera.is_some_and(|c| !c.fixed),
         terrain: false,
@@ -723,6 +791,11 @@ pub(crate) struct Albedo {
 /// Where the engine's fragment shaders have their material's uniform block.
 pub(crate) const MATERIAL_SET: u32 = 0;
 pub(crate) const MATERIAL_BINDING: u32 = 2;
+/// Where those that take a surface's own pictures (`VertexInfo::tint`) have
+/// how the picture and the part's colour go together: two numbers, 0 or 1.
+/// The first: the part's colour shows where the picture is see-through. The
+/// second: only what is not see-through is tinted.
+pub(crate) const SURFACE_BINDING: u32 = 3;
 
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
@@ -982,9 +1055,11 @@ impl Emission {
 }
 
 const OP_CONSTANT_COMPOSITE: u16 = 44;
+const GLSL_FLOOR: u32 = 8;
 const GLSL_FRACT: u32 = 10;
 const GLSL_POW: u32 = 26;
 const GLSL_SIN: u32 = 13;
+const GLSL_CLAMP: u32 = 43;
 const GLSL_MIX: u32 = 46;
 const OP_F_ADD: u16 = 129;
 
@@ -1332,8 +1407,28 @@ mod tests {
         assert_eq!(fragment_albedo(VS), None, "a vertex shader has none");
         // The test vertex shader passes its colour at 1 and has no texture
         // coordinates.
-        assert_eq!(vertex_info(VS), Some(VertexInfo { colour: 1, uv: None, studs: None, normal: true, skinned: false, terrain: false }));
+        assert_eq!(vertex_info(VS), Some(VertexInfo { colour: 1, uv: None, studs: None, tint: None, normal: true, skinned: false, terrain: false }));
         assert!(vertex_info(SKINNED).is_some_and(|v| v.skinned && v.normal));
+    }
+
+    #[test]
+    fn a_surface_s_own_tint_is_captured_beside_the_part_s_colour() {
+        const SURFACE: &[u32] = include!("test_vs_surface.spv.rs");
+        assert_eq!(
+            vertex_info(SURFACE),
+            Some(VertexInfo { colour: 1, uv: Some(3), studs: None, tint: Some(4), normal: true, skinned: false, terrain: false })
+        );
+        let out = instrument_vertex(SURFACE).expect("instrumented");
+        validate(&out);
+        let list = instructions(&out).unwrap();
+        // The world position is at the first free location, the tint, a
+        // number of ours, at the next.
+        let captured = |location: u32, offset: u32| {
+            let v = output_at(&out, location);
+            list.iter().any(|i| i.op == OP_DECORATE && i.len == 4 && out[i.at + 1..i.at + 4] == [v, DECORATION_OFFSET, offset])
+        };
+        assert!(captured(1, COLOUR_OFFSET) && captured(3, UV_OFFSET) && captured(5, WORLD_OFFSET) && captured(6, TINT_OFFSET));
+        assert!(!captured(4, TINT_OFFSET), "the shader's own is a vec3, too long for the place");
     }
 
     #[test]
@@ -1341,7 +1436,7 @@ mod tests {
         const TERRAIN: &[u32] = include!("test_terrain.spv.rs");
         const NOCAMERA: &[u32] = include!("test_terrain_nocamera.spv.rs");
         for (words, what) in [(TERRAIN, "with a camera vector"), (NOCAMERA, "without one")] {
-            assert_eq!(vertex_info(words), Some(VertexInfo { colour: u32::MAX, uv: None, studs: None, normal: false, skinned: false, terrain: true }), "{what}");
+            assert_eq!(vertex_info(words), Some(VertexInfo { colour: u32::MAX, uv: None, studs: None, tint: None, normal: false, skinned: false, terrain: true }), "{what}");
             let out = instrument_vertex(words).unwrap_or_else(|e| panic!("{what}: {e}"));
             validate(&out);
             // The world position (and the camera vector where there is one)
@@ -1373,6 +1468,9 @@ mod tests {
                 continue;
             }
             let words: Vec<u32> = std::fs::read(&path).expect("a shader").chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            if let Ok(out) = instrument_vertex(&words) {
+                validate(&out);
+            }
             println!("SPV {} {:?} {:?}", path.display(), fragment_albedo(&words), vertex_info(&words));
         }
     }

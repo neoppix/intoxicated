@@ -1718,8 +1718,8 @@ pub(crate) fn record(
     }
     // Each material's texture scale, the first value of its block.
     let materials = capture::frame_materials(device);
-    for (i, &(buffer, offset)) in materials.iter().enumerate().take(capture::MAX_MATERIALS) {
-        let region = [offset, 16 * (MAX_DRAWS + i) as u64, 4];
+    for (i, &(buffer, offset, bytes)) in materials.iter().enumerate().take(capture::MAX_MATERIALS) {
+        let region = [offset, 16 * (MAX_DRAWS + i) as u64, bytes];
         (g.buffers.copy_buffer)(cmd, buffer, g.draws.buffer, 1, region.as_ptr());
     }
     st.stats.materials = materials.len();

@@ -551,7 +551,9 @@ What to know before turning it on:
   coordinates it is given (clothing, faces and textured meshes) or at those
   times the material's scale (copied from the engine's material block, `rt
   stats` `materials`), or, for studs, at their row of the engine's
-  studs picture, else the part's flat colour, as the materials laid over a
+  studs picture; a SurfaceAppearance's picture is taken with its own tint,
+  and the part's colour where it is see-through (INFERRED: tested on dumped
+  shaders, not yet seen in a running game); else the part's flat colour, as the materials laid over a
   part from three sides still are;
   lit as the engine lights it, with its sun (a ray to the sun for the
   shadow), its ambient and its exposure, read from the engine's per-frame
