@@ -2368,6 +2368,8 @@ pub(crate) fn record(
     if own.is_some() {
         // Before everything else, which takes them for the scene's.
         let mut pp = tp;
+        // Whether the shadows are traced (`steps`).
+        pp.steps = u32::from(shadows_on());
         if st.stats.sun {
             pp.flags |= FLAG_SUN | if st.stats.sun_plain { FLAG_SUN_PLAIN } else { 0 };
         }

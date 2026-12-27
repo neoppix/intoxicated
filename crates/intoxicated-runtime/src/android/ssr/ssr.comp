@@ -883,10 +883,14 @@ layout(std430, set = 1, binding = 30) readonly buffer Props {
 };
 #endif
 
+#ifdef PROPS
+bool g_all = false;
+#endif
+
 bool solid(uint tri, vec2 uv, float t) {
 #ifdef PROPS
-    // Only those are looked for.
-    if (tri < props.x) {
+    // Only those are looked for by the camera's rays.
+    if (tri < props.x && !g_all) {
         return false;
     }
 #endif
@@ -3303,6 +3307,16 @@ void main() {
 
 // The light the engine would give: its own shadow, not a ray's, as the pass
 // that puts the traced shadows in its place comes later.
+int g_sample = 0;
+
+// A ray through everything, not only the owner's own objects.
+float trace_scene(vec3 O, vec3 D, out uint tri, out vec2 uv) {
+    g_all = true;
+    float t = trace_ray(O, D, 0.01, SHADOW_REACH, tri, uv);
+    g_all = false;
+    return t;
+}
+
 vec3 drawn(vec3 X, vec3 n, uint tri, vec2 uv, float t) {
     vec3 c = hit_colour(tri, uv, t);
     float metal = max(material_at(tri, uv, t).x, 0.0);
@@ -3317,6 +3331,23 @@ vec3 drawn(vec3 X, vec3 n, uint tri, vec2 uv, float t) {
     if (sun > 0.0) {
         sun *= (pc.flags & 67108864u) != 0u
             ? clamp(engine_sun(plain ? X : X + n * 0.05 + to_sun * (0.25 + 0.004 * t), at.sun), 0.0, 1.0) : at.sun;
+        if (pc.steps != 0u && sun > 0.0) {
+            // Its traced shadow here and not with the scene's (`apply_sun`):
+            // only here is the round surface known. By the depth's flat
+            // triangles their edges showed as steps where the light ends.
+            vec3 O = X + round_lift(tri, uv, X, n) + n * 0.03;
+            vec3 u = normalize(cross(to_sun, abs(to_sun.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+            float seen = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                float a = 2.3999632 * float(4 * g_sample + k);
+                float r = sun_size * sqrt((float(4 * k + g_sample) + 0.5) / 16.0);
+                uint st;
+                vec2 su;
+                seen += trace_scene(O, normalize(to_sun + r * (cos(a) * u + sin(a) * cross(to_sun, u))), st, su) > 0.0 ? 0.0 : 0.25;
+            }
+            float all_ = max(facing, 0.0) * frame_block[14].w;
+            sun = all_ * min(seen, clamp(3.0 * sun / max(all_, 1e-4), 0.0, 1.0));
+        }
     }
     float far_ = plain ? 1.0 : clamp((distance(X, frame_block[11].xyz) - frame_block[51].w) * frame_block[52].y, 0.0, 1.0);
     vec3 light = engine_ambient(n, at.sky) + at.lamps * far_ + frame_block[15].xyz * sun + frame_block[17].xyz * max(-facing, 0.0);
@@ -3358,6 +3389,7 @@ void main() {
                 float t = trace_ray(O, D, 0.01, min(z_scene / max(per_t, 1e-3), 4096.0), tri, uv);
                 if (t > 0.0) {
                     vec3 X = O + D * t;
+                    g_sample = k;
                     sum += drawn(X, hit_normal(tri, uv, D), tri, uv, t);
                     n_hits += 1.0;
                     z_near = min(z_near, t * per_t);
@@ -3671,7 +3703,9 @@ void apply_all() {
         return;
     }
     if ((pc.flags & 67108864u) != 0u) {
-        apply_sun(p, P, N, r);
+        if (!own_object(p)) {
+            apply_sun(p, P, N, r);
+        }
         apply_contact(p, P, N, r);
     }
     if ((pc.flags & 16384u) == 0u) {

@@ -6,8 +6,8 @@ use super::*;
 pub(super) fn on() -> bool {
     false
 }
-pub(super) fn frame() -> Option<Arc<Frame>> {
-    None
+pub(super) fn frames() -> Vec<Arc<Frame>> {
+    Vec::new()
 }
 pub(super) fn set_on(_: bool) {}
 pub(super) fn motion(_: f32, _: f32, _: (u32, u32), _: bool) -> bool {

@@ -136,6 +136,13 @@ fn the_saved_file_comes_back_as_it_was_and_only_for_the_same_launch() {
         ("HOME", "/h"),
     ]);
     assert_eq!(launch.keys().collect::<Vec<_>>(), ["INTOXICATED_RT", "INTOXICATED_SHADERS_MODE"]);
+    // Run by itself, nothing has loaded the settings yet.
+    let first = document(&launch);
+    for fx in EFFECTS {
+        if fx.knobs.iter().any(|k| first["effects"][fx.name]["values"][k.name].as_str().is_none_or(|v| k.parse(v).is_err())) {
+            fx.reset();
+        }
+    }
     let doc = document(&launch);
     for fx in EFFECTS {
         for k in fx.knobs {

@@ -974,7 +974,7 @@ static NOTED: AtomicBool = AtomicBool::new(false);
 /// What goes on it, the last on top.
 pub(crate) fn frames() -> Vec<Arc<Frame>> {
     let panel = if panel_open() { lock(&FRAME).clone() } else { compare::note() };
-    build::frame().into_iter().chain(panel).collect()
+    build::frames().into_iter().chain(panel).collect()
 }
 
 pub(crate) fn close() {

@@ -310,6 +310,50 @@ pub(crate) fn shown() -> Shown {
     }
 }
 
+/// The selected object, for the panel.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Look {
+    pub name: String,
+    pub triangles: usize,
+    pub at: [f32; 3],
+    pub size: [f32; 3],
+    pub turn: [f32; 3],
+    pub colour: [f32; 3],
+    pub metal: f32,
+    pub rough: f32,
+}
+
+pub(crate) fn look() -> Option<Look> {
+    let s = scene();
+    let o = &s.objects[s.edit.selected?];
+    Some(Look {
+        name: o.name.clone(),
+        triangles: o.model.len(),
+        at: o.at,
+        size: o.size,
+        turn: o.turn,
+        colour: o.colour,
+        metal: o.metal,
+        rough: o.rough,
+    })
+}
+
+/// The selected object in this colour and material. `first`: a step to undo
+/// begins, which the rest of a slider's way belongs to.
+pub(crate) fn paint(colour: [f32; 3], metal: f32, rough: f32, first: bool) {
+    let mut s = scene();
+    let Some(i) = s.edit.selected else { return };
+    if first {
+        let before = s.objects.clone();
+        s.keep(before);
+    }
+    let o = &mut s.objects[i];
+    if (o.colour, o.metal, o.rough) != (colour, metal, rough) {
+        (o.colour, o.metal, o.rough) = (colour, metal, rough);
+        s.changed();
+    }
+}
+
 pub(crate) fn set_on(on: bool) {
     let mut s = scene();
     s.edit.on = on;
