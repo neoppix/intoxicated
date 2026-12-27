@@ -3709,9 +3709,11 @@ void apply_contact(ivec2 p, vec3 P, vec3 N, vec4 r) {
     Placed at = placed_at(X, n);
     vec3 sun = frame_block[15].xyz * (max(dot(n, normalize(-frame_block[16].xyz)), 0.0) * frame_block[14].w * min(traced, at.sun));
     vec3 rest = engine_ambient(n, at.sky) + at.lamps;
-    vec3 held = rest * (1.0 - CONTACT * (1.0 - clamp(g_open, 0.0, 1.0)));
-    vec3 change = sqrt((held + sun) / max(rest + sun, vec3(1e-3)));
     vec3 base = scene_at(p).rgb;
+    // Less where the game's own picture is dark already: corners went black.
+    float most = CONTACT * smoothstep(0.06, 0.3, max(base.r, max(base.g, base.b)));
+    vec3 held = rest * (1.0 - most * (1.0 - clamp(g_open, 0.0, 1.0)));
+    vec3 change = sqrt((held + sun) / max(rest + sun, vec3(1e-3)));
     change = mix(change, vec3(1.0), smoothstep(0.75, 0.95, max(base.r, max(base.g, base.b))));
     base *= 1.0 - clamp(r.a, 0.0, 1.0);
     vec4 c = unpack(imageLoad(result_img, p).r);
