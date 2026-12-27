@@ -528,6 +528,7 @@ pub(crate) fn setting(name: &str) -> f32 {
         "gi_blocks" => trace::gi_blocks_now() as f32,
         "world" => f32::from(trace::world_on()),
         "shadows" => f32::from(trace::shadows_on()),
+        "materials" => f32::from(trace::materials_on()),
         "shadow_soft" => trace::sun_soft(),
         _ => 0.0,
     }
@@ -544,6 +545,7 @@ pub(crate) fn set_setting(name: &str, v: f32) -> Result<(), String> {
         "gi_blocks" => return trace::set_gi_blocks(&format!("{v:.0}")),
         "world" => trace::set_world(v != 0.0),
         "shadows" => trace::set_shadows(v != 0.0),
+        "materials" => trace::set_materials(v != 0.0),
         "shadow_soft" => return trace::set_sun_soft(v),
         _ => return Err(format!("no ray tracing setting {name:?}")),
     }
@@ -570,6 +572,10 @@ pub fn control(args: &[&str]) -> Result<String, String> {
         ["dump-cache", path] => trace::dump_cache(path),
         ["env", w @ ("on" | "off")] => {
             trace::set_env(*w == "on");
+            Ok(trace::stats_line())
+        }
+        ["materials", w @ ("on" | "off")] => {
+            trace::set_materials(*w == "on");
             Ok(trace::stats_line())
         }
         ["shadows", w @ ("on" | "off")] => {

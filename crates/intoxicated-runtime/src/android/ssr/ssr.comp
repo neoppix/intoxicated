@@ -974,6 +974,9 @@ const uint FULL_RATE_MAX = 65536u;
 // under the pixel, 0 where it found none: 3 is terrain, which is rough
 // (grass, sand, rock) and reflects nothing.
 uint g_own_mode = 0u;
+// The triangle it lies on and where on it; NO_PIXEL where not known.
+uint g_own_tri = NO_PIXEL;
+vec2 g_own_uv = vec2(0.0);
 // Whether the pixel's surface is captured geometry: false where the ray
 // from the camera finds no triangle at its depth within NORMAL_REACH (the
 // engine's decoration grass, particles: things that sway or change every
@@ -1032,6 +1035,7 @@ bool into_surface(vec3 P, vec3 N, float dist, out uint tri, out vec2 uv, out vec
 
 vec3 rt_normal(vec3 P, vec3 N) {
     g_own_mode = 0u;
+    g_own_tri = NO_PIXEL;
     g_lift = vec3(0.0);
     g_own_character = false;
     g_own_found = true;
@@ -1051,6 +1055,8 @@ vec3 rt_normal(vec3 P, vec3 N) {
             vec3 X;
             if (trace_ray(origin, dir, 0.0, 2.0 * radius, hit, bary) > 0.0 || into_surface(P, N, dist, hit, bary, X)) {
                 g_own_mode = floatBitsToUint(tris[TRI_VEC4 * hit + 4u].z) >> 30;
+                g_own_tri = hit;
+                g_own_uv = bary;
                 g_own_character = of_character(hit);
             }
         }
@@ -1072,6 +1078,8 @@ vec3 rt_normal(vec3 P, vec3 N) {
         return N;
     }
     g_own_mode = floatBitsToUint(tris[TRI_VEC4 * tri + 4u].z) >> 30;
+    g_own_tri = tri;
+    g_own_uv = uv;
     g_own_motion = tri_motion[tri];
     if (any(isnan(g_own_motion)) || any(isinf(g_own_motion))) {
         g_own_motion = vec4(0.0);
@@ -1688,6 +1696,34 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
     return sum + left * own;
 }
 
+// The engine's own metal (x) and roughness (y) of triangle `tri` at `uv`,
+// seen from `t` studs away; roughness below 0 where it has no such picture.
+vec2 material_at(uint tri, vec2 uv, float t) {
+    uint at = TRI_VEC4 * tri;
+    vec4 t2 = tris[at + 4u];
+    uint code = floatBitsToUint(t2.z);
+    if ((code >> 30) != 1u) {
+        return vec2(0.0, -1.0);
+    }
+    uint serial = code & 0x07ffffffu;
+    for (uint i = 0u; i < 4u; ++i) {
+        uvec2 e = tex_map[1024u + ((serial + i) & 1023u)];
+        if (e.x == 0u) {
+            break;
+        }
+        if (e.x == serial) {
+            vec4 t01 = tris[at + 3u];
+            vec2 st = t01.xy * (1.0 - uv.x - uv.y) + t01.zw * uv.x + t2.xy * uv.y;
+            if (any(isnan(st)) || any(isinf(st))) {
+                break;
+            }
+            vec4 m = texel_at(int(e.y & 0x7fffffffu) - 1, st, clamp(log2(max(t, 1.0)) - 1.0, 0.0, 6.0));
+            return clamp((e.y >> 31) != 0u ? vec2(0.0, m.x) : m.xy, 0.0, 1.0);
+        }
+    }
+    return vec2(0.0, -1.0);
+}
+
 vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
     g_hit_t = 60000.0;
     vec3 V = normalize(P);
@@ -1698,10 +1734,42 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         return vec4(0.0);
     }
     bool category = ((pc.flags >> 6) & 3u) == 3u;
+    // By its material, where the engine has pictures of it: polished more
+    // and rough hardly any, metal from every angle and in its own colour.
+    // A roughness of 0.3 reflects as a surface without pictures does.
+    vec3 tint = vec3(1.0);
+    float rough = -1.0;
+    if ((pc.flags & 524288u) != 0u && g_own_tri != NO_PIXEL && !category) {
+        float away = length(P) * g_near;
+        vec2 m = material_at(g_own_tri, g_own_uv, away);
+        rough = m.y;
+        if (rough >= 0.0) {
+            float metal = m.x;
+            w = pc.intensity * mix(1.0, schlick, pc.fresnel * (1.0 - metal)) * wet * smoothstep(GRAZING_LO, GRAZING_HI, cos_v);
+            w = min(w * 1.65 * pow(1.0 - rough, 1.4) * (1.0 + 0.5 * metal), 1.0);
+            if (w < 1.0 / 256.0) {
+                return vec4(0.0);
+            }
+            if (metal > 0.05) {
+                vec3 c = hit_colour(g_own_tri, g_own_uv, away);
+                tint = mix(vec3(1.0), c / max(max(c.r, c.g), max(c.b, 0.05)), metal);
+            }
+        }
+    }
     if (category) {
         w = 1.0;
     }
     vec3 R = reflect(V, N);
+    if (rough > 0.05) {
+        // A rough surface scatters: the ray leaves it a little aside, anew
+        // each frame, which the history evens out to a blur that grows with
+        // the distance to what it shows.
+        uint h = hash(uint(p.y) * 8191u + uint(p.x) + frame * 15731u);
+        float a = 6.2831853 * float(h & 0xffffu) / 65536.0;
+        float r = 0.3 * rough * rough * sqrt(float(h >> 16) / 65536.0);
+        vec3 u = normalize(cross(R, abs(R.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+        R = normalize(R + r * (cos(a) * u + sin(a) * cross(R, u)));
+    }
     // Never into the triangle it leaves.
     R = normalize(R + flat_ * max(0.01 - dot(R, flat_), 0.0));
     bool opaque = (pc.flags & 4u) != 0u;
@@ -1739,11 +1807,11 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         if (opaque && R.z > 1e-4) {
             vec2 s1 = to_pixel(R);
             if (all(greaterThanEqual(s1, vec2(0.5))) && all(lessThan(s1, vec2(pc.size) - 0.5)) && depth_at(ivec2(s1)) <= 0.0) {
-                return vec4(reflected_color(opaque_tex, s1, length(s1 - vec2(p)), k, true) * w, w);
+                return vec4(reflected_color(opaque_tex, s1, length(s1 - vec2(p)), k, true) * tint * w, w);
             }
         }
         vec4 env = sky_from(O, normalize(world_dir(flat_)), Rw);
-        return vec4(env.rgb * w * env.a, w * env.a);
+        return vec4(env.rgb * tint * w * env.a, w * env.a);
     }
     vec3 H = to_view_space(O + Rw * t);
     vec3 own = hit_colour(tri, uv, t);
@@ -1849,7 +1917,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         sure *= 1.0 - smoothstep(0.6, 1.0, t / t_max);
     }
     w = clamp(w * sure, 0.0, 1.0);
-    return vec4(c * w, w);
+    return vec4(c * tint * w, w);
 }
 
 // Which normal a pixel's ray left with: 0 the depth's, 1 the depth's evened

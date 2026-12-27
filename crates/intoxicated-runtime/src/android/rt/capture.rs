@@ -243,6 +243,8 @@ struct Module {
     grid: bool,
     /// One that reads its shadow map of the sun too.
     sun: bool,
+    /// Where its roughness comes from (`spirv::roughness_map`).
+    rough: Option<(u32, u32)>,
     /// And its picture of the sky.
     sky: bool,
 }
@@ -283,6 +285,8 @@ pub(crate) struct Pipeline {
     pub grid: bool,
     /// It reads its shadow map of the sun too.
     pub sun: bool,
+    /// Its roughness picture's binding and channel.
+    pub rough: Option<(u32, u32)>,
     /// And the engine's picture of the sky.
     pub sky: bool,
 }
@@ -344,6 +348,9 @@ struct Gpu {
     /// offset); a draw names its own by place + 1 above its blend bit.
     materials: Vec<(u64, u64, u64)>,
     textures: Vec<(u32, u64, u32)>,
+    /// The metal and roughness pictures that go with them: (the colour's
+    /// serial, view, layout, the roughness is in red and there is no metal).
+    rough_maps: Vec<(u32, u64, u32, bool)>,
     /// Every captured draw this frame: (first triangle, triangles, a key
     /// from its pipeline, index count and instances), for matching draws
     /// across frames (the trace's motion).
@@ -580,8 +587,9 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
         let emission = if !vertex && xfb { spirv::fragment_emission(words) } else { None };
         let grid = !vertex && xfb && spirv::reads_light_grid(words);
         let sun = grid && spirv::reads_sun_map(words);
+        let rough = if grid { spirv::roughness_map(words) } else { None };
         let sky = !vertex && xfb && spirv::reads_sky(words);
-        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sun, sky });
+        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sun, rough, sky });
     }
     rc
 }
@@ -631,7 +639,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, sky: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, rough: None, sky: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -662,6 +670,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
                 p.emission = m.and_then(|m| m.emission).map_or(0, spirv::Emission::packed);
                 p.grid = m.is_some_and(|m| m.grid);
                 p.sun = m.is_some_and(|m| m.sun);
+                p.rough = m.and_then(|m| m.rough);
                 p.sky = m.is_some_and(|m| m.sky);
             }
             s if s & (STAGE_TESSELLATION | STAGE_GEOMETRY) != 0 => fail(&mut p, "a tessellation or geometry stage"),
@@ -1335,6 +1344,7 @@ pub(crate) fn pass_beginning(pass: &Pass) {
         g.draws.clear();
         g.materials.clear();
         g.textures.clear();
+        g.rough_maps.clear();
         g.motion_draws.clear();
         g.frame_block = None;
         g.sky = None;
@@ -1569,6 +1579,11 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         None => texture = None,
                     }
                 }
+                let rough_map = p.as_ref().and_then(|p| p.rough).and_then(|(binding, channel)| {
+                    let c = st.cmds.get(&(cmd as usize))?;
+                    let (view, layout) = bound_view(&st, c, spirv::GRID_SET, binding).filter(|v| v.0 != 0)?;
+                    Some((view, layout, channel == 0))
+                });
                 let terrain = p.as_ref().is_some_and(|p| p.terrain);
                 let code = match texture {
                     _ if terrain => MODE_TERRAIN,
@@ -1585,6 +1600,11 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         let g = st.gpus.iter_mut().find(|g| g.device == device).expect("found above");
                         if !g.textures.iter().any(|t| t.0 == serial) && g.textures.len() < MAX_TEXTURES {
                             g.textures.push((serial, view, layout));
+                        }
+                        if !scalar && g.textures.len() + g.rough_maps.len() < MAX_TEXTURES && !g.rough_maps.iter().any(|m| m.0 == serial) {
+                            if let Some((view, layout, red)) = rough_map {
+                                g.rough_maps.push((serial, view, layout, red));
+                            }
                         }
                         let studs = if p.as_ref().is_some_and(|p| p.studs) { CODE_STUDS } else { 0 };
                         let cutout = if !scalar && p.as_ref().is_some_and(|p| p.cutout) { CODE_CUTOUT } else { 0 };
@@ -1753,6 +1773,11 @@ pub(crate) fn frame_captured(device: usize) -> Option<Captured> {
 pub(crate) fn frame_textures(device: usize) -> (Vec<[u32; 4]>, Vec<(u32, u64, u32)>) {
     let st = state();
     st.gpus.iter().find(|g| g.device == device).map_or((Vec::new(), Vec::new()), |g| (g.draws.clone(), g.textures.clone()))
+}
+
+/// This frame's metal and roughness pictures (see `Gpu::rough_maps`).
+pub(crate) fn frame_rough_maps(device: usize) -> Vec<(u32, u64, u32, bool)> {
+    state().gpus.iter().find(|g| g.device == device).map(|g| g.rough_maps.clone()).unwrap_or_default()
 }
 
 /// This frame's captured draws on `device`: (first triangle, triangles, key).
@@ -2071,6 +2096,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         draws: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
+        rough_maps: Vec::new(),
         motion_draws: Vec::new(),
         frame_block: None,
         light_grid: None,

@@ -1029,6 +1029,31 @@ pub(crate) fn reads_light_grid(words: &[u32]) -> bool {
     [GRID_LAMPS, GRID_SKY].iter().all(|&b| reads_texture(words, b, DIM_3D))
 }
 
+/// The engine's least roughness and the rest of its range: its lit shaders
+/// make `0.089 + 0.911 * r` of the roughness `r` their picture has.
+const ROUGHNESS_RANGE: f32 = 0.911;
+
+/// Where a lit fragment shader's roughness comes from: the binding in
+/// `GRID_SET` and the channel of its picture, by the product with
+/// [`ROUGHNESS_RANGE`]. Only the two bindings whose pictures lie on the
+/// surface as its colour does: 5 (metal in red, roughness in green) and 9 (a
+/// surface's own roughness, in red).
+pub(crate) fn roughness_map(words: &[u32]) -> Option<(u32, u32)> {
+    let list = instructions(words).ok()?;
+    let by_result = |id: u32| list.iter().find(|i| i.len >= 4 && matches!(i.op, OP_COMPOSITE_EXTRACT | OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_LOAD) && words[i.at + 2] == id);
+    let is_range = |id: u32| list.iter().any(|i| i.op == OP_CONSTANT && i.len >= 4 && words[i.at + 2] == id && (f32::from_bits(words[i.at + 3]) - ROUGHNESS_RANGE).abs() < 1e-5);
+    list.iter().filter(|i| i.op == OP_F_MUL && i.len >= 5).find_map(|i| {
+        let (a, b) = (words[i.at + 3], words[i.at + 4]);
+        let value = if is_range(b) { a } else if is_range(a) { b } else { return None };
+        let part = by_result(value).filter(|d| d.op == OP_COMPOSITE_EXTRACT && d.len == 5)?;
+        let sample = by_result(words[part.at + 3]).filter(|d| matches!(d.op, OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD))?;
+        let picture = by_result(words[sample.at + 3]).filter(|d| d.op == OP_LOAD)?;
+        let decorated = |what: u32| list.iter().find(|d| d.op == OP_DECORATE && d.len >= 4 && words[d.at + 1] == words[picture.at + 3] && words[d.at + 2] == what).map(|d| words[d.at + 3]);
+        let found = (decorated(DECORATION_BINDING)?, words[part.at + 4]);
+        (decorated(DECORATION_DESCRIPTOR_SET) == Some(GRID_SET) && matches!(found, (5, 1) | (9, 0))).then_some(found)
+    })
+}
+
 /// Whether a fragment shader reads the engine's picture of the whole sky, a
 /// cube map its lit shaders reflect.
 pub(crate) fn reads_sky(words: &[u32]) -> bool {
@@ -1441,6 +1466,14 @@ mod tests {
         // coordinates.
         assert_eq!(vertex_info(VS), Some(VertexInfo { colour: 1, uv: None, studs: None, tint: None, normal: true, skinned: false, terrain: false }));
         assert!(vertex_info(SKINNED).is_some_and(|v| v.skinned && v.normal));
+    }
+
+    #[test]
+    fn the_roughness_picture_is_found_by_what_the_engine_makes_of_it() {
+        const ROUGH: &[u32] = include!("test_fs_rough.spv.rs");
+        const FS: &[u32] = include!("test_fs.spv.rs");
+        assert_eq!(roughness_map(ROUGH), Some((5, 1)));
+        assert_eq!(roughness_map(FS), None);
     }
 
     #[test]

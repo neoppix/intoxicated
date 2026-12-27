@@ -262,6 +262,18 @@ impl Kept {
     }
 }
 
+/// The table from a colour texture's serial to the place of its metal and
+/// roughness picture plus one, those placed from `first` on.
+fn rough_table(maps: &[(u32, u64, u32, bool)], first: usize) -> Vec<[u32; 2]> {
+    let mut map = vec![[0u32; 2]; TEX_MAP];
+    for (i, &(serial, _, _, red)) in maps.iter().enumerate() {
+        if let Some(e) = (0..4).map(|i| (serial as usize + i) % TEX_MAP).find(|&e| map[e][0] == 0) {
+            map[e] = [serial, (first + i) as u32 + 1 | u32::from(red) << 31];
+        }
+    }
+    map
+}
+
 /// The store's image: its memory, the view of all of it, one of each level,
 /// and its side.
 #[derive(Default)]
@@ -457,6 +469,24 @@ const FLAG_SKY: u32 = 1 << 20;
 /// on|off`.
 pub const WORLD_ENV: &str = "INTOXICATED_RT_WORLD";
 const FLAG_WORLD: u32 = 1 << 25;
+/// Each surface reflects by its own metal and roughness pictures
+/// (`ssr.comp` `material_at`): on unless `INTOXICATED_RT_MATERIALS=0`; devctl
+/// `rt materials on|off`.
+pub const MATERIALS_ENV: &str = "INTOXICATED_RT_MATERIALS";
+const FLAG_MATERIALS: u32 = 1 << 19;
+static MATERIALS_ON: OnceLock<AtomicBool> = OnceLock::new();
+
+fn materials_switch() -> &'static AtomicBool {
+    MATERIALS_ON.get_or_init(|| AtomicBool::new(std::env::var(MATERIALS_ENV).map_or(true, |v| v.trim() != "0")))
+}
+
+pub(crate) fn materials_on() -> bool {
+    materials_switch().load(Relaxed)
+}
+
+pub(crate) fn set_materials(on: bool) {
+    materials_switch().store(on, Relaxed);
+}
 static WORLD_ON: OnceLock<AtomicBool> = OnceLock::new();
 
 fn world_switch() -> &'static AtomicBool {
@@ -879,6 +909,8 @@ pub(crate) struct Stats {
     pub kept: usize,
     /// The material blocks the frame's textures are scaled by.
     pub materials: usize,
+    /// The metal and roughness pictures bound.
+    pub rough_maps: usize,
     /// The engine's shadow map of the sun was bound.
     pub sun: bool,
 }
@@ -1502,7 +1534,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
     g.tris = make_buffer(&g.buffers, d, &types, TRI_BYTES * listed(), usage, false)?;
     g.slots = make_buffer(&g.buffers, d, &types, SLOT_BYTES * slots() as u64, usage, false)?;
     g.draws = make_buffer(&g.buffers, d, &types, DRAWS_BYTES, usage, false)?;
-    g.tex_map = make_buffer(&g.buffers, d, &types, 8 * TEX_MAP as u64, usage, false)?;
+    g.tex_map = make_buffer(&g.buffers, d, &types, 16 * TEX_MAP as u64, usage, false)?;
     g.env = make_buffer(&g.buffers, d, &types, ENV_BYTES, usage, false)?;
     g.gi = [
         make_buffer(&g.buffers, d, &types, g.gi_room, usage, false)?,
@@ -1651,7 +1683,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         DescriptorBufferInfo { buffer: g.tris.buffer, offset: 0, range: TRI_BYTES * listed() },
         DescriptorBufferInfo { buffer: g.slots.buffer, offset: 0, range: SLOT_BYTES * slots() as u64 },
         DescriptorBufferInfo { buffer: g.draws.buffer, offset: 0, range: DRAWS_BYTES },
-        DescriptorBufferInfo { buffer: g.tex_map.buffer, offset: 0, range: 8 * TEX_MAP as u64 },
+        DescriptorBufferInfo { buffer: g.tex_map.buffer, offset: 0, range: 16 * TEX_MAP as u64 },
         DescriptorBufferInfo { buffer: g.env.buffer, offset: 0, range: ENV_BYTES },
         DescriptorBufferInfo { buffer: g.gi[0].buffer, offset: 0, range: g.gi_room },
         DescriptorBufferInfo { buffer: g.gi[1].buffer, offset: 0, range: g.gi_room },
@@ -1924,11 +1956,19 @@ pub(crate) fn record(
     let draws: Vec<[u32; 4]> = draws.iter().take(MAX_DRAWS).map(|d| [d[0], d[1], d[3], d[2]]).collect();
     let serials: Vec<u32> = textures.iter().map(|t| t.0).collect();
     let copies = g.kept.frame(&serials);
-    let map = g.kept.table(&serials);
+    let mut map = g.kept.table(&serials);
+    // The metal and roughness pictures after the colours', in a second table
+    // from the colour's serial (bit 31: roughness in red, no metal).
+    let mut rough_maps = capture::frame_rough_maps(device);
+    rough_maps.truncate((TEXTURES as usize).saturating_sub(textures.len()));
+    map.extend(rough_table(&rough_maps, textures.len()));
+    st.stats.rough_maps = rough_maps.len();
     st.stats.kept = g.kept.layers.len();
     let mut infos: Vec<DescriptorImageInfo> = textures
         .iter()
-        .map(|&(_, view, layout)| DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 })
+        .map(|&(_, view, layout)| (view, layout))
+        .chain(rough_maps.iter().map(|&(_, view, layout, _)| (view, layout)))
+        .map(|(view, layout)| DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 })
         .collect();
     infos.resize_with(TEXTURES as usize, || DescriptorImageInfo { sampler: g.sampler, view: g.dummies[0].2, layout: LAYOUT_SHADER_READ_ONLY });
     let write = WriteDescriptorSet {
@@ -2024,7 +2064,7 @@ pub(crate) fn record(
     if !matched.is_empty() {
         (f.cmd_update_buffer)(cmd, g.motion_draws.buffer, 0, 16 * matched.len() as u64, matched.as_ptr().cast());
     }
-    (f.cmd_update_buffer)(cmd, g.tex_map.buffer, 0, 8 * TEX_MAP as u64, map.as_ptr().cast());
+    (f.cmd_update_buffer)(cmd, g.tex_map.buffer, 0, 16 * TEX_MAP as u64, map.as_ptr().cast());
     if !dummy_was_ready {
         // Our images, never written, in the layout their descriptors name.
         let b = g.dummies.map(|(image, _, _)| super::super::frame_capture::ImageMemoryBarrier {
@@ -2146,6 +2186,9 @@ pub(crate) fn record(
         tp.flags |= FLAG_SKY;
     }
     tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
+    if materials_on() {
+        tp.flags |= FLAG_MATERIALS;
+    }
     if world_switch().load(Relaxed) {
         tp.flags |= FLAG_WORLD;
     }
@@ -2420,11 +2463,12 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shadows={} sun_map={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shadows={} sun_map={} surface_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         if shadows_on() { "on" } else { "off" },
         if s.sun { "bound" } else { "none" },
+        s.rough_maps,
         SHADES[shade().load(Relaxed)],
         if s.light { "bound" } else { "none" },
         if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
@@ -2483,6 +2527,13 @@ pub(crate) fn device_destroying(device: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_surface_s_roughness_picture_is_found_by_its_colour() {
+        // 5 and 1029 want the same place.
+        let map = rough_table(&[(5, 1, 1, false), (1029, 2, 1, true)], 10);
+        assert_eq!((map.len(), map[5], map[6]), (TEX_MAP, [5, 11], [1029, 12 | 1 << 31]));
+    }
 
     #[test]
     fn a_texture_no_longer_bound_is_taken_from_the_store() {
