@@ -1069,7 +1069,11 @@ pub(crate) fn wheel(x: f32, y: f32, detents: f32, window: (i32, i32)) -> bool {
         return false;
     }
     let (x, y) = on_picture(x, y, window);
-    panel_open() && lock(&MENU).wheel(x, y, detents)
+    turn_wheel(x, y, detents)
+}
+
+fn turn_wheel(x: f32, y: f32, detents: f32) -> bool {
+    (panel_open() && lock(&MENU).wheel(x, y, detents)) || (build::on() && build::wheel(x, y, detents, super::frame_capture::extent()))
 }
 
 /// Whether the pointer is over the panel, which hides the game's own cursor.
@@ -1121,7 +1125,7 @@ pub fn control(args: &[&str]) -> Result<String, String> {
         (Some("press"), Some(&[x, y])) if is_open() => drop(press(1, true, x, y)),
         (Some("release"), Some([])) => drop(press(1, false, 0.0, 0.0)),
         (Some("compare"), Some([])) => compare::start(),
-        (Some("wheel"), Some(&[x, y, n])) => drop(lock(&MENU).wheel(x, y, n)),
+        (Some("wheel"), Some(&[x, y, n])) => drop(turn_wheel(x, y, n)),
         _ => return Err(USAGE.into()),
     }
     tick();

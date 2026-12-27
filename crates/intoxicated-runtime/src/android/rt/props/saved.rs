@@ -26,7 +26,7 @@ struct Kept {
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
 fn entry(o: &Object) -> Value {
-    json!({ "model": o.from, "at": o.at, "size": o.size, "turn": o.turn, "colour": o.colour, "metal": o.metal, "rough": o.rough })
+    json!({ "model": o.from, "at": o.at, "size": o.size, "turn": o.turn, "colour": o.colour, "metal": o.metal, "rough": o.rough, "name": o.name, "hidden": o.hidden })
 }
 
 fn number(v: &Value, least: f32, most: f32) -> Option<f32> {
@@ -42,7 +42,7 @@ fn three(v: &Value, least: f32, most: f32) -> Option<[f32; 3]> {
 fn object(v: &Value) -> Option<Object> {
     let from = v["model"].as_str()?;
     Some(Object {
-        name: from.rsplit('/').next().unwrap_or(from).to_string(),
+        name: v["name"].as_str().map(edit::tidy_name).filter(|n| !n.is_empty()).unwrap_or_else(|| edit::first_name(from)),
         model: Arc::new(model(from).map_err(|e| println!("[android] build tools: {e}")).ok()?),
         from: from.to_string(),
         at: three(&v["at"], -1.0e6, 1.0e6)?,
@@ -51,6 +51,7 @@ fn object(v: &Value) -> Option<Object> {
         colour: three(&v["colour"], 0.0, 1.0)?,
         metal: number(&v["metal"], 0.0, 1.0)?,
         rough: number(&v["rough"], 0.0, 1.0)?,
+        hidden: v["hidden"].as_bool().unwrap_or(false),
     })
 }
 

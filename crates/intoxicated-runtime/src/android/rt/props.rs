@@ -257,7 +257,7 @@ pub(crate) fn fit(model: &mut [Triangle]) {
 
 /// The most triangles and objects a scene may have in all.
 pub(crate) const MOST_IN_ALL: usize = 20_000;
-const MOST_OBJECTS: usize = 64;
+pub(crate) const MOST_OBJECTS: usize = 64;
 /// The header, the handles and a sphere for each object (`ssr.comp` `Props`).
 pub(crate) const BOUNDS_BYTES: u64 = 16 * (9 + MOST_OBJECTS as u64);
 
@@ -274,6 +274,7 @@ struct Object {
     colour: [f32; 3],
     metal: f32,
     rough: f32,
+    hidden: bool,
 }
 
 struct Scene {
@@ -307,7 +308,7 @@ pub(crate) fn frame(room: usize) -> Option<Own> {
         return None;
     }
     let s = scene();
-    let all: usize = s.objects.iter().map(|o| o.model.len()).sum();
+    let all: usize = s.objects.iter().filter(|o| !o.hidden).map(|o| o.model.len()).sum();
     (all > 0 && all <= room).then_some(Own { triangles: all, version: s.version })
 }
 
@@ -336,7 +337,7 @@ fn placed(o: &Object, v: &Vertex) -> ([f32; 3], [f32; 3]) {
 pub(crate) fn vertices() -> Vec<f32> {
     let s = scene();
     let mut out = Vec::new();
-    for o in &s.objects {
+    for o in s.objects.iter().filter(|o| !o.hidden) {
         for v in o.model.iter().flatten() {
             let (p, n) = placed(o, v);
             out.extend([0.0; 4]);
@@ -355,9 +356,9 @@ pub(crate) fn vertices() -> Vec<f32> {
 pub(crate) fn bounds(first: u32, camera: Option<edit::Camera>) -> Vec<[u32; 4]> {
     let s = scene();
     let (what, handles) = edit::handles(&s, camera);
-    let mut out = vec![[first, s.objects.len() as u32, what, 0]];
+    let mut out = vec![[first, s.objects.iter().filter(|o| !o.hidden).count() as u32, what, 0]];
     out.extend(handles.map(|h| h.map(f32::to_bits)));
-    for o in &s.objects {
+    for o in s.objects.iter().filter(|o| !o.hidden) {
         let r = 0.5 * dot(o.size, o.size).sqrt();
         out.push([o.at[0], o.at[1], o.at[2], r].map(f32::to_bits));
     }
@@ -421,8 +422,8 @@ pub(crate) fn control(args: &[&str], camera: Option<edit::Camera>) -> Result<Str
             }
             // A file by its whole path: the next start may be from elsewhere.
             let from = std::fs::canonicalize(what).ok().and_then(|p| p.to_str().map(String::from)).filter(|_| what.contains('.')).unwrap_or_else(|| what.to_string());
-            let name = what.rsplit('/').next().unwrap_or(what).to_string();
-            s.objects.push(Object { name, from, model: Arc::new(m), at, size: [4.0; 3], turn: [0.0; 3], colour: [0.8; 3], metal: 0.0, rough: 0.4 });
+            let name = edit::first_name(what);
+            s.objects.push(Object { name, from, model: Arc::new(m), at, size: [4.0; 3], turn: [0.0; 3], colour: [0.8; 3], metal: 0.0, rough: 0.4, hidden: false });
         }
         ["remove", n] => {
             let mut s = scene();

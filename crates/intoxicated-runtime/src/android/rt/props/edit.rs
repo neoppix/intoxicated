@@ -213,7 +213,7 @@ fn grip(o: &Object, tool: Tool, handle: usize, cam: &Camera, d: [f32; 3]) -> Opt
 /// The nearest object the ray meets.
 fn pick(objects: &[Object], from: [f32; 3], d: [f32; 3]) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
-    for (i, o) in objects.iter().enumerate() {
+    for (i, o) in objects.iter().enumerate().filter(|(_, o)| !o.hidden) {
         let (m, r2) = (sub(o.at, from), 0.25 * dot(o.size, o.size));
         if dot(m, m) - dot(m, d) * dot(m, d) > r2 {
             continue;
@@ -365,6 +365,76 @@ pub(crate) fn paint(colour: [f32; 3], metal: f32, rough: f32, first: bool) {
     }
 }
 
+/// One object in the list.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Row {
+    pub name: String,
+    pub colour: [f32; 3],
+    pub hidden: bool,
+    pub selected: bool,
+}
+
+/// The list, and the triangles of all.
+pub(crate) fn rows() -> (Vec<Row>, usize) {
+    let s = scene();
+    let row = |(i, o): (usize, &Object)| Row { name: o.name.clone(), colour: o.colour, hidden: o.hidden, selected: s.edit.selected == Some(i) };
+    (s.objects.iter().enumerate().map(row).collect(), s.objects.iter().map(|o| o.model.len()).sum())
+}
+
+/// A shape's or a file's name for the list.
+pub(super) fn first_name(what: &str) -> String {
+    let mut n = tidy_name(what.rsplit('/').next().unwrap_or(what));
+    if let Some(first) = n.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    n
+}
+
+pub(super) fn tidy_name(name: &str) -> String {
+    name.trim().chars().filter(|c| !c.is_control()).take(32).collect()
+}
+
+/// Selects object `i`, as a click on it does.
+pub(crate) fn choose(i: usize) {
+    let mut s = scene();
+    if i < s.objects.len() {
+        (s.edit.selected, s.edit.drag, s.edit.hover) = (Some(i), None, None);
+    }
+}
+
+/// One change of object `i` that can be undone.
+fn change(i: Option<usize>, how: impl FnOnce(&mut Object)) {
+    let mut s = scene();
+    let Some(i) = i.or(s.edit.selected).filter(|&i| i < s.objects.len()) else { return };
+    let before = s.objects.clone();
+    s.keep(before);
+    how(&mut s.objects[i]);
+    s.changed();
+}
+
+pub(crate) fn hide(i: usize) {
+    change(Some(i), |o| o.hidden = !o.hidden);
+}
+
+pub(crate) fn rename(name: &str) {
+    let name = tidy_name(name);
+    if !name.is_empty() && look().is_some_and(|l| l.name != name) {
+        change(None, |o| o.name = name);
+    }
+}
+
+/// The selected object's position (0), size (1) or turn (2) along axis `k`.
+pub(crate) fn set_number(what: usize, k: usize, v: f32) {
+    if !v.is_finite() || k > 2 {
+        return;
+    }
+    change(None, |o| match what {
+        0 => o.at[k] = v.clamp(-1.0e6, 1.0e6),
+        1 => o.size[k] = v.clamp(SMALLEST, 2048.0),
+        _ => o.turn[k] = v % 360.0,
+    });
+}
+
 pub(crate) fn set_on(on: bool) {
     let mut s = scene();
     s.edit.on = on;
@@ -409,6 +479,7 @@ pub(crate) fn copy() -> Result<(), String> {
     let before = s.objects.clone();
     s.keep(before);
     o.at[0] += o.size[0].max(1.0);
+    o.hidden = false;
     s.objects.push(o);
     s.edit.selected = Some(s.objects.len() - 1);
     s.changed();
@@ -433,7 +504,7 @@ pub(crate) fn motion(p: [f32; 2], size: [f32; 2], camera: Option<Camera>) -> boo
         s.drag_to(&cam, cam.ray(p, size));
         return true;
     }
-    let hover = s.edit.selected.filter(|_| s.edit.tool != Tool::Select).and_then(|i| handle_at(&s.objects[i], s.edit.tool, &cam, p, size));
+    let hover = s.edit.selected.filter(|&i| s.edit.tool != Tool::Select && !s.objects[i].hidden).and_then(|i| handle_at(&s.objects[i], s.edit.tool, &cam, p, size));
     s.edit.hover = hover;
     hover.is_some()
 }
@@ -443,7 +514,7 @@ pub(crate) fn press(p: [f32; 2], size: [f32; 2], camera: Option<Camera>) {
     let Some(cam) = camera else { return };
     let mut s = scene();
     let (tool, d) = (s.edit.tool, cam.ray(p, size));
-    if let Some(i) = s.edit.selected.filter(|_| tool != Tool::Select) {
+    if let Some(i) = s.edit.selected.filter(|&i| tool != Tool::Select && !s.objects[i].hidden) {
         if let Some(handle) = handle_at(&s.objects[i], tool, &cam, p, size) {
             let start = s.objects[i].clone();
             if let Some(from) = grip(&start, tool, handle, &cam, d) {
@@ -475,7 +546,7 @@ pub(crate) fn release() {
 pub(super) fn handles(s: &Scene, camera: Option<Camera>) -> (u32, [[f32; 4]; 8]) {
     let mut out = [[0.0; 4]; 8];
     let e = &s.edit;
-    let (Some(o), Some(cam)) = (e.selected.filter(|_| e.on).map(|i| &s.objects[i]), camera) else { return (0, out) };
+    let (Some(o), Some(cam)) = (e.selected.filter(|_| e.on).map(|i| &s.objects[i]).filter(|o| !o.hidden), camera) else { return (0, out) };
     let h = handles_of(o, e.tool, &cam);
     let own = axes(o);
     out[0] = [o.at[0], o.at[1], o.at[2], h.long];
@@ -498,7 +569,7 @@ mod tests {
     }
 
     fn object() -> Object {
-        Object { name: "block".into(), from: "block".into(), model: Arc::new(block()), at: [0.0; 3], size: [2.0; 3], turn: [0.0; 3], colour: [1.0; 3], metal: 0.0, rough: 0.5 }
+        Object { name: "block".into(), from: "block".into(), model: Arc::new(block()), at: [0.0; 3], size: [2.0; 3], turn: [0.0; 3], colour: [1.0; 3], metal: 0.0, rough: 0.5, hidden: false }
     }
 
     fn with(tool: Tool) -> Scene {

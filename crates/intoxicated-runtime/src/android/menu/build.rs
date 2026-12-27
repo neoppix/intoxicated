@@ -8,6 +8,10 @@ use super::*;
 use crate::android::rt::props::edit::{self, Look, Shown, Tool};
 use crate::android::rt::trace::camera;
 
+#[path = "objects.rs"]
+mod objects;
+use objects::{Field, Over, Typed, What};
+
 const CELL: f32 = 56.0;
 const TALL: f32 = 52.0;
 const GAP: f32 = 9.0;
@@ -56,7 +60,15 @@ struct Bar {
     /// The panel's slider being dragged, by its place in [`SLIDERS`].
     slides: Option<usize>,
     over: Option<Part>,
-    painted: Option<(Look, Option<Part>, (u32, u32))>,
+    painted: Option<(Look, Option<Part>, (u32, u32), Option<Field>)>,
+    /// What is being typed.
+    field: Option<Field>,
+    /// The list: the row it starts at, what the pointer is over, which row
+    /// was selected when it last scrolled there.
+    from: usize,
+    row: Option<Over>,
+    chosen: Option<usize>,
+    listed: Option<objects::Painted>,
     /// Keys that went down as ours, until they are let go.
     keys: Vec<u64>,
     drawn: Option<(Shown, Option<Do>, (u32, u32))>,
@@ -64,10 +76,11 @@ struct Bar {
 }
 
 static BAR_STATE: Mutex<Bar> =
-    Mutex::new(Bar { hover: None, inside: false, down: false, hidden: false, slides: None, over: None, painted: None, keys: Vec::new(), drawn: None, fonts: None });
+    Mutex::new(Bar { hover: None, inside: false, down: false, hidden: false, slides: None, over: None, painted: None, field: None, from: 0, row: None, chosen: None, listed: None, keys: Vec::new(), drawn: None, fonts: None });
 static ON: AtomicBool = AtomicBool::new(false);
 static BAR_FRAME: Mutex<Option<Arc<Frame>>> = Mutex::new(None);
 static PANEL_FRAME: Mutex<Option<Arc<Frame>>> = Mutex::new(None);
+static LIST_FRAME: Mutex<Option<Arc<Frame>>> = Mutex::new(None);
 
 pub(super) fn on() -> bool {
     ON.load(Relaxed)
@@ -87,11 +100,11 @@ pub(super) fn frames() -> Vec<Arc<Frame>> {
     if !on() {
         return Vec::new();
     }
-    [&BAR_FRAME, &PANEL_FRAME].into_iter().filter_map(|f| lock(f).clone()).collect()
+    [&BAR_FRAME, &PANEL_FRAME, &LIST_FRAME].into_iter().filter_map(|f| lock(f).clone()).collect()
 }
 
 fn no_frames() {
-    (*lock(&BAR_FRAME), *lock(&PANEL_FRAME)) = (None, None);
+    (*lock(&BAR_FRAME), *lock(&PANEL_FRAME), *lock(&LIST_FRAME)) = (None, None, None);
 }
 
 pub(super) fn set_on(v: bool) {
@@ -100,6 +113,7 @@ pub(super) fn set_on(v: bool) {
     let mut b = lock(&BAR_STATE);
     (b.hover, b.inside, b.down, b.hidden, b.drawn) = (None, false, false, false, None);
     (b.slides, b.over, b.painted) = (None, None, None);
+    (b.field, b.row, b.listed, b.from) = (None, None, None, 0);
     no_frames();
 }
 
@@ -163,7 +177,8 @@ pub(super) fn motion(x: f32, y: f32, screen: (u32, u32), game_holds: bool) -> bo
     }
     let over = if b.hidden || b.down || edit::look().is_none() { None } else { part_at(x, y, screen) };
     b.over = over;
-    if over.is_some() {
+    b.row = if b.hidden || b.down { None } else { objects::over(x, y, screen, b.from, edit::shown().objects) };
+    if over.is_some() || b.row.is_some() {
         (b.inside, b.hover) = (true, None);
         return true;
     }
@@ -178,8 +193,9 @@ pub(super) fn button(button: u32, down: bool, x: f32, y: f32, screen: (u32, u32)
     let mut b = lock(&BAR_STATE);
     let (inside, act) = if b.hidden { (false, None) } else { at(x, y, screen) };
     let part = if b.hidden || edit::look().is_none() { None } else { part_at(x, y, screen) };
+    let row = if b.hidden { None } else { objects::over(x, y, screen, b.from, edit::shown().objects) };
     if button != 1 {
-        return down && (inside || part.is_some());
+        return down && (inside || part.is_some() || row.is_some());
     }
     if !down {
         let ours = std::mem::take(&mut b.down);
@@ -189,10 +205,31 @@ pub(super) fn button(button: u32, down: bool, x: f32, y: f32, screen: (u32, u32)
         return ours;
     }
     b.down = true;
+    let typed = b.field.take();
     if let Some(Part::Slider(i)) = part {
         b.slides = Some(i);
     }
     drop(b);
+    // A click elsewhere ends the typing, as Enter does.
+    if let Some(f) = typed {
+        finish(&f);
+    }
+    match row {
+        Some(Over::Row(i)) => edit::choose(i),
+        Some(Over::Eye(i)) => edit::hide(i),
+        _ => {}
+    }
+    if row.is_some() {
+        return true;
+    }
+    if let Some(what) = part.and_then(|p| match p {
+        Part::Name => Some(What::Name),
+        Part::Number(i, k) => Some(What::Number(i, k)),
+        _ => None,
+    }) {
+        begin(what);
+        return true;
+    }
     if let Some(part) = part {
         let share = on_panel(x, y, screen).0;
         press_part(part, share);
@@ -206,13 +243,55 @@ pub(super) fn button(button: u32, down: bool, x: f32, y: f32, screen: (u32, u32)
     true
 }
 
+/// The wheel over the list.
+pub(super) fn wheel(x: f32, y: f32, detents: f32, screen: (u32, u32)) -> bool {
+    let mut b = lock(&BAR_STATE);
+    let rows = edit::shown().objects;
+    if b.hidden || objects::over(x, y, screen, b.from, rows).is_none() {
+        return false;
+    }
+    let to = objects::first(b.from, rows) as f32 - detents;
+    b.from = objects::first(to.max(0.0).round() as usize, rows);
+    true
+}
+
+fn plain(v: f32) -> String {
+    format!("{:.2}", if v.abs() < 0.005 { 0.0 } else { v })
+}
+
+/// Starts typing a name or a number of the selected object.
+fn begin(what: What) {
+    let field = edit::look().map(|l| {
+        let text = match what {
+            What::Name => l.name.clone(),
+            What::Number(i, k) => plain([l.at, l.size, l.turn][i][k]),
+        };
+        Field::new(what, text)
+    });
+    lock(&BAR_STATE).field = field;
+}
+
+/// Takes over what was typed; what is no number changes nothing.
+fn finish(f: &Field) {
+    match f.what {
+        What::Name => edit::rename(&f.text),
+        What::Number(i, k) => {
+            // As it was shown: the exact number stays.
+            let same = edit::look().is_some_and(|l| plain([l.at, l.size, l.turn][i][k]) == f.text);
+            if let Some(v) = objects::number(&f.text).filter(|_| !same) {
+                edit::set_number(i, k, v);
+            }
+        }
+    }
+}
+
 pub(super) fn inside() -> bool {
     on() && lock(&BAR_STATE).inside
 }
 
 pub(super) fn let_go() {
     let mut b = lock(&BAR_STATE);
-    (b.down, b.slides) = (false, None);
+    (b.down, b.slides, b.field) = (false, None, None);
     b.keys.clear();
     drop(b);
     edit::release();
@@ -244,6 +323,30 @@ pub(super) fn key(down: bool, keysym: u64, state: u32, typing: bool) -> bool {
     }
     if typing {
         return false;
+    }
+    let mut field = b.field.take();
+    if let Some(f) = &mut field {
+        let typed = f.key(keysym, state & 4 != 0);
+        if typed == Typed::Pass {
+            b.field = field;
+            return false;
+        }
+        if !b.keys.contains(&keysym) {
+            b.keys.push(keysym);
+        }
+        if typed == Typed::Going {
+            b.field = field;
+            return true;
+        }
+        drop(b);
+        if typed != Typed::Dropped {
+            finish(f);
+        }
+        if let (Typed::Next, What::Number(i, k)) = (typed, f.what) {
+            let n = (3 * i + k + 1) % 9;
+            begin(What::Number(n / 3, n % 3));
+        }
+        return true;
     }
     let again = b.keys.contains(&keysym);
     let does = key_does(keysym, state & 4 != 0);
@@ -390,6 +493,8 @@ pub(super) enum Part {
     Material(usize),
     Colour(usize),
     Slider(usize),
+    Name,
+    Number(usize, usize),
     /// The panel itself: the click is not the world's.
     Back,
 }
@@ -403,6 +508,8 @@ fn parts() -> Vec<(Rect, Part)> {
     let w = (inner - 7.0 * 3.0) / 8.0;
     out.extend((0..16).map(|i| (Rect::new(INSET + (i % 8) as f32 * (w + 3.0), 72.0 + (i / 8) as f32 * (w + 3.0), w, w), Part::Colour(i))));
     out.extend((0..5).map(|i| (Rect::new(INSET, 134.0 + i as f32 * (ROW_ + 1.0) + if i > 2 { 8.0 } else { 0.0 }, inner, ROW_), Part::Slider(i))));
+    out.push((Rect::new(4.0, 4.0, 140.0, 20.0), Part::Name));
+    out.extend((0..9).map(|n| (Rect::new(WIDE - 7.0 - (3 - n % 3) as f32 * 52.0, 282.0 + 24.0 * (n / 3) as f32, 50.0, 20.0), Part::Number(n / 3, n % 3))));
     out
 }
 
@@ -444,24 +551,54 @@ fn press_part(p: Part, share: f32) {
         Part::Material(i) => edit::paint(l.colour, MATERIALS[i].1, MATERIALS[i].2, true),
         Part::Colour(i) => edit::paint(rgb(COLOURS[i]), l.metal, l.rough, true),
         Part::Slider(i) => slide(i, share, true),
-        Part::Back => {}
+        Part::Name | Part::Number(..) | Part::Back => {}
     }
 }
 
-fn draw_panel(c: &mut Canvas, l: &Look, over: Option<Part>) {
+/// A text that can be clicked and typed into: marked text, or a caret.
+fn typing(c: &mut Canvas, r: Rect, field: &Field, size: f32, weight: Weight, left: bool) {
+    c.fill(r, TEXT);
+    c.fill(Rect::new(r.x + 1.0, r.y + 1.0, r.w - 2.0, r.h - 2.0), BACK);
+    let w = c.width(&field.text, size, weight);
+    let x = if left { r.x + 6.0 } else { r.x + r.w - 3.0 - w };
+    if field.all && w > 0.0 {
+        c.fill(Rect::new(x - 1.0, r.y + 3.0, w + 2.0, r.h - 6.0), FILL_HOVER);
+    }
+    c.text(x, r.y + r.h * 0.5, size, weight, TEXT, &field.text);
+    if !field.all {
+        c.fill(Rect::new(x + w, r.y + 4.0, 1.0, r.h - 8.0), TEXT);
+    }
+}
+
+fn draw_panel(c: &mut Canvas, l: &Look, over: Option<Part>, field: Option<&Field>) {
     c.fill(Rect::new(0.0, 0.0, WIDE, HIGH), BACK);
     c.fill(Rect::new(0.0, 0.0, WIDE, 28.0), RAISED);
-    let mut name: String = l.name.chars().take(20).collect();
-    if let Some(first) = name.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
-    c.text(INSET, 14.0, 13.0, Weight::Bold, TEXT, &name);
     c.text_right(WIDE - INSET, 14.0, 11.0, Weight::Medium, DIM, &format!("{} triangles", l.triangles));
     let values = [l.colour[0], l.colour[1], l.colour[2], l.metal, l.rough];
     for (r, p) in parts() {
         let lit = over == Some(p);
         match p {
             Part::Back => {}
+            Part::Name => match field.filter(|f| f.what == What::Name) {
+                Some(f) => typing(c, r, f, 13.0, Weight::Bold, true),
+                None => {
+                    if lit {
+                        c.fill(r, HOVER);
+                    }
+                    let mut name = l.name.clone();
+                    while c.width(&name, 13.0, Weight::Bold) > r.w - 10.0 && name.pop().is_some() {}
+                    c.text(INSET, 14.0, 13.0, Weight::Bold, TEXT, &name);
+                }
+            },
+            Part::Number(i, k) => match field.filter(|f| f.what == What::Number(i, k)) {
+                Some(f) => typing(c, r, f, 12.0, Weight::Medium, false),
+                None => {
+                    if lit {
+                        c.fill(r, HOVER);
+                    }
+                    c.text_right(r.x + r.w - 3.0, r.y + 10.0, 12.0, Weight::Medium, TEXT, &plain([l.at, l.size, l.turn][i][k]));
+                }
+            },
             Part::Material(i) => {
                 let (word, metal, rough) = MATERIALS[i];
                 let chosen = (l.metal, l.rough) == (metal, rough);
@@ -486,13 +623,8 @@ fn draw_panel(c: &mut Canvas, l: &Look, over: Option<Part>) {
             }
         }
     }
-    let plain = |v: f32| format!("{:.2}", if v.abs() < 0.005 { 0.0 } else { v });
-    for (i, (word, v)) in [("Position", l.at), ("Size", l.size), ("Turn", l.turn)].into_iter().enumerate() {
-        let mid = 292.0 + 24.0 * i as f32;
-        c.text(INSET, mid, 12.0, Weight::Medium, DIM, word);
-        for k in 0..3 {
-            c.text_right(WIDE - INSET - (2 - k) as f32 * 52.0, mid, 12.0, Weight::Medium, TEXT, &plain(v[k]));
-        }
+    for (i, word) in ["Position", "Size", "Turn"].into_iter().enumerate() {
+        c.text(INSET, 292.0 + 24.0 * i as f32, 12.0, Weight::Medium, DIM, word);
     }
     c.fill(Rect::new(INSET, 276.0, WIDE - 2.0 * INSET, 1.0), LINE);
     for r in [Rect::new(0.0, 0.0, WIDE, 1.0), Rect::new(0.0, HIGH - 1.0, WIDE, 1.0), Rect::new(0.0, 0.0, 1.0, HIGH), Rect::new(WIDE - 1.0, 0.0, 1.0, HIGH)] {
@@ -511,15 +643,26 @@ pub(super) fn tick(screen: (u32, u32)) {
     if b.fonts.is_none() {
         b.fonts = Fonts::load().ok();
     }
-    let look = edit::look().map(|l| (l, b.slides.map(Part::Slider).or(b.over), screen));
+    let look = edit::look().map(|l| (l, b.slides.map(Part::Slider).or(b.over), screen, b.field.clone()));
     if b.painted != look {
-        *lock(&PANEL_FRAME) = look.as_ref().map(|(l, over, _)| {
+        *lock(&PANEL_FRAME) = look.as_ref().map(|(l, over, _, field)| {
             let mut c = Canvas::new(WIDE, HIGH, scale(screen), b.fonts.as_mut());
-            draw_panel(&mut c, l, *over);
+            draw_panel(&mut c, l, *over, field.as_ref());
             let ((x, y), w, h) = (panel_corner(screen), c.w as u32, c.h as u32);
             Arc::new(Frame { version: next_version(), x: x as u32, y: y as u32, w, h, pixels: c.pixels })
         });
         b.painted = look;
+    }
+    let (rows, triangles) = edit::rows();
+    let chosen = rows.iter().position(|r| r.selected);
+    if b.chosen != chosen {
+        b.chosen = chosen;
+        b.from = chosen.map_or(b.from, |i| objects::to_show(i, b.from));
+    }
+    let list = Some((rows, triangles, b.from, b.row, screen));
+    if b.listed != list {
+        *lock(&LIST_FRAME) = list.as_ref().and_then(|p| objects::paint(p, b.fonts.as_mut()));
+        b.listed = list;
     }
     let now = (edit::shown(), b.hover, screen);
     if b.drawn == Some(now) {
@@ -540,6 +683,7 @@ pub(super) fn list(screen: (u32, u32)) -> String {
     let panel = edit::look().map_or(String::new(), |_| {
         parts().iter().map(|(r, p)| format!("{p:?}@{:.0},{:.0} ", px + (r.x + r.w * 0.5) * s, py + (r.y + r.h * 0.5) * s)).collect()
     });
+    let panel = panel + &objects::places(screen, lock(&BAR_STATE).from, edit::shown().objects);
     let (x, y) = corner(screen);
     panel + &cells().filter_map(|(r, b)| b.map(|b| format!("{}@{:.0},{:.0}", b.1, x + (r.x + r.w * 0.5) * s, y + TALL * 0.5 * s))).collect::<Vec<_>>().join(" ")
 }
@@ -574,7 +718,7 @@ mod tests {
     fn the_panel_is_on_the_picture_and_its_parts_do_not_overlap() {
         let all = parts();
         for (i, (a, _)) in all.iter().enumerate().skip(1) {
-            assert!(a.x >= INSET - 0.1 && a.x + a.w <= WIDE - INSET + 0.1 && a.y + a.h < 276.0);
+            assert!(a.x >= 3.9 && a.x + a.w <= WIDE - 3.9 && a.y + a.h < HIGH);
             assert!(all[i + 1..].iter().all(|(b, _)| a.and(b).w < 0.01 || a.and(b).h < 0.01));
         }
         for screen in [(1280, 720), (3440, 1440), (640, 480)] {

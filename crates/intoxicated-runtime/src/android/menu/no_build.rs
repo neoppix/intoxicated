@@ -20,6 +20,9 @@ pub(super) fn motion(_: f32, _: f32, _: (u32, u32), _: bool) -> bool {
 pub(super) fn button(_: u32, _: bool, _: f32, _: f32, _: (u32, u32)) -> bool {
     false
 }
+pub(super) fn wheel(_: f32, _: f32, _: f32, _: (u32, u32)) -> bool {
+    false
+}
 pub(super) fn inside() -> bool {
     false
 }
