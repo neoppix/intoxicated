@@ -697,6 +697,18 @@ character's own head in first person) does not hide it. devctl `rt view category
 moves, dark blue nothing), and `rt kind neon|terrain on|off` leaves a kind
 out, for bisecting.
 
+Each surface reflects by its own material: the metal and roughness pictures
+the engine draws it with are read for the traced reflections too. A rough
+wall, a rug or raw wood hardly reflects and scatters what it does, a screen or
+glass stays clear, metal reflects from every angle in its own colour. On by
+default with ray tracing (`INTOXICATED_RT_MATERIALS=0`, devctl `rt materials
+on|off` or the menu turn it off); `surface_maps` in `rt stats` counts the
+pictures bound. In a furnished room at 1280x720 it made no difference to the
+time that stood out from the noise (reflection rays 15.9 ms with it, 17.3
+without, on a GPU not at full clocks). Not covered: surfaces without such a
+picture (smooth plastic), which reflect as before, and those the engine
+textures from three sides. At very strong reflections the scatter shows grain.
+
 The sun's shadows are traced too, in place of the engine's shadow map: one ray
 a block towards a point of the sun, kept over 12 frames, so a shadow is sharp
 where it touches what casts it and softer farther away. On by default with ray

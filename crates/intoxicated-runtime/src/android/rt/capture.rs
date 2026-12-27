@@ -1601,7 +1601,7 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         if !g.textures.iter().any(|t| t.0 == serial) && g.textures.len() < MAX_TEXTURES {
                             g.textures.push((serial, view, layout));
                         }
-                        if !scalar && g.textures.len() + g.rough_maps.len() < MAX_TEXTURES && !g.rough_maps.iter().any(|m| m.0 == serial) {
+                        if g.textures.len() + g.rough_maps.len() < MAX_TEXTURES && !g.rough_maps.iter().any(|m| m.0 == serial) {
                             if let Some((view, layout, red)) = rough_map {
                                 g.rough_maps.push((serial, view, layout, red));
                             }

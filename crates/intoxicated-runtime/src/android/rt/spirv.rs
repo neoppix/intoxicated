@@ -1032,6 +1032,8 @@ pub(crate) fn reads_light_grid(words: &[u32]) -> bool {
 /// The engine's least roughness and the rest of its range: its lit shaders
 /// make `0.089 + 0.911 * r` of the roughness `r` their picture has.
 const ROUGHNESS_RANGE: f32 = 0.911;
+/// `mix` in GLSL.std.450.
+const GLSL_FMIX: u32 = 46;
 
 /// Where a lit fragment shader's roughness comes from: the binding in
 /// `GRID_SET` and the channel of its picture, by the product with
@@ -1040,13 +1042,17 @@ const ROUGHNESS_RANGE: f32 = 0.911;
 /// surface's own roughness, in red).
 pub(crate) fn roughness_map(words: &[u32]) -> Option<(u32, u32)> {
     let list = instructions(words).ok()?;
-    let by_result = |id: u32| list.iter().find(|i| i.len >= 4 && matches!(i.op, OP_COMPOSITE_EXTRACT | OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_LOAD) && words[i.at + 2] == id);
+    let by_result = |id: u32| list.iter().find(|i| i.len >= 4 && matches!(i.op, OP_COMPOSITE_EXTRACT | OP_EXT_INST | OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD | OP_LOAD) && words[i.at + 2] == id);
     let is_range = |id: u32| list.iter().any(|i| i.op == OP_CONSTANT && i.len >= 4 && words[i.at + 2] == id && (f32::from_bits(words[i.at + 3]) - ROUGHNESS_RANGE).abs() < 1e-5);
     list.iter().filter(|i| i.op == OP_F_MUL && i.len >= 5).find_map(|i| {
         let (a, b) = (words[i.at + 3], words[i.at + 4]);
         let value = if is_range(b) { a } else if is_range(a) { b } else { return None };
         let part = by_result(value).filter(|d| d.op == OP_COMPOSITE_EXTRACT && d.len == 5)?;
-        let sample = by_result(words[part.at + 3]).filter(|d| matches!(d.op, OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD))?;
+        // A blend of two samples of it (what hides a texture's repeats) is as
+        // good as the first.
+        let whole = by_result(words[part.at + 3])?;
+        let first = if whole.op == OP_EXT_INST && whole.len == 8 && words[whole.at + 4] == GLSL_FMIX { words[whole.at + 5] } else { words[part.at + 3] };
+        let sample = by_result(first).filter(|d| matches!(d.op, OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD))?;
         let picture = by_result(words[sample.at + 3]).filter(|d| d.op == OP_LOAD)?;
         let decorated = |what: u32| list.iter().find(|d| d.op == OP_DECORATE && d.len >= 4 && words[d.at + 1] == words[picture.at + 3] && words[d.at + 2] == what).map(|d| words[d.at + 3]);
         let found = (decorated(DECORATION_BINDING)?, words[part.at + 4]);
@@ -1471,7 +1477,9 @@ mod tests {
     #[test]
     fn the_roughness_picture_is_found_by_what_the_engine_makes_of_it() {
         const ROUGH: &[u32] = include!("test_fs_rough.spv.rs");
+        const MIXED: &[u32] = include!("test_fs_rough_mixed.spv.rs");
         const FS: &[u32] = include!("test_fs.spv.rs");
+        assert_eq!(roughness_map(MIXED), Some((5, 1)));
         assert_eq!(roughness_map(ROUGH), Some((5, 1)));
         assert_eq!(roughness_map(FS), None);
     }

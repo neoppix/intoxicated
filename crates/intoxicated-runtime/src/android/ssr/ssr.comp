@@ -1702,7 +1702,8 @@ vec2 material_at(uint tri, vec2 uv, float t) {
     uint at = TRI_VEC4 * tri;
     vec4 t2 = tris[at + 4u];
     uint code = floatBitsToUint(t2.z);
-    if ((code >> 30) != 1u) {
+    // (Bits 29 and 31: the studs' picture lies otherwise.)
+    if ((code >> 30) == 0u || (code >> 30) == 3u || (code >> 29) == 5u) {
         return vec2(0.0, -1.0);
     }
     uint serial = code & 0x07ffffffu;
