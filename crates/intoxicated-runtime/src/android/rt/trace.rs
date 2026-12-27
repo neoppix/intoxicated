@@ -292,11 +292,11 @@ const FLAG_GRID: u32 = 1 << 18;
 /// The engine's cube map of the sky is bound (`ssr.comp` `engine_sky`).
 const FLAG_SKY: u32 = 1 << 20;
 /// Mirrors in mirrors: how many times more a reflection ray goes on from a
-/// surface that reflects itself, 0 to 3 (2 unless `INTOXICATED_RT_BOUNCES`
-/// says; devctl `rt bounces N`). In the flags' bits 21 and 22.
+/// surface that reflects itself, 0 to 15 (10 unless `INTOXICATED_RT_BOUNCES`
+/// says; devctl `rt bounces N`). In the flags' bits 21 to 24.
 pub const BOUNCES_ENV: &str = "INTOXICATED_RT_BOUNCES";
 const BOUNCES_SHIFT: u32 = 21;
-const BOUNCES_DEFAULT: u32 = 2;
+const BOUNCES_DEFAULT: u32 = 10;
 static BOUNCES: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
 
 fn bounces() -> &'static std::sync::atomic::AtomicU32 {
@@ -307,11 +307,11 @@ fn bounces() -> &'static std::sync::atomic::AtomicU32 {
 }
 
 fn parse_bounces(v: &str) -> Option<u32> {
-    v.trim().parse().ok().filter(|n| *n <= 3)
+    v.trim().parse().ok().filter(|n| *n <= 15)
 }
 
 pub(crate) fn set_bounces(v: &str) -> Result<(), String> {
-    bounces().store(parse_bounces(v).ok_or("rt bounces 0 to 3")?, Relaxed);
+    bounces().store(parse_bounces(v).ok_or("rt bounces 0 to 15")?, Relaxed);
     Ok(())
 }
 
