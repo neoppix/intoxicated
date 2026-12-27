@@ -1,4 +1,4 @@
-//! The menu's canvas: rounded boxes and text into opaque pixels, drawn by the
+//! The menu's canvas: boxes and text into opaque pixels, drawn by the
 //! CPU only when something in the menu changed. Lengths are in points; one
 //! point is `scale` pixels.
 
@@ -101,26 +101,6 @@ impl<'a> Canvas<'a> {
             from.min(to)..to
         };
         (part(r.x, r.w, self.clip.x, self.clip.w, self.w), part(r.y, r.h, self.clip.y, self.clip.h, self.h))
-    }
-
-    /// A box with round corners and smooth edges.
-    pub(super) fn round(&mut self, r: Rect, radius: f32, colour: Colour) {
-        let s = self.scale;
-        let (cx, cy) = ((r.x + r.w * 0.5) * s, (r.y + r.h * 0.5) * s);
-        let rad = (radius * s).min(r.w * s * 0.5).min(r.h * s * 0.5);
-        let (hx, hy) = (r.w * s * 0.5 - rad, r.h * s * 0.5 - rad);
-        let (xs, ys) = self.span(r);
-        for y in ys {
-            for x in xs.clone() {
-                let dx = ((x as f32 + 0.5 - cx).abs() - hx).max(0.0);
-                let dy = ((y as f32 + 0.5 - cy).abs() - hy).max(0.0);
-                let a = (rad + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
-                if a > 0.0 {
-                    let p = &mut self.pixels[y * self.w + x];
-                    *p = mix(*p, colour, a);
-                }
-            }
-        }
     }
 
     /// A box on whole pixels, at least one thick.

@@ -7,6 +7,7 @@ fn menu() -> Menu {
         scale: 1.0,
         scroll: 0.0,
         scroll_most: 0.0,
+        tall: H,
         hits: Vec::new(),
         hover: None,
         inside: false,
@@ -45,7 +46,7 @@ fn every_page_draws_and_its_controls_are_on_the_panel() {
         for (r, a) in &m.hits {
             assert!(r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= W && r.y + r.h <= H, "{page} {a:?} {r:?}");
         }
-        assert!(!page_name(page).is_empty());
+        assert!(page == 0 || !page_name(page).is_empty());
     }
 }
 
@@ -119,7 +120,7 @@ fn a_long_page_scrolls_and_what_is_cut_off_cannot_be_clicked() {
     assert_eq!(m.scroll, m.scroll_most);
     drawn(&mut m);
     for (r, a) in m.hits.iter().filter(|(_, a)| matches!(a, Act::Slide(..) | Act::Look(..))) {
-        assert!(r.y >= HEAD && r.y + r.h <= H - FOOT, "{a:?} {r:?}");
+        assert!(r.y >= HEAD && r.y + r.h <= H, "{a:?} {r:?}");
     }
 }
 
@@ -160,22 +161,17 @@ fn pixels_are_packed_as_each_swapchain_format_stores_them() {
 fn nothing_is_drawn_outside_the_clip() {
     let mut c = Canvas::new(30.0, 30.0, 4.0 / 3.0, None);
     c.clip = Rect::new(0.0, 0.0, 30.0, 15.0);
-    c.round(Rect::new(2.0, 10.0, 12.0, 12.0), 6.0, 0xffffff);
-    c.round(Rect::new(2.0, 20.0, 8.0, 8.0), 4.0, 0xffffff);
+    c.fill(Rect::new(2.0, 10.0, 12.0, 12.0), 0xffffff);
     c.fill(Rect::new(0.0, 25.0, 30.0, 2.0), 0xffffff);
     assert!(c.pixels[..20 * 40].iter().any(|p| *p != 0));
     assert!(c.pixels[20 * 40..].iter().all(|p| *p == 0));
 }
 
 #[test]
-fn boxes_have_whole_edges_and_smooth_corners() {
+fn boxes_have_whole_edges() {
     let mut c = Canvas::new(20.0, 20.0, 1.0, None);
     c.fill(Rect::new(2.0, 2.0, 4.0, 1.0), 0xffffff);
     assert_eq!(c.pixels.iter().filter(|p| **p == 0xffffff).count(), 4);
-    let mut c = Canvas::new(20.0, 20.0, 1.0, None);
-    c.round(Rect::new(0.0, 0.0, 20.0, 20.0), 6.0, 0xffffff);
-    assert_eq!((c.pixels[0], c.pixels[10 * 20 + 10]), (0, 0xffffff));
-    assert!(c.pixels.iter().any(|p| *p != 0 && *p != 0xffffff));
 }
 
 /// Every page as a picture, to look at: `INTOXICATED_APK` names the APK the
@@ -200,7 +196,7 @@ fn pictures() {
         m.draw(&mut c);
         println!("page {page}: {:?}", started.elapsed());
         let bytes: Vec<u8> = c.pixels.iter().flat_map(|p| p.to_le_bytes()).collect();
-        let png = crate::android::frame_capture::encode_png(&bytes, c.w as u32, c.h as u32, 44).unwrap();
+        let png = crate::android::frame_capture::encode_png(&bytes, c.w as u32, (m.tall * m.scale).round() as u32, 44).unwrap();
         std::fs::write(dir.join(format!("page{page}.png")), png).unwrap();
     }
 }

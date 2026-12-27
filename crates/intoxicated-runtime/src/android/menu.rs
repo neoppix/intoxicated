@@ -41,23 +41,26 @@ const KEY_DELETE: i32 = 111;
 
 // ------------------------------------------------------------ the look
 
-const W: f32 = 680.0;
-const H: f32 = 520.0;
-const HEAD: f32 = 46.0;
-const FOOT: f32 = 40.0;
-const SIDE: f32 = 164.0;
-const PAD: f32 = 20.0;
-const ROW: f32 = 34.0;
+// One narrow column, square and without a colour of its own: it lies over a
+// picture whose colours are being judged.
 
-const BACK: Colour = 0x17191d;
-const BACK_SIDE: Colour = 0x121417;
-const LINE: Colour = 0x2a2d33;
-const RAISED: Colour = 0x22252b;
-const HOVER: Colour = 0x2b2f36;
-const TEXT: Colour = 0xe8e9ec;
-const DIM: Colour = 0x8d929b;
-const ACCENT: Colour = 0x4a8cf0;
-const KNOB_ON: Colour = 0xffffff;
+const W: f32 = 380.0;
+const H: f32 = 620.0;
+const HEAD: f32 = 32.0;
+const PAD: f32 = 12.0;
+/// A setting, and the head of a section.
+const ROW: f32 = 24.0;
+const SECTION: f32 = 30.0;
+
+const BACK: Colour = 0x161616;
+const RAISED: Colour = 0x222222;
+const HOVER: Colour = 0x2d2d2d;
+const LINE: Colour = 0x363636;
+/// A slider up to where it stands.
+const FILL: Colour = 0x4b4b4b;
+const FILL_HOVER: Colour = 0x5a5a5a;
+const TEXT: Colour = 0xe6e6e6;
+const DIM: Colour = 0x969696;
 
 // ---------------------------------------------------------- the settings
 
@@ -217,7 +220,6 @@ const EFFECTS_N: usize = 5;
 
 fn page_name(p: usize) -> &'static str {
     match p {
-        0 => "Presets",
         1 => "Ray tracing",
         COMPARE => "Compare",
         _ => match EFFECTS[p - 2].name {
@@ -236,8 +238,6 @@ fn page_name(p: usize) -> &'static str {
 enum Act {
     Page(usize),
     Close,
-    /// Every effect off, or back.
-    Master,
     Reset,
     Mode(usize),
     /// The next key pressed is the comparison's.
@@ -269,6 +269,7 @@ pub(crate) struct Frame {
 }
 
 struct Menu {
+    /// The section that is open; 0 for none.
     page: usize,
     /// The panel's corner in pixels of the picture; none before it opened.
     at: Option<(f32, f32)>,
@@ -276,6 +277,8 @@ struct Menu {
     scroll: f32,
     /// How far the page can scroll.
     scroll_most: f32,
+    /// How much of [`H`] the panel takes, by what is in it.
+    tall: f32,
     hits: Vec<(Rect, Act)>,
     hover: Option<Act>,
     inside: bool,
@@ -295,6 +298,7 @@ static MENU: Mutex<Menu> = Mutex::new(Menu {
     scale: 1.0,
     scroll: 0.0,
     scroll_most: 0.0,
+    tall: H,
     hits: Vec::new(),
     hover: None,
     inside: false,
@@ -322,238 +326,221 @@ impl Menu {
         self.hits.clear();
         let whole = Rect::new(0.0, 0.0, W, H);
         c.fill(whole, BACK);
-        c.fill(Rect::new(0.0, HEAD, SIDE, H - HEAD), BACK_SIDE);
 
         // The title: drag it to move the panel.
-        c.text(PAD, HEAD * 0.5, 16.0, Weight::Bold, TEXT, "Shaders");
-        let close = Rect::new(W - 42.0, 9.0, 28.0, 28.0);
-        self.button(c, close, Act::Close, false);
-        c.text(close.x + 14.0 - c.width("\u{d7}", 18.0, Weight::Medium) * 0.5, close.y + 15.0, 18.0, Weight::Medium, TEXT, "\u{d7}");
-        let on = !ssr::all_are_off();
-        self.switch(c, W - 90.0, HEAD * 0.5, on, Act::Master);
-        c.text_right(W - 132.0, HEAD * 0.5, 13.0, Weight::Medium, DIM, "All effects");
+        c.fill(Rect::new(0.0, 0.0, W, HEAD), RAISED);
+        c.text(PAD, HEAD * 0.5, 14.0, Weight::Bold, TEXT, "Shaders");
         if self.fps > 0 {
-            c.text(PAD + 74.0, HEAD * 0.5, 13.0, Weight::Medium, DIM, &format!("{} fps", self.fps));
+            c.text(PAD + 62.0, HEAD * 0.5, 13.0, Weight::Medium, DIM, &format!("{} fps", self.fps));
         }
+        let close = Rect::new(W - 58.0, 0.0, 58.0, HEAD);
+        c.text_right(W - PAD, HEAD * 0.5, 13.0, Weight::Medium, self.shade(Act::Close), "Close");
+        self.hits.push((close, Act::Close));
 
-        for p in 0..PAGES {
-            let r = Rect::new(8.0, HEAD + 10.0 + p as f32 * 36.0, SIDE - 16.0, 32.0);
-            let (here, over) = (p == self.page, self.hover == Some(Act::Page(p)));
-            if here || over {
-                c.round(r, 6.0, if here { HOVER } else { RAISED });
-            }
-            c.text(r.x + 12.0, r.y + 16.0, 14.0, if here { Weight::Bold } else { Weight::Medium }, if here { TEXT } else { DIM }, page_name(p));
-            let lit = match p {
-                0 => false,
-                1 => rt::requested() && rt::setting("on") != 0.0,
-                COMPARE => false,
-                _ => EFFECTS[p - 2].is_on(),
-            };
-            if lit {
-                c.round(Rect::new(r.x + r.w - 16.0, r.y + 13.0, 6.0, 6.0), 3.0, ACCENT);
-            }
-            self.hits.push((r, Act::Page(p)));
-        }
-
-        // The page, cut off at the title and the foot.
-        let body = Rect::new(SIDE, HEAD, W - SIDE, H - HEAD - FOOT);
+        // The rest scrolls under it.
+        let body = Rect::new(0.0, HEAD, W, H - HEAD);
         c.clip = body;
         let first = self.hits.len();
-        let top = HEAD + 16.0 - self.scroll;
-        let end = match self.page {
-            0 => self.presets(c, top),
-            1 => self.ray_tracing(c, top),
-            COMPARE => self.compare(c, top),
-            p => self.effect(c, top, p - 2),
-        };
+        let mut y = self.presets(c, HEAD + PAD - self.scroll);
+        for p in 1..PAGES {
+            y = self.section(c, y, p);
+        }
         for (r, _) in &mut self.hits[first..] {
             *r = r.and(&body);
         }
         self.hits.retain(|(r, _)| r.w > 0.0 && r.h > 0.0);
-        self.scroll_most = (end + self.scroll + 8.0 - (body.y + body.h)).max(0.0);
+        self.scroll_most = (y + self.scroll + PAD - H).max(0.0);
         if self.scroll_most > 0.0 {
             let tall = body.h * body.h / (body.h + self.scroll_most);
-            let y = body.y + (body.h - tall) * self.scroll / self.scroll_most;
-            c.round(Rect::new(W - 8.0, y + 2.0, 4.0, tall - 4.0), 2.0, HOVER);
+            c.fill(Rect::new(W - 4.0, body.y + (body.h - tall) * self.scroll / self.scroll_most, 3.0, tall), FILL);
         }
         c.clip = whole;
-
-        let foot = H - FOOT;
-        c.fill(Rect::new(SIDE, foot, W - SIDE, 1.0), LINE);
-        c.fill(Rect::new(0.0, HEAD, W, 1.0), LINE);
-        c.fill(Rect::new(SIDE, HEAD, 1.0, H - HEAD), LINE);
-        c.text(SIDE + PAD, foot + FOOT * 0.5, 12.0, Weight::Medium, DIM, "Changes are saved. Delete closes the menu.");
-        if self.page != 0 && self.page != COMPARE && (self.page != 1 || rt::requested()) {
-            let r = Rect::new(W - 100.0, foot + 7.0, 86.0, 26.0);
-            self.button(c, r, Act::Reset, false);
-            let label = "Reset page";
-            c.text(r.x + (r.w - c.width(label, 12.0, Weight::Medium)) * 0.5, r.y + 13.0, 12.0, Weight::Medium, TEXT, label);
-        }
+        self.tall = (y + self.scroll + PAD).min(H).ceil();
         for r in [
             Rect::new(0.0, 0.0, W, 1.0),
-            Rect::new(0.0, H - 1.0, W, 1.0),
-            Rect::new(0.0, 0.0, 1.0, H),
-            Rect::new(W - 1.0, 0.0, 1.0, H),
+            Rect::new(0.0, self.tall - 1.0, W, 1.0),
+            Rect::new(0.0, 0.0, 1.0, self.tall),
+            Rect::new(W - 1.0, 0.0, 1.0, self.tall),
         ] {
             c.fill(r, LINE);
         }
     }
 
-    fn button(&mut self, c: &mut Canvas, r: Rect, act: Act, chosen: bool) {
-        let colour = if chosen {
-            ACCENT
-        } else if self.hover == Some(act) {
-            HOVER
+    /// The colour of words that can be clicked.
+    fn shade(&self, act: Act) -> Colour {
+        if self.hover == Some(act) {
+            TEXT
         } else {
-            RAISED
+            DIM
+        }
+    }
+
+    /// A box with a word in it; the chosen one has its colours swapped.
+    fn cell(&mut self, c: &mut Canvas, r: Rect, label: &str, act: Act, chosen: bool) {
+        let (back, text) = match (chosen, self.hover == Some(act)) {
+            (true, _) => (TEXT, BACK),
+            (_, true) => (HOVER, TEXT),
+            _ => (RAISED, TEXT),
         };
-        c.round(r, 6.0, colour);
+        c.fill(r, back);
+        c.text(r.x + (r.w - c.width(label, 13.0, Weight::Medium)) * 0.5, r.y + r.h * 0.5, 13.0, Weight::Medium, text, label);
         self.hits.push((r, act));
     }
 
-    /// A switch whose right end is at `right`.
-    fn switch(&mut self, c: &mut Canvas, right: f32, mid: f32, on: bool, act: Act) {
-        let r = Rect::new(right - 34.0, mid - 9.0, 34.0, 18.0);
-        c.round(r, 9.0, if on { ACCENT } else { LINE });
-        let x = if on { r.x + 18.0 } else { r.x + 2.0 };
-        c.round(Rect::new(x, r.y + 2.0, 14.0, 14.0), 7.0, if on { KNOB_ON } else { DIM });
-        self.hits.push((Rect::new(r.x - 6.0, r.y - 6.0, r.w + 12.0, r.h + 12.0), act));
-    }
-
-    fn lines(&self, c: &mut Canvas, x: f32, mut y: f32, width: f32, text: &str) -> f32 {
-        for line in c.wrap(text, 13.0, Weight::Medium, width) {
-            c.text(x, y + 9.0, 13.0, Weight::Medium, DIM, &line);
-            y += 18.0;
+    /// Cells of one width, so many to a line.
+    fn cells(&mut self, c: &mut Canvas, mut y: f32, across: usize, list: &[(String, Act, bool)]) -> f32 {
+        let wide = (W - 2.0 * PAD - (across - 1) as f32) / across as f32;
+        for line in list.chunks(across) {
+            for (i, (label, act, chosen)) in line.iter().enumerate() {
+                self.cell(c, Rect::new(PAD + i as f32 * (wide + 1.0), y, wide, ROW), label, *act, *chosen);
+            }
+            y += ROW + 1.0;
         }
         y
     }
 
-    /// Buttons side by side, onto the next line when one does not fit.
-    fn chips(&mut self, c: &mut Canvas, x: f32, mut y: f32, list: &[(String, Act, bool)]) -> f32 {
-        let mut at = x;
-        for (label, act, chosen) in list {
-            let w = c.width(label, 13.0, Weight::Medium) + 24.0;
-            if at > x && at + w > W - PAD {
-                at = x;
-                y += 34.0;
-            }
-            self.button(c, Rect::new(at, y, w, 28.0), *act, *chosen);
-            c.text(at + 12.0, y + 14.0, 13.0, Weight::Medium, if *chosen { KNOB_ON } else { TEXT }, label);
-            at += w + 6.0;
+    fn check(&self, c: &mut Canvas, x: f32, mid: f32, on: bool, lit: bool) {
+        c.fill(Rect::new(x, mid - 7.0, 14.0, 14.0), if on || lit { TEXT } else { DIM });
+        c.fill(Rect::new(x + 1.0, mid - 6.0, 12.0, 12.0), BACK);
+        if on {
+            c.fill(Rect::new(x + 3.0, mid - 4.0, 8.0, 8.0), TEXT);
         }
-        y + 34.0
+    }
+
+    fn lines(&self, c: &mut Canvas, mut y: f32, text: &str) -> f32 {
+        for line in c.wrap(text, 12.0, Weight::Medium, W - 2.0 * PAD) {
+            c.text(PAD, y + 8.0, 12.0, Weight::Medium, DIM, &line);
+            y += 16.0;
+        }
+        y
     }
 
     fn row(&mut self, c: &mut Canvas, y: f32, label: &str, v: Val, shape: Shape) -> f32 {
-        let (left, right, mid) = (SIDE + PAD, W - PAD, y + ROW * 0.5);
-        c.text(left, mid, 14.0, Weight::Medium, TEXT, label);
+        let (mid, wide) = (y + ROW * 0.5, W - 2.0 * PAD);
         match shape {
-            Shape::Switch => self.switch(c, right, mid, get(v) != 0.0, Act::Flip(v)),
+            Shape::Switch => {
+                let act = Act::Flip(v);
+                self.check(c, PAD + 5.0, mid, get(v) != 0.0, self.hover == Some(act));
+                c.text(PAD + 28.0, mid, 13.0, Weight::Medium, TEXT, label);
+                self.hits.push((Rect::new(PAD, y, wide, ROW), act));
+            }
             Shape::Slider { min, max, .. } => {
-                let (x, w) = (right - 240.0, 180.0);
-                let act = Act::Slide(v, x, w);
+                // The whole row slides.
+                let act = Act::Slide(v, PAD, wide);
                 let now = get(v);
                 let part = ((now - min) / (max - min)).clamp(0.0, 1.0);
                 let busy = self.hover == Some(act) || matches!(self.held, Some(Held::Slide(h, ..)) if h == v);
-                c.round(Rect::new(x, mid - 2.0, w, 4.0), 2.0, LINE);
-                c.round(Rect::new(x, mid - 2.0, (w * part).max(4.0), 4.0), 2.0, ACCENT);
-                let r = if busy { 8.0 } else { 7.0 };
-                c.round(Rect::new(x + w * part - r, mid - r, 2.0 * r, 2.0 * r), r, KNOB_ON);
-                c.text_right(right, mid, 13.0, Weight::Medium, DIM, &shown(v, now));
-                self.hits.push((Rect::new(x - 10.0, y + 3.0, w + 20.0, ROW - 6.0), act));
+                c.fill(Rect::new(PAD, y, wide, ROW), RAISED);
+                if part > 0.0 {
+                    c.fill(Rect::new(PAD, y, wide * part, ROW), if busy { FILL_HOVER } else { FILL });
+                }
+                c.text(PAD + 8.0, mid, 13.0, Weight::Medium, TEXT, label);
+                c.text_right(W - PAD - 8.0, mid, 13.0, Weight::Medium, TEXT, &shown(v, now));
+                self.hits.push((Rect::new(PAD, y, wide, ROW), act));
             }
             Shape::Choice(options) => {
-                let wide = |c: &Canvas, name: &str| c.width(name, 13.0, Weight::Medium) + 20.0;
-                let mut x = right - options.iter().map(|(name, _)| wide(c, name)).sum::<f32>() - 4.0 * (options.len() - 1) as f32;
+                c.text(PAD + 8.0, mid, 13.0, Weight::Medium, TEXT, label);
+                let each = |c: &Canvas, name: &str| c.width(name, 13.0, Weight::Medium) + 16.0;
+                let mut x = W - PAD - options.iter().map(|(name, _)| each(c, name)).sum::<f32>() - (options.len() - 1) as f32;
                 for &(name, value) in options {
-                    let w = wide(c, name);
-                    let chosen = get(v) == value;
-                    self.button(c, Rect::new(x, mid - 13.0, w, 26.0), Act::Pick(v, value), chosen);
-                    c.text(x + 10.0, mid, 13.0, Weight::Medium, if chosen { KNOB_ON } else { TEXT }, name);
-                    x += w + 4.0;
+                    let w = each(c, name);
+                    self.cell(c, Rect::new(x, y, w, ROW), name, Act::Pick(v, value), get(v) == value);
+                    x += w + 1.0;
                 }
             }
         }
-        y + ROW
+        y + ROW + 1.0
     }
 
-    fn presets(&mut self, c: &mut Canvas, mut y: f32) -> f32 {
+    fn presets(&mut self, c: &mut Canvas, y: f32) -> f32 {
         let now = ssr::mode_now();
-        let (x, w) = (SIDE + PAD, W - SIDE - 2.0 * PAD);
-        for (i, m) in MODES.iter().enumerate() {
-            let chosen = now == Some(i);
-            let lines = c.wrap(m.description, 13.0, Weight::Medium, w - 52.0);
-            let r = Rect::new(x, y, w, 38.0 + 18.0 * lines.len() as f32);
-            if chosen {
-                c.round(r, 8.0, ACCENT);
-                c.round(Rect::new(r.x + 1.5, r.y + 1.5, r.w - 3.0, r.h - 3.0), 6.5, RAISED);
-            } else {
-                c.round(r, 8.0, if self.hover == Some(Act::Mode(i)) { HOVER } else { RAISED });
-            }
-            c.text(x + 16.0, y + 19.0, 15.0, Weight::Bold, TEXT, m.title);
-            self.lines(c, x + 16.0, y + 30.0, w - 52.0, m.description);
-            self.hits.push((r, Act::Mode(i)));
-            y += r.h + 8.0;
+        let list: Vec<_> = MODES.iter().enumerate().map(|(i, m)| (m.title.to_string(), Act::Mode(i), now == Some(i))).collect();
+        let y = self.cells(c, y, MODES.len(), &list) + 6.0;
+        // What the one pointed at does, else the one in use.
+        let told = match self.hover {
+            Some(Act::Mode(i)) => Some(i),
+            _ => now,
+        };
+        self.lines(c, y, told.map_or("Your own settings.", |i| MODES[i].description));
+        // Always room for the longest, so nothing below moves.
+        y + 4.0 * 16.0
+    }
+
+    /// One effect: its head, and its settings while it is the open one.
+    fn section(&mut self, c: &mut Canvas, y: f32, p: usize) -> f32 {
+        c.fill(Rect::new(0.0, y, W, 1.0), LINE);
+        let (open, mid) = (self.page == p, y + SECTION * 0.5);
+        let head = Rect::new(0.0, y + 1.0, W, SECTION - 1.0);
+        if self.hover == Some(Act::Page(p)) {
+            c.fill(head, RAISED);
         }
-        if now.is_none() && !ssr::all_are_off() {
-            y = self.lines(c, x, y + 4.0, w, "You are using your own settings. Picking a preset replaces them.");
+        self.hits.push((head, Act::Page(p)));
+        let switch = match p {
+            1 => rt::requested().then(|| (rt::setting("on") != 0.0, Act::Flip(Val::Rt(RT_ON)))),
+            COMPARE => None,
+            _ => Some((EFFECTS[p - 2].is_on(), Act::Effect(p - 2))),
+        };
+        if let Some((on, act)) = switch {
+            self.check(c, PAD, mid, on, self.hover == Some(act));
+            self.hits.push((Rect::new(0.0, y + 1.0, PAD + 20.0, SECTION - 1.0), act));
         }
-        y
+        let lit = switch.is_none_or(|s| s.0);
+        c.text(PAD + 24.0, mid, 14.0, Weight::Bold, if lit { TEXT } else { DIM }, page_name(p));
+        let look = match p {
+            1 if !rt::requested() => "Not started".into(),
+            1 => String::new(),
+            COMPARE if compare::key() == 0 => "No key".into(),
+            COMPARE => compare::key_name(compare::key()),
+            _ => EFFECTS[p - 2].look_now().map_or("Custom".into(), nice),
+        };
+        c.text_right(W - PAD, mid, 13.0, Weight::Medium, DIM, &look);
+        let y = y + SECTION;
+        if !open {
+            return y;
+        }
+        let y = match p {
+            1 => self.ray_tracing(c, y),
+            COMPARE => self.compare(c, y),
+            _ => self.effect(c, y, p - 2),
+        };
+        if p == COMPARE || (p == 1 && !rt::requested()) {
+            return y + 8.0;
+        }
+        c.text_right(W - PAD, y + 12.0, 12.0, Weight::Medium, self.shade(Act::Reset), "Reset");
+        self.hits.push((Rect::new(W - PAD - 40.0, y + 2.0, 40.0, 20.0), Act::Reset));
+        y + 26.0
     }
 
     fn ray_tracing(&mut self, c: &mut Canvas, mut y: f32) -> f32 {
-        let (x, w) = (SIDE + PAD, W - SIDE - 2.0 * PAD);
-        c.text(x, y + 10.0, 18.0, Weight::Bold, TEXT, page_name(1));
-        y += 28.0;
         if !rt::requested() {
-            return self.lines(c, x, y, w, "Ray tracing has to be on when the game starts. Close the game and start it with INTOXICATED_RT=1.");
+            return self.lines(c, y, "Start the game with INTOXICATED_RT=1 to use it.");
         }
-        y = self.lines(c, x, y, w, "Reflections and light from the whole scene, not only what is on screen.") + 8.0;
         for (i, &(name, label, shape, _)) in RT.iter().enumerate() {
             let light = matches!(name, "gi" | "gi_gain" | "neon_gain" | "gi_blocks" | "world");
-            if light && !rt::gi_possible() {
-                continue;
+            // Its own switch is in the section's head.
+            if i != RT_ON && (!light || rt::gi_possible()) {
+                y = self.row(c, y, label, Val::Rt(i), shape);
             }
-            if i == RT_GI {
-                c.fill(Rect::new(x, y + 6.0, w, 1.0), LINE);
-                y += 13.0;
-            }
-            y = self.row(c, y, label, Val::Rt(i), shape);
         }
         if !rt::gi_possible() {
-            y = self.lines(c, x, y + 8.0, w, "Bounced light (RTGI) has to be on when the game starts: INTOXICATED_RT_GI=1.");
+            y = self.lines(c, y + 4.0, "Bounced light needs INTOXICATED_RT_GI=1 at start.");
         }
         y
     }
 
     fn compare(&mut self, c: &mut Canvas, mut y: f32) -> f32 {
-        let (x, w) = (SIDE + PAD, W - SIDE - 2.0 * PAD);
-        c.text(x, y + 10.0, 18.0, Weight::Bold, TEXT, page_name(COMPARE));
-        y += 28.0;
-        y = self.lines(c, x, y, w, "Takes one picture with the effects off and one with them on, puts both in one image and copies it to the clipboard.") + 8.0;
         let asking = compare::asking();
-        let key = if asking { "Press a key".to_string() } else { compare::key_name(compare::key()) };
-        for (label, button, act, chosen) in [("Key", key.as_str(), Act::AskKey, asking), ("Without a key", "Take it now", Act::Compare, false)] {
-            let mid = y + ROW * 0.5;
-            c.text(x, mid, 14.0, Weight::Medium, TEXT, label);
-            let wide = (c.width(button, 13.0, Weight::Medium) + 24.0).max(110.0);
-            let r = Rect::new(W - PAD - wide, mid - 14.0, wide, 28.0);
-            self.button(c, r, act, chosen);
-            c.text(r.x + (wide - c.width(button, 13.0, Weight::Medium)) * 0.5, mid, 13.0, Weight::Medium, if chosen { KNOB_ON } else { TEXT }, button);
-            y += ROW + 2.0;
-        }
-        self.lines(c, x, y + 6.0, w, "Click the key and press the one you want. Escape keeps the old one, Delete takes it away. The game does not get the key any more.")
+        let key = if asking { "Press a key".to_string() } else { format!("Key: {}", compare::key_name(compare::key())) };
+        y = self.cells(c, y, 2, &[(key, Act::AskKey, asking), ("Take it now".into(), Act::Compare, false)]) + 6.0;
+        let help = if asking { "Escape keeps the old key, Delete removes it." } else { "Copies one image to the clipboard: effects off and on." };
+        self.lines(c, y, help)
     }
 
     fn effect(&mut self, c: &mut Canvas, mut y: f32, f: usize) -> f32 {
         let fx = EFFECTS[f];
-        let x = SIDE + PAD;
-        c.text(x, y + 10.0, 18.0, Weight::Bold, TEXT, page_name(f + 2));
-        self.switch(c, W - PAD, y + 10.0, fx.is_on(), Act::Effect(f));
-        y += 32.0;
         let now = fx.look_now();
         let looks: Vec<_> = fx.looks.iter().enumerate().map(|(i, l)| (nice(l.name), Act::Look(f, i), now == Some(l.name))).collect();
-        y = self.chips(c, x, y, &looks) + 6.0;
+        y = self.cells(c, y, 3, &looks) + 6.0;
         for (i, k) in fx.knobs.iter().enumerate() {
             if !listed(fx, k) {
                 continue;
@@ -577,7 +564,7 @@ impl Menu {
     fn on_panel(&self, x: f32, y: f32) -> Option<(f32, f32)> {
         let (px, py) = self.at?;
         let (x, y) = ((x - px) / self.scale, (y - py) / self.scale);
-        Rect::new(0.0, 0.0, W, H).has(x, y).then_some((x, y))
+        Rect::new(0.0, 0.0, W, self.tall).has(x, y).then_some((x, y))
     }
 
     fn act_at(&self, x: f32, y: f32) -> Option<Act> {
@@ -672,15 +659,10 @@ impl Menu {
             Act::AskKey => return,
             Act::Compare => return compare::start(),
             Act::Page(p) => {
-                self.page = p;
-                self.scroll = 0.0;
+                self.page = if self.page == p { 0 } else { p };
                 return;
             }
             Act::Close => return self.shut(),
-            Act::Master => {
-                ssr::toggle_all("menu");
-                return;
-            }
             Act::Mode(i) => {
                 if let Some(Err(why)) = ssr::control_verb("shaders", &["mode", MODES[i].name]) {
                     println!("[android] menu: {why}");
@@ -793,7 +775,9 @@ impl Menu {
             self.scroll = self.scroll_most;
             self.draw(&mut c);
         }
-        let (w, h, pixels) = (c.w as u32, c.h as u32, c.pixels);
+        let (w, mut h, mut pixels) = (c.w as u32, c.h as u32, c.pixels);
+        h = h.min((self.tall * self.scale).round() as u32);
+        pixels.truncate((w * h) as usize);
         self.fonts = Some(fonts);
         self.dirty = false;
         let (x, y) = self.at.unwrap_or_default();

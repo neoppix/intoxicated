@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::paint::{Canvas, Fonts, Rect, Weight};
-use super::{lock, ssr, Frame, Matcher, Verdict, ACCENT, BACK, KNOB_ON, LINE, TEXT};
+use super::{lock, ssr, Frame, Matcher, Verdict, BACK, LINE, TEXT};
 use crate::android::frame_capture;
 
 /// The key by its X keysym, 0 for none.
@@ -304,8 +304,9 @@ pub(super) fn joined(off: &Picture, on: &Picture, fonts: Option<&mut Fonts>) -> 
             c.pixels[at..at + w].copy_from_slice(line);
         }
         let r = Rect::new(x as f32 + size, y as f32 + size, c.width(label, size, Weight::Bold) + 1.4 * size, 1.9 * size);
-        c.round(r, 0.4 * size, if i == 0 { BACK } else { ACCENT });
-        c.text(r.x + 0.7 * size, r.y + 0.5 * r.h, size, Weight::Bold, KNOB_ON, label);
+        let (back, text) = if i == 0 { (BACK, TEXT) } else { (TEXT, BACK) };
+        c.fill(r, back);
+        c.text(r.x + 0.7 * size, r.y + 0.5 * r.h, size, Weight::Bold, text, label);
     }
     Ok((width, height, c.pixels))
 }
