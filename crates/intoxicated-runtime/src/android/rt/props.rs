@@ -6,19 +6,26 @@
 //! a model over [`MOST_TRIANGLES`] is refused.
 
 pub(crate) mod edit;
+pub(crate) mod files;
+mod glb;
 pub(crate) mod saved;
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-/// The most triangles one model may have.
-pub(crate) const MOST_TRIANGLES: usize = 200_000;
+/// The most triangles a file may have. More than [`MOST_IN_MODEL`] are made
+/// fewer.
+pub(crate) const MOST_TRIANGLES: usize = 4_000_000;
+const MOST_IN_MODEL: usize = 20_000;
+const WHITE: [f32; 3] = [1.0; 3];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Vertex {
     pub at: [f32; 3],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Times the object's.
+    pub colour: [f32; 3],
 }
 
 pub(crate) type Triangle = [Vertex; 3];
@@ -55,7 +62,7 @@ pub(crate) fn ball(rings: usize, sides: usize) -> Vec<Triangle> {
         let (su, cu) = ((s % sides) as f32 / sides as f32 * std::f32::consts::TAU).sin_cos();
         let sv = if r == 0 || r == rings { 0.0 } else { sv };
         let n = [sv * cu, cv, sv * su];
-        Vertex { at: n.map(|x| 0.5 * x), normal: n, uv: [u, v] }
+        Vertex { at: n.map(|x| 0.5 * x), normal: n, uv: [u, v], colour: WHITE }
     };
     let mut out = Vec::with_capacity(2 * sides * (rings - 1));
     for r in 0..rings {
@@ -85,7 +92,7 @@ pub(crate) fn block() -> Vec<Triangle> {
             let corner = |a: f32, b: f32| Vertex {
                 at: std::array::from_fn(|i| 0.5 * (n[i] + a * u[i] + b * v[i])),
                 normal: n,
-                uv: [0.5 + 0.5 * a, 0.5 - 0.5 * b],
+                uv: [0.5 + 0.5 * a, 0.5 - 0.5 * b], colour: WHITE,
             };
             let (a, b, c, d) = (corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0));
             out.push([a, b, c]);
@@ -108,7 +115,7 @@ pub(crate) fn cylinder(sides: usize) -> Vec<Triangle> {
         let side = |c: [f32; 2], y: f32, u: usize| Vertex {
             at: [0.5 * c[0], y, 0.5 * c[1]],
             normal: [c[0], 0.0, c[1]],
-            uv: [u as f32 / sides as f32, 0.5 - y],
+            uv: [u as f32 / sides as f32, 0.5 - y], colour: WHITE,
         };
         let (a, b, c, d) = (side(p, 0.5, s), side(q, 0.5, s + 1), side(q, -0.5, s + 1), side(p, -0.5, s));
         out.push([a, b, c]);
@@ -117,7 +124,7 @@ pub(crate) fn cylinder(sides: usize) -> Vec<Triangle> {
             let cap = |c: [f32; 2]| Vertex {
                 at: [0.5 * c[0], y, 0.5 * c[1]],
                 normal: [0.0, 2.0 * y, 0.0],
-                uv: [0.5 + 0.5 * c[0], 0.5 + 0.5 * c[1]],
+                uv: [0.5 + 0.5 * c[0], 0.5 + 0.5 * c[1]], colour: WHITE,
             };
             let (m, p, q) = (cap([0.0, 0.0]), cap(p), cap(q));
             out.push(if y > 0.0 { [m, q, p] } else { [m, p, q] });
@@ -136,12 +143,16 @@ fn room(out: &[Triangle], more: usize) -> Result<(), String> {
 /// Adds a triangle with its own normals where it has them, else its face's;
 /// one without a face is left out.
 fn add(out: &mut Vec<Triangle>, at: [[f32; 3]; 3], normals: [Option<[f32; 3]>; 3], uv: [[f32; 2]; 3]) -> Result<(), String> {
-    if at.iter().flatten().chain(uv.iter().flatten()).any(|x| !x.is_finite()) {
+    add_coloured(out, at, normals, uv, [WHITE; 3])
+}
+
+fn add_coloured(out: &mut Vec<Triangle>, at: [[f32; 3]; 3], normals: [Option<[f32; 3]>; 3], uv: [[f32; 2]; 3], colour: [[f32; 3]; 3]) -> Result<(), String> {
+    if at.iter().flatten().chain(uv.iter().flatten()).chain(colour.iter().flatten()).any(|x| !x.is_finite()) {
         return Err("a number in it is not finite".into());
     }
     let Some(face) = face_normal(at[0], at[1], at[2]) else { return Ok(()) };
     room(out, 1)?;
-    out.push(std::array::from_fn(|k| Vertex { at: at[k], normal: normals[k].and_then(unit).unwrap_or(face), uv: uv[k] }));
+    out.push(std::array::from_fn(|k| Vertex { at: at[k], normal: normals[k].and_then(unit).unwrap_or(face), uv: uv[k], colour: colour[k] }));
     Ok(())
 }
 
@@ -236,6 +247,49 @@ pub(crate) fn stl(bytes: &[u8]) -> Result<Vec<Triangle>, String> {
     if out.is_empty() { Err("no faces in it".into()) } else { Ok(out) }
 }
 
+/// Makes a fitted model of at most `most` triangles: corners that share a cell
+/// of a grid become one, on the finest grid that does. Coarse, but of any
+/// model.
+fn fewer(model: Vec<Triangle>, most: usize) -> Vec<Triangle> {
+    if model.len() <= most {
+        return model;
+    }
+    let cell = |v: &Vertex, n: f32| v.at.map(|x| ((x + 0.5) * n).floor() as i32);
+    let kept = |t: &Triangle, n: f32| {
+        let [a, b, c] = [0, 1, 2].map(|k| cell(&t[k], n));
+        (a != b && b != c && c != a).then(|| {
+            let mut s = [a, b, c];
+            s.sort_unstable();
+            (s, [a, b, c])
+        })
+    };
+    let count = |n: u32| model.iter().filter_map(|t| kept(t, n as f32)).map(|k| k.0).collect::<std::collections::HashSet<_>>().len();
+    let (mut lo, mut hi) = (2, 2048);
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if count(mid) <= most { lo = mid } else { hi = mid }
+    }
+    let n = lo as f32;
+    // Each cell's corner: the middle of those in it.
+    let mut middles = std::collections::HashMap::<[i32; 3], ([f32; 3], f32)>::new();
+    for v in model.iter().flatten() {
+        let m = middles.entry(cell(v, n)).or_default();
+        m.0 = std::array::from_fn(|i| m.0[i] + v.at[i]);
+        m.1 += 1.0;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for t in &model {
+        let Some((key, cells)) = kept(t, n) else { continue };
+        if !seen.insert(key) {
+            continue;
+        }
+        let at = cells.map(|c| middles[&c]).map(|(p, w)| p.map(|x| x / w));
+        let _ = add_coloured(&mut out, at, t.map(|v| Some(v.normal)), t.map(|v| v.uv), t.map(|v| v.colour));
+    }
+    out
+}
+
 /// Moves a model's middle to the origin and makes its longest side one stud,
 /// so one of any unit comes in at a size that can be seen.
 pub(crate) fn fit(model: &mut [Triangle]) {
@@ -256,7 +310,7 @@ pub(crate) fn fit(model: &mut [Triangle]) {
 }
 
 /// The most triangles and objects a scene may have in all.
-pub(crate) const MOST_IN_ALL: usize = 20_000;
+pub(crate) const MOST_IN_ALL: usize = 60_000;
 pub(crate) const MOST_OBJECTS: usize = 64;
 /// The header, the handles and a sphere for each object (`ssr.comp` `Props`).
 pub(crate) const BOUNDS_BYTES: u64 = 16 * (9 + MOST_OBJECTS as u64);
@@ -341,7 +395,7 @@ pub(crate) fn vertices() -> Vec<f32> {
         for v in o.model.iter().flatten() {
             let (p, n) = placed(o, v);
             out.extend([0.0; 4]);
-            out.extend([o.colour[0], o.colour[1], o.colour[2], o.metal]);
+            out.extend([o.colour[0] * v.colour[0], o.colour[1] * v.colour[1], o.colour[2] * v.colour[2], o.metal]);
             out.extend([0.0, 0.0, 0.0, o.rough]);
             out.extend([p[0], p[1], p[2], 2.0]);
             out.extend([v.uv[0], v.uv[1], 0.0, 0.0]);
@@ -376,24 +430,31 @@ fn numbers<const N: usize>(words: &[&str]) -> Result<[f32; N], String> {
     <[f32; N]>::try_from(v).map_err(|_| USAGE.into())
 }
 
+const LARGEST: u64 = 512 << 20;
+
 fn model(what: &str) -> Result<Vec<Triangle>, String> {
     Ok(match what {
         "ball" => ball(32, 64),
         "block" => block(),
         "cylinder" => cylinder(64),
         file => {
+            if std::fs::metadata(file).is_ok_and(|m| m.len() > LARGEST) {
+                return Err(format!("{file}: it is too large"));
+            }
             let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
             let lower = file.to_lowercase();
             let mut m = if lower.ends_with(".obj") {
                 obj(&String::from_utf8_lossy(&bytes))
             } else if lower.ends_with(".stl") {
                 stl(&bytes)
+            } else if lower.ends_with(".glb") {
+                glb::read(&bytes)
             } else {
-                Err("only .obj and .stl files so far".into())
+                Err("only .glb, .obj and .stl files".into())
             }
             .map_err(|e| format!("{file}: {e}"))?;
             fit(&mut m);
-            m
+            fewer(m, MOST_IN_MODEL)
         }
     })
 }
@@ -423,7 +484,7 @@ pub(crate) fn control(args: &[&str], camera: Option<edit::Camera>) -> Result<Str
             // A file by its whole path: the next start may be from elsewhere.
             let from = std::fs::canonicalize(what).ok().and_then(|p| p.to_str().map(String::from)).filter(|_| what.contains('.')).unwrap_or_else(|| what.to_string());
             let name = edit::first_name(what);
-            s.objects.push(Object { name, from, model: Arc::new(m), at, size: [4.0; 3], turn: [0.0; 3], colour: [0.8; 3], metal: 0.0, rough: 0.4, hidden: false });
+            s.objects.push(Object { name, from, model: Arc::new(m), at, size: [4.0; 3], turn: [0.0; 3], colour: if what.contains('.') { WHITE } else { [0.8; 3] }, metal: 0.0, rough: 0.4, hidden: false });
         }
         ["remove", n] => {
             let mut s = scene();
@@ -500,6 +561,21 @@ mod tests {
         assert_eq!(a[0][0].uv, [0.0, 1.0]);
         assert_eq!(obj(&format!("{square}f -4/-1 -3/-1 -2/-1 -1/-1\n")).unwrap(), a);
         assert_eq!(obj(&format!("{square}vn 0 0 3\nf 1//1 2//1 3//1\n")).unwrap()[0][1].normal, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn a_model_of_too_many_triangles_keeps_its_shape_and_colour() {
+        let mut m = ball(128, 256);
+        m.iter_mut().flatten().for_each(|v| v.colour = [0.2, 0.4, 0.6]);
+        fit(&mut m);
+        let few = fewer(m.clone(), 5000);
+        assert!(few.len() <= 5000 && few.len() > 1500, "{}", few.len());
+        for v in few.iter().flatten() {
+            let r = dot(v.at, v.at).sqrt();
+            assert!((r - 0.5).abs() < 0.03, "{r}");
+            assert_eq!(v.colour, [0.2, 0.4, 0.6]);
+        }
+        assert_eq!(fewer(m.clone(), m.len()).len(), m.len());
     }
 
     #[test]

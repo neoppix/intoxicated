@@ -6,11 +6,13 @@
 use super::paint::{Canvas, Colour, Rect, Weight};
 use super::*;
 use crate::android::rt::props::edit::{self, Look, Shown, Tool};
+use crate::android::rt::props::files;
 use crate::android::rt::trace::camera;
 
 #[path = "objects.rs"]
 mod objects;
 use objects::{Field, Over, Typed, What};
+use std::path::PathBuf;
 
 const CELL: f32 = 56.0;
 const TALL: f32 = 52.0;
@@ -22,6 +24,7 @@ const BELOW: f32 = 84.0;
 pub(super) enum Do {
     Use(Tool),
     Add(&'static str),
+    Model,
     Snap,
     Undo,
     Redo,
@@ -31,7 +34,7 @@ pub(super) enum Do {
 }
 
 /// Each with its word and its key; `None` leaves a gap.
-const BAR: [Option<(Do, &str, &str)>; 17] = [
+const BAR: [Option<(Do, &str, &str)>; 18] = [
     Some((Do::Use(Tool::Select), "Select", "1")),
     Some((Do::Use(Tool::Move), "Move", "2")),
     Some((Do::Use(Tool::Turn), "Turn", "3")),
@@ -40,6 +43,7 @@ const BAR: [Option<(Do, &str, &str)>; 17] = [
     Some((Do::Add("ball"), "Ball", "")),
     Some((Do::Add("block"), "Block", "")),
     Some((Do::Add("cylinder"), "Cylinder", "")),
+    Some((Do::Model, "Model", "")),
     None,
     Some((Do::Snap, "Snap", "G")),
     Some((Do::Undo, "Undo", "^Z")),
@@ -69,18 +73,22 @@ struct Bar {
     row: Option<Over>,
     chosen: Option<usize>,
     listed: Option<objects::Painted>,
+    /// The model files to choose from, while they are in the list's place.
+    files: Option<Vec<PathBuf>>,
     /// Keys that went down as ours, until they are let go.
     keys: Vec<u64>,
-    drawn: Option<(Shown, Option<Do>, (u32, u32))>,
+    drawn: Option<(Shown, Option<Do>, (u32, u32), bool)>,
     fonts: Option<Fonts>,
 }
 
 static BAR_STATE: Mutex<Bar> =
-    Mutex::new(Bar { hover: None, inside: false, down: false, hidden: false, slides: None, over: None, painted: None, field: None, from: 0, row: None, chosen: None, listed: None, keys: Vec::new(), drawn: None, fonts: None });
+    Mutex::new(Bar { hover: None, inside: false, down: false, hidden: false, slides: None, over: None, painted: None, field: None, from: 0, row: None, chosen: None, listed: None, files: None, keys: Vec::new(), drawn: None, fonts: None });
 static ON: AtomicBool = AtomicBool::new(false);
 static BAR_FRAME: Mutex<Option<Arc<Frame>>> = Mutex::new(None);
 static PANEL_FRAME: Mutex<Option<Arc<Frame>>> = Mutex::new(None);
 static LIST_FRAME: Mutex<Option<Arc<Frame>>> = Mutex::new(None);
+/// What became of the last model, for the foot of the list.
+static NOTE: Mutex<String> = Mutex::new(String::new());
 
 pub(super) fn on() -> bool {
     ON.load(Relaxed)
@@ -113,7 +121,8 @@ pub(super) fn set_on(v: bool) {
     let mut b = lock(&BAR_STATE);
     (b.hover, b.inside, b.down, b.hidden, b.drawn) = (None, false, false, false, None);
     (b.slides, b.over, b.painted) = (None, None, None);
-    (b.field, b.row, b.listed, b.from) = (None, None, None, 0);
+    (b.field, b.row, b.listed, b.from, b.files) = (None, None, None, 0, None);
+    lock(&NOTE).clear();
     no_frames();
 }
 
@@ -151,6 +160,7 @@ fn run(d: Do) {
     let done = match d {
         Do::Use(t) => Ok(edit::set_tool(t)),
         Do::Add(what) => edit::add(what, camera()),
+        Do::Model => Ok(flip_files()),
         Do::Snap => Ok(edit::flip_snap()),
         Do::Undo => Ok(edit::step(true)),
         Do::Redo => Ok(edit::step(false)),
@@ -161,6 +171,46 @@ fn run(d: Do) {
     if let Err(why) = done {
         println!("[android] build tools: {why}");
     }
+}
+
+/// Shows the model files in the list's place, or the objects again.
+fn flip_files() {
+    let files = if lock(&BAR_STATE).files.is_some() { None } else { Some(files::list()) };
+    lock(&NOTE).clear();
+    let mut b = lock(&BAR_STATE);
+    (b.files, b.from, b.row) = (files, 0, None);
+}
+
+/// Reads file `i` of those shown and puts it in front of the camera. Not on
+/// this thread, which the game waits for.
+fn take_file(i: usize) {
+    let Some(file) = lock(&BAR_STATE).files.as_ref().and_then(|f| f.get(i).cloned()) else { return };
+    let name = file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    *lock(&NOTE) = format!("Reading {name}");
+    let read = move || {
+        let done = file.to_str().ok_or_else(|| "its name is not readable".to_string()).and_then(|f| edit::add(f, camera()));
+        match done {
+            Ok(()) => {
+                lock(&NOTE).clear();
+                lock(&BAR_STATE).files = None;
+            }
+            Err(why) => {
+                println!("[android] build tools: {why}");
+                // Without the path before it, which is long.
+                let why = file.to_str().and_then(|f| why.strip_prefix(f)?.strip_prefix(": ")).unwrap_or(&why).to_string();
+                *lock(&NOTE) = why;
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("model".into()).spawn(read) {
+        *lock(&NOTE) = e.to_string();
+    }
+}
+
+/// How many rows the list has, none when it is not shown.
+fn rows_of(b: &Bar) -> Option<usize> {
+    let n = b.files.as_ref().map_or_else(|| edit::shown().objects, Vec::len);
+    (!b.hidden && (n > 0 || b.files.is_some())).then_some(n)
 }
 
 /// Whether the pointer is the build tools'.
@@ -177,7 +227,7 @@ pub(super) fn motion(x: f32, y: f32, screen: (u32, u32), game_holds: bool) -> bo
     }
     let over = if b.hidden || b.down || edit::look().is_none() { None } else { part_at(x, y, screen) };
     b.over = over;
-    b.row = if b.hidden || b.down { None } else { objects::over(x, y, screen, b.from, edit::shown().objects) };
+    b.row = rows_of(&b).filter(|_| !b.down).and_then(|n| objects::over(x, y, screen, b.from, n));
     if over.is_some() || b.row.is_some() {
         (b.inside, b.hover) = (true, None);
         return true;
@@ -193,7 +243,8 @@ pub(super) fn button(button: u32, down: bool, x: f32, y: f32, screen: (u32, u32)
     let mut b = lock(&BAR_STATE);
     let (inside, act) = if b.hidden { (false, None) } else { at(x, y, screen) };
     let part = if b.hidden || edit::look().is_none() { None } else { part_at(x, y, screen) };
-    let row = if b.hidden { None } else { objects::over(x, y, screen, b.from, edit::shown().objects) };
+    let row = rows_of(&b).and_then(|n| objects::over(x, y, screen, b.from, n));
+    let choosing = b.files.is_some();
     if button != 1 {
         return down && (inside || part.is_some() || row.is_some());
     }
@@ -215,6 +266,7 @@ pub(super) fn button(button: u32, down: bool, x: f32, y: f32, screen: (u32, u32)
         finish(&f);
     }
     match row {
+        Some(Over::Row(i) | Over::Eye(i)) if choosing => take_file(i),
         Some(Over::Row(i)) => edit::choose(i),
         Some(Over::Eye(i)) => edit::hide(i),
         _ => {}
@@ -246,10 +298,7 @@ pub(super) fn button(button: u32, down: bool, x: f32, y: f32, screen: (u32, u32)
 /// The wheel over the list.
 pub(super) fn wheel(x: f32, y: f32, detents: f32, screen: (u32, u32)) -> bool {
     let mut b = lock(&BAR_STATE);
-    let rows = edit::shown().objects;
-    if b.hidden || objects::over(x, y, screen, b.from, rows).is_none() {
-        return false;
-    }
+    let Some(rows) = rows_of(&b).filter(|n| objects::over(x, y, screen, b.from, *n).is_some()) else { return false };
     let to = objects::first(b.from, rows) as f32 - detents;
     b.from = objects::first(to.max(0.0).round() as usize, rows);
     true
@@ -414,6 +463,11 @@ fn sign(c: &mut Canvas, d: Do, x: f32, y: f32, colour: Colour) {
             path(&[(-6.0, -5.0), (-6.0, 5.0)]);
             path(&[(6.0, -5.0), (6.0, 5.0)]);
         }
+        Do::Model => {
+            path(&[(-7.0, -2.0), (-7.0, 7.0), (7.0, 7.0), (7.0, -2.0)]);
+            path(&[(0.0, -8.0), (0.0, 3.0)]);
+            path(&[(-3.5, -0.5), (0.0, 3.0), (3.5, -0.5)]);
+        }
         Do::Snap => {
             for k in [-7.0, 0.0, 7.0] {
                 path(&[(-7.0, k), (7.0, k)]);
@@ -441,7 +495,7 @@ fn sign(c: &mut Canvas, d: Do, x: f32, y: f32, colour: Colour) {
     }
 }
 
-fn draw(c: &mut Canvas, s: &Shown, hover: Option<Do>) {
+fn draw(c: &mut Canvas, s: &Shown, hover: Option<Do>, choosing: bool) {
     let w = wide();
     c.fill(Rect::new(0.0, 0.0, w, TALL), BACK);
     for (r, b) in cells() {
@@ -449,7 +503,7 @@ fn draw(c: &mut Canvas, s: &Shown, hover: Option<Do>) {
             c.fill(Rect::new(r.x + (GAP * 0.5).floor(), 10.0, 1.0, TALL - 20.0), LINE);
             continue;
         };
-        let chosen = d == Do::Use(s.tool) || d == Do::Snap && s.snap;
+        let chosen = d == Do::Use(s.tool) || d == Do::Snap && s.snap || d == Do::Model && choosing;
         let can = match d {
             Do::Undo => s.undo,
             Do::Redo => s.redo,
@@ -655,21 +709,22 @@ pub(super) fn tick(screen: (u32, u32)) {
     }
     let (rows, triangles) = edit::rows();
     let chosen = rows.iter().position(|r| r.selected);
-    if b.chosen != chosen {
+    if b.chosen != chosen && b.files.is_none() {
         b.chosen = chosen;
         b.from = chosen.map_or(b.from, |i| objects::to_show(i, b.from));
     }
-    let list = Some((rows, triangles, b.from, b.row, screen));
+    let files = b.files.as_ref().map(|f| f.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect());
+    let list = Some(objects::Painted { rows, triangles, files, note: lock(&NOTE).clone(), from: b.from, over: b.row, screen });
     if b.listed != list {
         *lock(&LIST_FRAME) = list.as_ref().and_then(|p| objects::paint(p, b.fonts.as_mut()));
         b.listed = list;
     }
-    let now = (edit::shown(), b.hover, screen);
+    let now = (edit::shown(), b.hover, screen, b.files.is_some());
     if b.drawn == Some(now) {
         return;
     }
     let mut c = Canvas::new(wide(), TALL, scale(screen), b.fonts.as_mut());
-    draw(&mut c, &now.0, now.1);
+    draw(&mut c, &now.0, now.1, now.3);
     let (w, h, pixels) = (c.w as u32, c.h as u32, c.pixels);
     b.drawn = Some(now);
     let (x, y) = corner(screen);
@@ -683,7 +738,10 @@ pub(super) fn list(screen: (u32, u32)) -> String {
     let panel = edit::look().map_or(String::new(), |_| {
         parts().iter().map(|(r, p)| format!("{p:?}@{:.0},{:.0} ", px + (r.x + r.w * 0.5) * s, py + (r.y + r.h * 0.5) * s)).collect()
     });
-    let panel = panel + &objects::places(screen, lock(&BAR_STATE).from, edit::shown().objects);
+    let panel = panel + &{
+        let b = lock(&BAR_STATE);
+        objects::places(screen, b.from, rows_of(&b).unwrap_or(0))
+    };
     let (x, y) = corner(screen);
     panel + &cells().filter_map(|(r, b)| b.map(|b| format!("{}@{:.0},{:.0}", b.1, x + (r.x + r.w * 0.5) * s, y + TALL * 0.5 * s))).collect::<Vec<_>>().join(" ")
 }

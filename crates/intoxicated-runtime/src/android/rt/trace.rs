@@ -947,6 +947,20 @@ impl Fns {
 }
 
 const RING: usize = 16;
+/// The most memory the own objects' triangles wait in. While a large scene is
+/// dragged about it is then sent less often than every frame.
+const MOST_UPLOAD: u64 = 128 << 20;
+
+/// One version of the own objects' triangles, in memory the card copies from.
+struct Upload {
+    buffer: Owned,
+    at: usize,
+    room: u64,
+    version: u64,
+    triangles: usize,
+    /// The frame that copied from it last (`Gpu::recorded`).
+    used: u64,
+}
 const STAMPS: usize = 8;
 const WINDOW: usize = 512;
 
@@ -1025,9 +1039,9 @@ struct Gpu {
     emitters: Owned,
     /// The owner's own objects: their triangles, one part a frame in flight
     /// (host-visible; which version each holds), and their bounds.
-    props: Owned,
-    props_ptr: usize,
-    props_held: [u64; RING],
+    props: Vec<Upload>,
+    /// Frames recorded, for `Upload::used`.
+    recorded: u64,
     prop_bounds: Owned,
     /// The reflections' history, this frame's and the last one's, and the
     /// pixels it has room for.
@@ -1179,7 +1193,6 @@ impl Gpu {
             self.gi_filtered[0],
             self.gi_filtered[1],
             self.emitters,
-            self.props,
             self.prop_bounds,
             self.refl[0],
             self.refl[1],
@@ -1195,7 +1208,10 @@ impl Gpu {
             self.sun[1],
             self.readback,
             self.cache_copy,
-        ] {
+        ]
+        .into_iter()
+        .chain(self.props.iter().map(|u| u.buffer))
+        {
             if o.buffer != 0 {
                 (self.buffers.destroy_buffer)(d, o.buffer, none);
             }
@@ -1203,6 +1219,64 @@ impl Gpu {
                 (self.buffers.free_memory)(d, o.memory, none);
             }
         }
+    }
+
+    /// Makes sure the own objects' triangles lie where the frame can copy them
+    /// from, and says which of `props` that is. When there is no room for the
+    /// newest version it is the one before, if that has as many: the
+    /// objects' ranges are told apart by where they start.
+    fn upload(&mut self, own: &props::Own) -> Result<usize, String> {
+        let now = self.recorded;
+        let i = match self.props.iter().position(|u| u.version == own.version) {
+            Some(i) => i,
+            None => match self.send(own) {
+                Ok(i) => i,
+                Err(why) => (0..self.props.len()).filter(|&i| self.props[i].version != 0 && self.props[i].triangles == own.triangles).max_by_key(|&i| self.props[i].version).ok_or(why)?,
+            },
+        };
+        self.props[i].used = now;
+        Ok(i)
+    }
+
+    /// Writes the triangles into memory that no frame on its way reads.
+    fn send(&mut self, own: &props::Own) -> Result<usize, String> {
+        let now = self.recorded;
+        let bytes = own.triangles as u64 * capture::TRIANGLE_BYTES;
+        let free = |u: &Upload| u.used + RING as u64 <= now;
+        let i = match self.props.iter().position(|u| free(u) && u.room >= bytes) {
+            Some(i) => i,
+            None => {
+                let d = self.device as Dev;
+                // Small ones make way for one that is large enough.
+                while let Some(i) = self.props.iter().position(free) {
+                    let old = self.props.swap_remove(i).buffer;
+                    // SAFETY: ours, and no frame reads it any more.
+                    (self.buffers.destroy_buffer)(d, old.buffer, std::ptr::null());
+                    (self.buffers.free_memory)(d, old.memory, std::ptr::null());
+                }
+                let room = bytes.next_multiple_of(1 << 20);
+                if self.props.iter().map(|u| u.room).sum::<u64>() + room > MOST_UPLOAD {
+                    return Err("frames on their way still hold all the memory for them".into());
+                }
+                // SAFETY: a new buffer of this device's.
+                let buffer = make_buffer(&self.buffers, d, &memory_types()?, room, USAGE_TRANSFER_SRC, true)?;
+                let mut at = std::ptr::null_mut();
+                // SAFETY: its memory was just made and can be mapped.
+                let mapped = check((self.buffers.map_memory)(d, buffer.memory, 0, room, 0, &mut at), "vkMapMemory");
+                // One that could not be mapped has no room and is cleared away.
+                let room = if mapped.is_ok() { room } else { 0 };
+                self.props.push(Upload { buffer, at: at as usize, room, version: 0, triangles: 0, used: 0 });
+                mapped?;
+                self.props.len() - 1
+            }
+        };
+        let floats = props::vertices();
+        let n = floats.len().min(bytes as usize / 4);
+        let u = &mut self.props[i];
+        // SAFETY: our mapping of `room` bytes, which no frame reads.
+        unsafe { std::ptr::copy_nonoverlapping(floats.as_ptr(), u.at as *mut f32, n) };
+        (u.version, u.triangles) = (own.version, own.triangles);
+        Ok(i)
     }
 
     fn barrier(&self, cmd: *mut c_void, src_stage: u32, src: u32) {
@@ -1292,9 +1366,8 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         gi_room: if gi_requested() { GI_BYTES * blocks_of(room) } else { 64 },
         gi_filtered: [Owned::default(); 2],
         emitters: Owned::default(),
-        props: Owned::default(),
-        props_ptr: 0,
-        props_held: [0; RING],
+        props: Vec::new(),
+        recorded: 0,
         prop_bounds: Owned::default(),
         refl: [Owned::default(); 2],
         world: Owned::default(),
@@ -1879,9 +1952,21 @@ pub(crate) fn record(
     let (xfb, capacity, bytes) = (cap.xfb, cap.capacity, cap.bytes);
     let captured = bytes / capture::TRIANGLE_BYTES;
     let own = props::frame((capacity / capture::TRIANGLE_BYTES).saturating_sub(captured) as usize);
-    let triangles = captured + own.as_ref().map_or(0, |o| o.triangles as u64);
     let st = &mut *st;
     let g = st.gpus.iter_mut().find(|g| g.device == device).expect("made above");
+    // Without room for them only the objects are missing.
+    let (own, own_at) = match own.map(|o| g.upload(&o).map(|at| (o, at))) {
+        Some(Ok((o, at))) => (Some(o), at),
+        None => (None, 0),
+        Some(Err(why)) => {
+            let line = format!("the own objects are not drawn: {why}");
+            if st.reported.insert(line.clone()) {
+                println!("[android] vulkan: rt: {line}");
+            }
+            (None, 0)
+        }
+    };
+    let triangles = captured + own.as_ref().map_or(0, |o| o.triangles as u64);
     if g.xfb != xfb {
         return Err("the capture buffer changed".into());
     }
@@ -1897,6 +1982,7 @@ pub(crate) fn record(
     let n = sort_size(triangles + cached_last, g.keys as u64);
     let slot = g.next_slot;
     g.next_slot = (slot + 1) % RING;
+    g.recorded += 1;
     if let Some((b, t, parts)) = g.collect(slot, period_ns, mask) {
         let [p0, p1, p2, p3, p4, p5] = &mut st.stats.parts_ms;
         for (q, v) in [
@@ -2209,24 +2295,9 @@ pub(crate) fn record(
     g.barrier(cmd, STAGE_TRANSFER | STAGE_COMPUTE, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE);
     // The owner's own objects after the captured triangles.
     if let Some(own) = &own {
-        let part = props::MOST_IN_ALL as u64 * capture::TRIANGLE_BYTES;
-        if g.props.buffer == 0 {
-            let types = memory_types()?;
-            g.props = make_buffer(&g.buffers, g.device as Dev, &types, part * RING as u64, USAGE_TRANSFER_SRC, true)?;
-            let mut mapped = std::ptr::null_mut();
-            check((g.buffers.map_memory)(g.device as Dev, g.props.memory, 0, part * RING as u64, 0, &mut mapped), "vkMapMemory")?;
-            g.props_ptr = mapped as usize;
-        }
-        if g.props_held[slot] != own.version {
-            let floats = props::vertices();
-            let floats = &floats[..floats.len().min(own.triangles * capture::TRIANGLE_BYTES as usize / 4)];
-            // SAFETY: our mapping, this slot's part of it, which the frame
-            // that used it last (RING frames ago) has done with.
-            unsafe { std::ptr::copy_nonoverlapping(floats.as_ptr(), (g.props_ptr + slot * part as usize) as *mut f32, floats.len()) };
-            g.props_held[slot] = own.version;
-        }
-        let region = [slot as u64 * part, bytes, own.triangles as u64 * capture::TRIANGLE_BYTES];
-        (g.buffers.copy_buffer)(cmd, g.props.buffer, g.xfb, 1, region.as_ptr());
+        let source = g.props[own_at].buffer.buffer;
+        let region = [0, bytes, own.triangles as u64 * capture::TRIANGLE_BYTES];
+        (g.buffers.copy_buffer)(cmd, source, g.xfb, 1, region.as_ptr());
         let bounds = props::bounds(captured as u32, camera_of(st.stats.fit));
         (f.cmd_update_buffer)(cmd, g.prop_bounds.buffer, 0, 16 * bounds.len() as u64, bounds.as_ptr().cast());
         g.barrier(cmd, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE);

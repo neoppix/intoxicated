@@ -19,12 +19,23 @@ pub(super) enum Over {
     Back,
 }
 
-/// What the list is painted from: the rows, the triangles, the first row
-/// shown and what the pointer is over.
-pub(super) type Painted = (Vec<Row>, usize, usize, Option<Over>, (u32, u32));
+/// What the list is painted from.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct Painted {
+    pub rows: Vec<Row>,
+    pub triangles: usize,
+    /// The model files to choose from, shown in place of the objects.
+    pub files: Option<Vec<String>>,
+    pub note: String,
+    /// The first row shown.
+    pub from: usize,
+    pub over: Option<Over>,
+    pub screen: (u32, u32),
+}
 
 fn high(rows: usize) -> f32 {
-    HEAD + rows.min(SHOWN) as f32 * ROW + 24.0
+    // One without rows says where files go.
+    HEAD + rows.clamp(2, SHOWN) as f32 * ROW + 24.0
 }
 
 fn list_corner(screen: (u32, u32)) -> (f32, f32) {
@@ -44,7 +55,7 @@ pub(super) fn to_show(i: usize, now: usize) -> usize {
 pub(super) fn over(x: f32, y: f32, screen: (u32, u32), from: usize, rows: usize) -> Option<Over> {
     let ((cx, cy), s) = (list_corner(screen), scale(screen));
     let (x, y) = ((x - cx) / s, (y - cy) / s);
-    if rows == 0 || !Rect::new(0.0, 0.0, WIDE, high(rows)).has(x, y) {
+    if !Rect::new(0.0, 0.0, WIDE, high(rows)).has(x, y) {
         return None;
     }
     let row = ((y - HEAD) / ROW).floor();
@@ -78,22 +89,31 @@ fn fitted(c: &Canvas, text: &str, wide: f32) -> String {
     t
 }
 
-pub(super) fn paint(p: &Painted, fonts: Option<&mut Fonts>) -> Option<Arc<Frame>> {
-    let (rows, triangles, from, over, screen) = p;
-    if rows.is_empty() {
-        return None;
+fn paint_files(c: &mut Canvas, p: &Painted, files: &[String]) {
+    c.text(INSET, 14.0, 13.0, Weight::Bold, TEXT, "Models");
+    c.text_right(WIDE - INSET, 14.0, 11.0, Weight::Medium, DIM, &files.len().to_string());
+    if files.is_empty() {
+        c.text(INSET, HEAD + 14.0, 12.0, Weight::Medium, TEXT, "No .glb, .obj or .stl file in");
+        c.text(INSET, HEAD + 32.0, 12.0, Weight::Medium, TEXT, "Downloads or the models folder");
     }
-    let tall = high(rows.len());
-    let mut canvas = Canvas::new(WIDE, tall, scale(*screen), fonts);
-    let c = &mut canvas;
-    c.fill(Rect::new(0.0, 0.0, WIDE, tall), BACK);
-    c.fill(Rect::new(0.0, 0.0, WIDE, HEAD), RAISED);
-    c.text(INSET, 14.0, 13.0, Weight::Bold, TEXT, "Objects");
-    c.text_right(WIDE - INSET, 14.0, 11.0, Weight::Medium, DIM, &format!("{} of {MOST_OBJECTS}", rows.len()));
-    let from = first(*from, rows.len());
-    for (k, (i, r)) in rows.iter().enumerate().skip(from).take(SHOWN).enumerate() {
+    let from = first(p.from, files.len());
+    for (k, (i, f)) in files.iter().enumerate().skip(from).take(SHOWN).enumerate() {
         let y = HEAD + k as f32 * ROW;
-        let lit = matches!(over, Some(Over::Row(o) | Over::Eye(o)) if *o == i);
+        if matches!(p.over, Some(Over::Row(o) | Over::Eye(o)) if o == i) {
+            c.fill(Rect::new(1.0, y, WIDE - 2.0, ROW), HOVER);
+        }
+        let name = fitted(c, f, WIDE - 2.0 * INSET);
+        c.text(INSET, y + 11.0, 12.0, Weight::Medium, TEXT, &name);
+    }
+}
+
+fn paint_objects(c: &mut Canvas, p: &Painted) {
+    c.text(INSET, 14.0, 13.0, Weight::Bold, TEXT, "Objects");
+    c.text_right(WIDE - INSET, 14.0, 11.0, Weight::Medium, DIM, &format!("{} of {MOST_OBJECTS}", p.rows.len()));
+    let from = first(p.from, p.rows.len());
+    for (k, (i, r)) in p.rows.iter().enumerate().skip(from).take(SHOWN).enumerate() {
+        let y = HEAD + k as f32 * ROW;
+        let lit = matches!(p.over, Some(Over::Row(o) | Over::Eye(o)) if o == i);
         let back = if r.selected { FILL } else if lit { HOVER } else { BACK };
         c.fill(Rect::new(1.0, y, WIDE - 2.0, ROW), back);
         c.fill(Rect::new(INSET, y + 6.0, 10.0, 10.0), LINE);
@@ -102,19 +122,45 @@ pub(super) fn paint(p: &Painted, fonts: Option<&mut Fonts>) -> Option<Arc<Frame>
         let ink = if r.hidden { DIM } else { TEXT };
         let name = fitted(c, &r.name, WIDE - EYE - 30.0);
         c.text(INSET + 18.0, y + 11.0, 12.0, Weight::Medium, ink, &name);
-        let bright = *over == Some(Over::Eye(i));
+        let bright = p.over == Some(Over::Eye(i));
         eye(c, WIDE - EYE * 0.5, y + 11.0, r.hidden, if bright { TEXT } else { DIM });
     }
-    if rows.len() > SHOWN {
-        let (all, area) = (rows.len() as f32, SHOWN as f32 * ROW);
-        c.fill(Rect::new(WIDE - 3.0, HEAD + area * from as f32 / all, 2.0, area * SHOWN as f32 / all), FILL_HOVER);
+}
+
+pub(super) fn paint(p: &Painted, fonts: Option<&mut Fonts>) -> Option<Arc<Frame>> {
+    let rows = p.files.as_ref().map_or(p.rows.len(), Vec::len);
+    if rows == 0 && p.files.is_none() {
+        return None;
+    }
+    let tall = high(rows);
+    let mut canvas = Canvas::new(WIDE, tall, scale(p.screen), fonts);
+    let c = &mut canvas;
+    c.fill(Rect::new(0.0, 0.0, WIDE, tall), BACK);
+    c.fill(Rect::new(0.0, 0.0, WIDE, HEAD), RAISED);
+    match &p.files {
+        Some(f) => paint_files(c, p, f),
+        None => paint_objects(c, p),
+    }
+    if rows > SHOWN {
+        let (all, area) = (rows as f32, SHOWN as f32 * ROW);
+        c.fill(Rect::new(WIDE - 3.0, HEAD + area * first(p.from, rows) as f32 / all, 2.0, area * SHOWN as f32 / all), FILL_HOVER);
     }
     c.fill(Rect::new(0.0, tall - 24.0, WIDE, 1.0), LINE);
-    c.text(INSET, tall - 12.0, 11.0, Weight::Medium, DIM, &format!("{triangles} of {MOST_IN_ALL} triangles"));
+    let foot = if !p.note.is_empty() {
+        p.note.clone()
+    } else if let Some(f) = &p.files {
+        let dir = crate::android::rt::props::files::folder().to_string_lossy().into_owned();
+        let home = std::env::var("HOME").unwrap_or_default();
+        if f.is_empty() { dir.strip_prefix(&home).map_or(dir.clone(), |d| format!("~{d}")) } else { "The newest first".to_string() }
+    } else {
+        format!("{} of {MOST_IN_ALL} triangles", p.triangles)
+    };
+    let foot = fitted(c, &foot, WIDE - 2.0 * INSET);
+    c.text(INSET, tall - 12.0, 11.0, Weight::Medium, if p.note.is_empty() { DIM } else { TEXT }, &foot);
     for r in [Rect::new(0.0, 0.0, WIDE, 1.0), Rect::new(0.0, tall - 1.0, WIDE, 1.0), Rect::new(0.0, 0.0, 1.0, tall), Rect::new(WIDE - 1.0, 0.0, 1.0, tall)] {
         c.fill(r, LINE);
     }
-    let ((x, y), w, h) = (list_corner(*screen), c.w as u32, c.h as u32);
+    let ((x, y), w, h) = (list_corner(p.screen), c.w as u32, c.h as u32);
     Some(Arc::new(Frame { version: next_version(), x: x as u32, y: y as u32, w, h, pixels: canvas.pixels }))
 }
 
@@ -225,7 +271,7 @@ mod tests {
             // 60 is past the end: 52 is the first of the last twelve.
             assert_eq!((at(50.0, 0.0), at(WIDE - 5.0, 11.0)), (Some(Over::Row(52)), Some(Over::Eye(63))));
             assert_eq!(over(x + 5.0, y + 5.0, screen, 0, 3), Some(Over::Back));
-            assert_eq!((over(x + 5.0, y - 2.0, screen, 0, 3), over(x + 5.0, y + 5.0, screen, 0, 0)), (None, None));
+            assert_eq!((over(x + 5.0, y - 2.0, screen, 0, 3), over(x + 5.0, y + 5.0, screen, 0, 0)), (None, Some(Over::Back)));
         }
     }
 

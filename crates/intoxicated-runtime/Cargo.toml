@@ -49,6 +49,10 @@ crc32fast = "1"
 # The shader menu's text (`android::menu`), drawn from Roblox's own typeface
 # in the APK. Pure Rust.
 fontdue = "0.9"
+# The pictures in models the build tools read (`android::rt::props::glb`).
+# Pure Rust.
+png = "0.18"
+zune-jpeg = "0.5"
 # syscall_sites decodes libroblox's code to find its raw `syscall`
 # instructions. Decoder only: no formatter, encoder or instruction tables.
 # syscall_sites::DECODER names this version in its cache files.
