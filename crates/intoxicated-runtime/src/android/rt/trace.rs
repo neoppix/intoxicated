@@ -128,8 +128,9 @@ const PIPELINES: usize = 18;
 /// triangles to trace, 9 the cache, 10 this frame's draws, 11 its textures
 /// by serial, 12 the environment, 13 and 14 the indirect light, 15 and 16
 /// the filtered indirect light, 17 the triangles that give off light, 18
-/// and 19 the reflections' history, 20 the Neon lights per screen tile.
-const BINDINGS: [u32; 26] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26];
+/// and 19 the reflections' history, 20 the Neon lights per screen tile, 27
+/// the world's light.
+const BINDINGS: [u32; 27] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
 /// Captured draws a frame the motion can match (`capture::frame_motion_draws`).
 const MAX_MOTION_DRAWS: usize = 4096;
 /// Screen tiles of the Neon light lists (`LIGHT_TILE` in ssr.comp), and
@@ -138,6 +139,8 @@ const LIGHT_TILE: u32 = 16;
 const TILE_BYTES: u64 = 8 * 8;
 /// Bytes of the reflections' history a pixel (`ssr.comp` `refl_a`).
 const REFL_BYTES: u64 = 16;
+/// The world's light (`ssr.comp` `WORLD_CELLS`): 131072 cells, 16 bytes each.
+const WORLD_BYTES: u64 = 16 * 131072;
 /// Bytes of the indirect light a 2 by 2 block.
 const GI_BYTES: u64 = 32;
 /// The environment: 256 by 256 directions, 16 bytes each.
@@ -291,6 +294,21 @@ const FLAG_TERRAIN: u32 = 1 << 17;
 const FLAG_GRID: u32 = 1 << 18;
 /// The engine's cube map of the sky is bound (`ssr.comp` `engine_sky`).
 const FLAG_SKY: u32 = 1 << 20;
+/// The indirect light is kept for places off the screen too (`ssr.comp`
+/// `world_light`): on unless `INTOXICATED_RT_WORLD=0`; devctl `rt world
+/// on|off`.
+pub const WORLD_ENV: &str = "INTOXICATED_RT_WORLD";
+const FLAG_WORLD: u32 = 1 << 25;
+static WORLD_ON: OnceLock<AtomicBool> = OnceLock::new();
+
+fn world_switch() -> &'static AtomicBool {
+    WORLD_ON.get_or_init(|| AtomicBool::new(std::env::var(WORLD_ENV).map_or(true, |v| v.trim() != "0")))
+}
+
+pub(crate) fn set_world(on: bool) {
+    world_switch().store(on, Relaxed);
+}
+
 /// Mirrors in mirrors: how many times more a reflection ray goes on from a
 /// surface that reflects itself, 0 to 15 (10 unless `INTOXICATED_RT_BOUNCES`
 /// says; devctl `rt bounces N`). In the flags' bits 21 to 24.
@@ -705,6 +723,8 @@ struct Gpu {
     /// The reflections' history, this frame's and the last one's, and the
     /// pixels it has room for.
     refl: [Owned; 2],
+    /// The indirect light at places in the world, on the screen or not.
+    world: Owned,
     pixel_room: u64,
     /// The Neon lights per screen tile, and the tiles it has room for.
     tiles: Owned,
@@ -948,6 +968,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         gi_filtered: [Owned::default(); 2],
         emitters: Owned::default(),
         refl: [Owned::default(); 2],
+        world: Owned::default(),
         // Room for 3440x1440 at least, so a window made fullscreen there
         // keeps its reflections' history.
         pixel_room: extent[0].max(3440) as u64 * extent[1].max(1440) as u64,
@@ -1175,6 +1196,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         make_buffer(&g.buffers, d, &types, REFL_BYTES * g.pixel_room, usage, false)?,
         make_buffer(&g.buffers, d, &types, REFL_BYTES * g.pixel_room, usage, false)?,
     ];
+    g.world = make_buffer(&g.buffers, d, &types, WORLD_BYTES, usage, false)?;
     g.tiles = make_buffer(&g.buffers, d, &types, 2 * TILE_BYTES * g.tile_room, usage, false)?;
     g.motion_draws = make_buffer(&g.buffers, d, &types, 16 * MAX_MOTION_DRAWS as u64, usage, false)?;
     g.tri_marks = make_buffer(&g.buffers, d, &types, 2 * 16 * listed(), usage, false)?;
@@ -1318,6 +1340,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         DescriptorBufferInfo { buffer: g.block_motion.buffer, offset: 0, range: 8 * g.block_room },
         DescriptorBufferInfo { buffer: g.gi_px[0].buffer, offset: 0, range: g.gi_px_room },
         DescriptorBufferInfo { buffer: g.gi_px[1].buffer, offset: 0, range: g.gi_px_room },
+        DescriptorBufferInfo { buffer: g.world.buffer, offset: 0, range: WORLD_BYTES },
     ];
     let writes: Vec<WriteDescriptorSet> = infos
         .iter()
@@ -1529,6 +1552,7 @@ pub(crate) fn record(
         (f.cmd_fill_buffer)(cmd, g.globals.buffer, 16, GLOBALS_BYTES - 16, 0);
         (f.cmd_fill_buffer)(cmd, g.slots.buffer, 0, SLOT_BYTES * slots() as u64, 0);
         (f.cmd_fill_buffer)(cmd, g.env.buffer, 0, ENV_BYTES, 0);
+        (f.cmd_fill_buffer)(cmd, g.world.buffer, 0, WORLD_BYTES, 0);
         (f.cmd_fill_buffer)(cmd, g.no_frame_block.buffer, 0, FRAME_BLOCK_BYTES, 0);
     }
     // The per-block buffers, when the blocks' size changed (their
@@ -1748,6 +1772,9 @@ pub(crate) fn record(
         tp.flags |= FLAG_SKY;
     }
     tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
+    if world_switch().load(Relaxed) {
+        tp.flags |= FLAG_WORLD;
+    }
     let gi_run = gi_on() && g.gi_room >= GI_BYTES * blocks_of(extent);
     if gi_run {
         tp.flags |= FLAG_GI;
@@ -1875,6 +1902,9 @@ pub(crate) fn record_gi_apply(cmd: *mut c_void, device: usize, ssr_set: u64, par
         tp.flags |= FLAG_SKY;
     }
     tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
+    if world_switch().load(Relaxed) {
+        tp.flags |= FLAG_WORLD;
+    }
     if gi {
         tp.flags |= FLAG_GI;
     }
@@ -2009,7 +2039,7 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} sky={} bounces={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         SHADES[shade().load(Relaxed)],
@@ -2018,6 +2048,7 @@ pub(crate) fn stats_line() -> String {
         s.materials,
         if s.sky { "bound" } else { "none" },
         bounces().load(Relaxed),
+        if world_switch().load(Relaxed) { "on" } else { "off" },
         if env_on() { "on" } else { "off" },
         if gi_on() { "on" } else { "off" },
         gi_gain(),

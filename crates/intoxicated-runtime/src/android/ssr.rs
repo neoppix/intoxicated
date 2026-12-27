@@ -279,7 +279,7 @@ const NOT_A_LOOK: [&str; 3] = ["steps", "thickness", "fov"];
 /// The looks, the default first. Only the default was tuned in game, on
 /// Timebomb Duels; the others are starting points whose look is INFERRED
 /// (`ssr look wet_road` was applied live there, not judged).
-pub(crate) const LOOKS: [Look; 5] = [
+pub(crate) const LOOKS: [Look; 6] = [
     Look {
         name: "competitive",
         description: "Faint and soft, on floors only: depth without drawing the eye. Tuned for competitive play.",
@@ -303,6 +303,11 @@ pub(crate) const LOOKS: [Look; 5] = [
         values: &[("intensity", [0.9; 3]), ("roughness", [0.0; 3]), ("fresnel", [0.3; 3]), ("keep_colour", [0.0; 3])],
     },
     Look {
+        name: "chrome",
+        description: "Every surface a strong mirror, walls too: for showing off.",
+        values: &[("intensity", [0.95; 3]), ("roughness", [0.0; 3]), ("fresnel", [0.35; 3]), ("up_only", [0.0; 3]), ("keep_colour", [0.0; 3])],
+    },
+    Look {
         name: "puddles",
         description: "Only the flattest floors, darkened, with a strong and fairly clear reflection.",
         values: &[
@@ -323,7 +328,7 @@ pub(crate) const LOOKS: [Look; 5] = [
 
 pub(crate) const USAGE: &str = "ssr on|off|stats|get|reset|look <name>|intensity <0..1>|set <name> <value>; names: \
      intensity roughness fresnel up_only up_threshold max_distance edge_fade darken tint steps thickness fov keep_colour; \
-     looks: competitive wet_road clean_mirror puddles glossy";
+     looks: competitive wet_road clean_mirror chrome puddles glossy";
 
 /// One of the effects recorded before the swapchain pass: its switch, its
 /// knobs and looks and where their values live. [`SSR`] here,
@@ -401,7 +406,7 @@ pub(crate) struct Mode {
 
 /// The modes, for `INTOXICATED_SHADERS_MODE`, devctl `shaders mode` and the
 /// top of the Shaders page.
-pub(crate) const MODES: [Mode; 3] = [
+pub(crate) const MODES: [Mode; 4] = [
     Mode {
         name: "off",
         title: "Off",
@@ -422,13 +427,19 @@ pub(crate) const MODES: [Mode; 3] = [
                       glow, a colour split and rainbow halo like a lens, crunchy sharpening.",
         effects: [(true, "clean_mirror"), (true, "cinematic"), (true, "neon"), (true, "prism"), (true, "crunchy")],
     },
+    Mode {
+        name: "showcase",
+        title: "Showcase",
+        description: "For showing off: every surface a mirror, strong glow and sharpening, everything in focus.",
+        effects: [(true, "chrome"), (false, "playable"), (true, "neon"), (false, "subtle"), (true, "crunchy")],
+    },
 ];
 
 pub(crate) fn mode(name: &str) -> Option<&'static Mode> {
     MODES.iter().find(|m| m.name == name)
 }
 
-pub(crate) const SHADERS_USAGE: &str = "shaders [get]|mode <name>; modes: off competitive cinematic";
+pub(crate) const SHADERS_USAGE: &str = "shaders [get]|mode <name>; modes: off competitive cinematic showcase";
 
 /// `var` with the mode `var` names (by [`MODE_ENV`]) filled in for `fx`:
 /// its switch and look variables, where they are unset or blank, read as
@@ -3664,7 +3675,7 @@ mod tests {
         assert_eq!((p.edge_fade, p.thickness), (EDGE_FADE, 0.06));
         let s = parse_settings(|name| (name == LOOK_ENV).then(|| "shiny".to_string()));
         assert_eq!(s.values, KNOBS.iter().map(|k| k.default).collect::<Vec<_>>());
-        assert!(s.warnings[0].contains("is not a look (competitive wet_road clean_mirror puddles glossy)"), "{:?}", s.warnings);
+        assert!(s.warnings[0].contains("is not a look (competitive wet_road clean_mirror chrome puddles glossy)"), "{:?}", s.warnings);
     }
 
     #[test]
@@ -3827,7 +3838,7 @@ mod tests {
 
     #[test]
     fn modes_name_every_effect_and_fill_in_only_what_is_unset() {
-        assert_eq!(MODES.map(|m| m.name), ["off", "competitive", "cinematic"]);
+        assert_eq!(MODES.map(|m| m.name), ["off", "competitive", "cinematic", "showcase"]);
         for m in &MODES {
             assert!(m.title.is_ascii() && m.description.is_ascii() && !m.description.is_empty());
             assert!(SHADERS_USAGE.contains(m.name));

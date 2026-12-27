@@ -554,6 +554,12 @@ What to know before turning it on:
   brightness the screen shows such colours at on average), `mix` blends in
   a quarter of the screen's colour where the screen shows the hit, `screen`
   takes the screen's colour there; devctl `rt shade lit|own|mix|screen`.
+- The indirect light is also kept for places off the screen, in a table of
+  cells of a stud and up, and lights what the rays hit there, so it goes on
+  bouncing and does not go out as the camera turns (`INTOXICATED_RT_WORLD=0` or
+  devctl `rt world off` leaves it out). In the Timebomb Duels lobby it cost
+  nothing measurable and changed little; INFERRED: that it shows more in a
+  closed room with coloured walls or Neon.
 - Something that reflects, seen in a reflection, reflects too: the ray goes on
   until too little of it is left to see, at most 10 more times, with coarser
   textures each time (`INTOXICATED_RT_BOUNCES` or devctl

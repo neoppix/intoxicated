@@ -1353,6 +1353,126 @@ vec3 lit_linear(vec3 c, vec3 n, vec3 Hw, vec3 lift) {
     return c * c * light;
 }
 
+// The world's light: the indirect light at places around the camera, kept
+// when they leave the screen, so what bounces off a wall behind the camera
+// does not go out as the camera turns. A hash table of cells (one stud a
+// side up to 32 studs away, then twice that with each doubling), one for each
+// of the six ways a surface can face: x the key (the place, the way and the
+// cache's generation; 0 empty), y and z the light and how many samples it is
+// made of as halves, w the frame it was last used. The GI pass fills it with
+// what it finds for the pixels, and with a ray from what its rays hit out of
+// view; both take the light it holds in turn, so light goes on bouncing.
+// Flags bit 25: in use.
+layout(std430, set = 1, binding = 27) buffer World { uvec4 world[]; };
+const uint WORLD_CELLS = 131072u;
+const uint WORLD_PROBES = 4u;
+// A cell nothing used for this many frames may be taken for another.
+const uint WORLD_AGE = 600u;
+
+bool world_on() {
+    return (pc.flags & 33554432u) != 0u;
+}
+
+float world_size(vec3 X) {
+    return exp2(floor(log2(max(distance(X, cam_pos.xyz) / 32.0, 1.0))));
+}
+
+uint world_key(vec3 X, vec3 n, float size) {
+    vec3 a = abs(n);
+    uint way = a.x > a.y && a.x > a.z ? 0u : a.y > a.z ? 1u : 2u;
+    way = 2u * way + (n[way] < 0.0 ? 1u : 0u);
+    // Off the surface a little: one on the border of two cells is in one.
+    uvec3 c = uvec3(ivec3(floor((X + 0.25 * size * n) / size)));
+    uint k = hash(c.x ^ hash(c.y ^ hash(c.z ^ hash(way + 8u * uint(size) + 65536u * (gen & 0xffffu)))));
+    return max(k, 1u);
+}
+
+// The light a cell holds, and whether there is one.
+bool world_cell(uint key, out vec3 L) {
+    L = vec3(0.0);
+    for (uint i = 0u; i < WORLD_PROBES; ++i) {
+        uint at = (key + i) & (WORLD_CELLS - 1u);
+        uvec4 e = world[at];
+        if (e.x == key) {
+            L = vec3(unpackHalf2x16(e.y), unpackHalf2x16(e.z).x);
+            if (frame - e.w > 60u) {
+                world[at].w = frame;
+            }
+            return !any(isnan(L)) && !any(isinf(L));
+        }
+    }
+    return false;
+}
+
+bool world_light(vec3 X, vec3 n, out vec3 L) {
+    return world_on() && world_cell(world_key(X, n, world_size(X)), L);
+}
+
+// The same, evened out between the four cells around X on its surface.
+bool world_light_smooth(vec3 X, vec3 n, out vec3 L) {
+    L = vec3(0.0);
+    if (!world_on()) {
+        return false;
+    }
+    vec3 a = abs(n);
+    int way = a.x > a.y && a.x > a.z ? 0 : a.y > a.z ? 1 : 2;
+    int u = (way + 1) % 3, v = (way + 2) % 3;
+    float size = world_size(X);
+    vec2 f = fract(vec2(X[u], X[v]) / size - 0.5);
+    float total = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 side = vec2(i & 1, i >> 1);
+        vec3 Y = X;
+        Y[u] += (side.x - 0.5) * size;
+        Y[v] += (side.y - 0.5) * size;
+        vec2 w = mix(1.0 - f, f, side);
+        vec3 l;
+        if (w.x * w.y > 0.0 && world_cell(world_key(Y, n, size), l)) {
+            L += w.x * w.y * l;
+            total += w.x * w.y;
+        }
+    }
+    L /= max(total, 1e-4);
+    return total > 0.1;
+}
+
+void world_store(vec3 X, vec3 n, vec3 L) {
+    if (!world_on() || any(isnan(L)) || any(isinf(L))) {
+        return;
+    }
+    L = clamp(L, vec3(0.0), vec3(64.0));
+    uint key = world_key(X, n, world_size(X));
+    uint free_at = 0xffffffffu;
+    for (uint i = 0u; i < WORLD_PROBES; ++i) {
+        uint at = (key + i) & (WORLD_CELLS - 1u);
+        uvec4 e = world[at];
+        if (e.x == key) {
+            vec2 bn = unpackHalf2x16(e.z);
+            float count = min(bn.y + 1.0, 48.0);
+            vec3 old = vec3(unpackHalf2x16(e.y), bn.x);
+            L = any(isnan(old)) || any(isinf(old)) ? L : mix(old, L, 1.0 / count);
+            world[at] = uvec4(key, packHalf2x16(L.rg), packHalf2x16(vec2(L.b, count)), frame);
+            return;
+        }
+        if (free_at == 0xffffffffu && (e.x == 0u || frame - e.w > WORLD_AGE)) {
+            free_at = at;
+        }
+    }
+    if (free_at != 0xffffffffu) {
+        world[free_at] = uvec4(key, packHalf2x16(L.rg), packHalf2x16(vec2(L.b, 1.0)), frame);
+    }
+}
+
+// `lit` (what `lit_linear` made of colour c) with the indirect light E in
+// place of the engine's ambient. What E has over that comes back at most 0.6
+// times, the GI's gain counted, so light going round settles.
+vec3 with_indirect(vec3 lit, vec3 c, vec3 n, vec3 X, vec3 E) {
+    vec3 amb = engine_ambient(n, placed_at(X, n).sky);
+    vec3 d = gi_held(E, amb) - amb;
+    vec3 back = min(c * c, vec3(0.6 / max(gi_gain, 1.0)));
+    return max(lit + min(d, vec3(0.0)) * c * c + max(d, vec3(0.0)) * back, 0.25 * lit);
+}
+
 // A cached terrain triangle's slot (+1), or 0: terrain passes on no colour
 // (`capture::MODE_TERRAIN`), so it takes the colour the screen shows it in.
 uint terrain_slot(uint tri) {
@@ -1443,7 +1563,12 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
             own = sqrt(clamp(emission_of(tri, own) * frame_block[20].y, 0.0, 16.0));
         } else {
             vec3 hn = hit_normal(tri, uv, D);
-            own = sqrt(clamp(lit_linear(own, hn, X, round_lift(tri, uv, X, hn)) * frame_block[20].y, 0.0, 1.0));
+            vec3 lin = lit_linear(own, hn, X, round_lift(tri, uv, X, hn));
+            vec3 E;
+            if ((pc.flags & 16384u) != 0u && (b == 0u ? world_light_smooth(X, hn, E) : world_light(X, hn, E))) {
+                lin = with_indirect(lin, own, hn, X, E);
+            }
+            own = sqrt(clamp(lin * frame_block[20].y, 0.0, 1.0));
         }
     }
     return sum + left * own;
@@ -1570,6 +1695,13 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         // reflections show what the engine's light alone makes, as the
         // screen does.
         vec3 amb = engine_ambient(n, placed_at(Hw, n).sky);
+        if (gi.x < 0.0 && (pc.flags & 16384u) != 0u) {
+            // Off the screen: what the world's light holds there.
+            vec3 E;
+            if (world_light_smooth(Hw, n, E)) {
+                gi = E;
+            }
+        }
         if (gi.x >= 0.0) {
             lin = max(lin + albedo * (gi_held(gi, amb) - amb), 0.5 * lin);
         } else if ((pc.flags & 16384u) != 0u) {
@@ -1776,6 +1908,34 @@ uint sectors(float a, float b) {
 float sector_of(vec3 w, vec3 V, vec3 ortho, float gamma) {
     float a = atan(dot(w, ortho), dot(w, V)) - gamma;
     return 0.5 + 0.5 * sin(clamp(a, -0.5 * PI, 0.5 * PI));
+}
+
+// The light that reaches X (normal n) from one direction, picked by the
+// cosine: what is there lit as the engine lights it and with the world's
+// light, a Neon part's own, or the sky.
+vec3 light_towards(vec3 X, vec3 n, uint h) {
+    float a = 2.0 * PI * float(h & 0xffffu) / 65536.0;
+    float z = 2.0 * float(h >> 16) / 65536.0 - 1.0;
+    vec3 d = n + vec3(sqrt(max(1.0 - z * z, 0.0)) * vec2(cos(a), sin(a)), z);
+    d = dot(d, d) > 1e-4 ? normalize(d) : n;
+    uint tri;
+    vec2 uv;
+    float t = trace_ray(X, d, 0.01, 512.0, tri, uv);
+    if (t < 0.0) {
+        return engine_ambient(d, clamp(2.0 * placed_at(X, n).sky, 0.0, 1.0));
+    }
+    vec3 c = hit_colour(tri, uv, t);
+    if (emits(tri)) {
+        return min(neon_gain * emission_of(tri, c), vec3(32.0));
+    }
+    vec3 Y = X + d * t;
+    vec3 m = hit_normal(tri, uv, d);
+    vec3 L = lit_linear(c, m, Y, round_lift(tri, uv, Y, m));
+    vec3 E;
+    if (world_light(Y, m, E)) {
+        L = with_indirect(L, c, m, Y, E);
+    }
+    return min(gi_gain * L, vec3(32.0));
 }
 
 void main() {
@@ -2001,7 +2161,18 @@ void main() {
             }
             if (!shown) {
                 vec3 hn = hit_normal(tri, uv, dir);
-                Lr = lit_linear(hit_colour(tri, uv, t), hn, Hw, round_lift(tri, uv, Hw, hn));
+                vec3 c = hit_colour(tri, uv, t);
+                Lr = lit_linear(c, hn, Hw, round_lift(tri, uv, Hw, hn));
+                vec3 E;
+                bool known = world_light(Hw, hn, E);
+                if (known) {
+                    Lr = with_indirect(Lr, c, hn, Hw, E);
+                }
+                // One ray on from there, where nothing is known yet, else
+                // one time in four: the light the cache gets of it.
+                if (world_on() && (!known || (h2 >> 30) == 0u)) {
+                    world_store(Hw, hn, light_towards(Hw + hn * 0.02 + round_lift(tri, uv, Hw, hn), hn, hash(h2 ^ 0x5bd1e995u)));
+                }
                 if (slot != 0u) {
                     Lr += unpackUnorm4x8(slots[(slot - 1u) * SLOT_WORDS + S_EMIT]).rgb * EMIT_SCALE;
                 }
@@ -2038,6 +2209,9 @@ void main() {
     moments = mix(moments_old, vec2(l, l * l), 1.0 / frames);
     }
     acc = min(acc, vec3(64.0));
+    if (frames >= 4.0 && !moving && !g_own_character && (hash(i * 6007u + frame) & 3u) == 0u) {
+        world_store(X, n, acc);
+    }
     uvec4 o0 = uvec4(packHalf2x16(acc.rg), packHalf2x16(vec2(acc.b, frames)), floatBitsToUint(X.xy));
     uvec4 o1 = uvec4(floatBitsToUint(X.z), packSnorm4x8(vec4(n, 0.0)), packHalf2x16(moments), 0u);
     if (odd) {
