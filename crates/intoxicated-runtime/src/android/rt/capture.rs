@@ -228,6 +228,8 @@ struct Module {
     albedo: Option<spirv::Albedo>,
     /// A fragment shader that gives off light (the Neon material).
     emission: Option<spirv::Emission>,
+    /// A fragment shader that reads the engine's light grid.
+    grid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +255,8 @@ pub(crate) struct Pipeline {
     pub emission: u32,
     /// It draws the engine's terrain (see `spirv::VertexInfo::terrain`).
     pub terrain: bool,
+    /// Its fragment shader reads the engine's light grid.
+    pub grid: bool,
 }
 
 /// One command buffer's recording, as far as capture goes.
@@ -314,6 +318,9 @@ struct Gpu {
     /// The per-frame uniform block a captured draw last read (buffer,
     /// offset, range): the engine's lighting, read by the trace.
     frame_block: Option<(u64, u64, u64)>,
+    /// The engine's light grid as a captured draw of this frame read it:
+    /// (view, layout) of the lamps' light, then of the sky and sun.
+    light_grid: Option<[(u64, u32); 2]>,
     /// A draw to capture found no room this frame.
     overflowed: bool,
 }
@@ -528,7 +535,8 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
         let outputs = if done { spirv::vertex_info(words) } else { None };
         let albedo = if !vertex && xfb { spirv::fragment_albedo(words) } else { None };
         let emission = if !vertex && xfb { spirv::fragment_emission(words) } else { None };
-        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission });
+        let grid = !vertex && xfb && spirv::reads_light_grid(words);
+        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid });
     }
     rc
 }
@@ -557,7 +565,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, blends: false, emission: 0, terrain: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, blends: false, emission: 0, terrain: false, grid: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -586,6 +594,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
                 p.fs = m.map_or(0, |m| m.hash);
                 fragment = m.and_then(|m| m.albedo);
                 p.emission = m.and_then(|m| m.emission).map_or(0, spirv::Emission::packed);
+                p.grid = m.is_some_and(|m| m.grid);
             }
             s if s & (STAGE_TESSELLATION | STAGE_GEOMETRY) != 0 => fail(&mut p, "a tessellation or geometry stage"),
             _ => {}
@@ -999,9 +1008,22 @@ extern "C" fn destroy_view(device: *mut c_void, view: u64, alloc: *const c_void)
         for c in st.cmds.values_mut() {
             c.pushed.retain(|_, v| v.0 != view);
         }
+        for g in &mut st.gpus {
+            if g.light_grid.is_some_and(|l| l.iter().any(|v| v.0 == view)) {
+                g.light_grid = None;
+            }
+        }
     }
     if let Some(f) = next::<DestroyFn>(&DESTROY_VIEW) {
         f(device, view, alloc);
+    }
+}
+
+/// The image (view, layout) bound at a place in `c`, pushed or in a set.
+fn bound_view(st: &State, c: &Cmd, set: u32, binding: u32) -> Option<(u64, u32)> {
+    match c.pushed.get(&(set, binding)) {
+        Some(&v) => Some(v),
+        None => st.set_views.get(c.sets.get(set as usize)?)?.get(&binding).copied(),
     }
 }
 
@@ -1009,10 +1031,7 @@ extern "C" fn destroy_view(device: *mut c_void, view: u64, alloc: *const c_void)
 /// (view, layout, grey detail texture).
 fn draw_texture(st: &State, c: &Cmd, p: &Pipeline) -> Option<(u64, u32, bool)> {
     let (set, binding, scalar) = p.albedo?;
-    let (view, layout) = match c.pushed.get(&(set, binding)) {
-        Some(&v) => v,
-        None => *st.set_views.get(c.sets.get(set as usize)?)?.get(&binding)?,
-    };
+    let (view, layout) = bound_view(st, c, set, binding)?;
     (view != 0).then_some((view, layout, scalar))
 }
 
@@ -1162,6 +1181,7 @@ pub(crate) fn pass_beginning(pass: &Pass) {
         g.textures.clear();
         g.motion_draws.clear();
         g.frame_block = None;
+        g.light_grid = None;
         g.frame = presents;
         st.stats.frames += 1;
         st.frame_log.clear();
@@ -1394,7 +1414,15 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         })
                     })
                 });
+                let light_grid = p.as_ref().filter(|p| p.grid).and_then(|_| {
+                    let c = st.cmds.get(&(cmd as usize))?;
+                    let view = |b| bound_view(&st, c, spirv::GRID_SET, b).filter(|v| v.0 != 0);
+                    Some([view(spirv::GRID_LAMPS)?, view(spirv::GRID_SKY)?])
+                });
                 let g = st.gpus.iter_mut().find(|g| g.device == device).expect("found above");
+                if light_grid.is_some() {
+                    g.light_grid = light_grid;
+                }
                 if frame_block.is_some() {
                     g.frame_block = frame_block;
                 }
@@ -1536,6 +1564,11 @@ pub(crate) fn frame_motion_draws(device: usize) -> Vec<[u32; 3]> {
 /// (buffer, offset, range).
 pub(crate) fn frame_block(device: usize) -> Option<(u64, u64, u64)> {
     state().gpus.iter().find(|g| g.device == device).and_then(|g| g.frame_block)
+}
+
+/// The engine's light grid this frame (see `Gpu::light_grid`).
+pub(crate) fn light_grid(device: usize) -> Option<[(u64, u32); 2]> {
+    state().gpus.iter().find(|g| g.device == device).and_then(|g| g.light_grid)
 }
 
 /// This frame's capture on one device.
@@ -1824,6 +1857,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         textures: Vec::new(),
         motion_draws: Vec::new(),
         frame_block: None,
+        light_grid: None,
     };
     let made = (|| {
         g.xfb = make_buffer(&g.fns, d, &types, capacity, USAGE_XFB | USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST, false)?;

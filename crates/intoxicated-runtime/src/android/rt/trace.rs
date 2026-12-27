@@ -284,6 +284,21 @@ const FLAG_FULL_RATE: u32 = 1 << 15;
 const FLAG_TEMPORAL: u32 = 1 << 16;
 /// Keep checking the receiving material beyond the normal smoothing range.
 const FLAG_TERRAIN: u32 = 1 << 17;
+/// The engine's light grid is bound (`ssr.comp` `light_at`).
+const FLAG_GRID: u32 = 1 << 18;
+/// The engine's light grid lights what the rays hit (its lamps, and how much
+/// sky and sun reaches each place): on unless `INTOXICATED_RT_GRID=0`;
+/// devctl `rt grid on|off`.
+pub const GRID_ENV: &str = "INTOXICATED_RT_GRID";
+static GRID_ON: OnceLock<AtomicBool> = OnceLock::new();
+
+fn grid_switch() -> &'static AtomicBool {
+    GRID_ON.get_or_init(|| AtomicBool::new(std::env::var(GRID_ENV).map_or(true, |v| v.trim() != "0")))
+}
+
+pub(crate) fn set_grid(on: bool) {
+    grid_switch().store(on, Relaxed);
+}
 /// The reflections' blocks, pixels a side: `INTOXICATED_RT_BLOCK` 1 or 2
 /// (2 unless set).
 pub const BLOCK_ENV: &str = "INTOXICATED_RT_BLOCK";
@@ -617,6 +632,8 @@ pub(crate) struct Stats {
     pub cache_dumped_at: u64,
     /// The engine's light was bound for the last trace.
     pub light: bool,
+    /// The engine's light grid was bound.
+    pub grid: bool,
 }
 
 struct Gpu {
@@ -686,9 +703,8 @@ struct Gpu {
     tex_pool: u64,
     tex_sets: [u64; RING],
     sampler: u64,
-    dummy: u64,
-    dummy_memory: u64,
-    dummy_view: u64,
+    /// The 1 by 1 images (image, memory, view), 2D and 3D.
+    dummies: [(u64, u64, u64); 2],
     dummy_ready: bool,
     /// The blocks were cleared once (they carry the last frame's results).
     blocks_cleared: bool,
@@ -760,14 +776,16 @@ impl Gpu {
         if self.sampler != 0 {
             (f.destroy_sampler)(d, self.sampler, none);
         }
-        if self.dummy_view != 0 {
-            (f.destroy_image_view)(d, self.dummy_view, none);
-        }
-        if self.dummy != 0 {
-            (f.destroy_image)(d, self.dummy, none);
-        }
-        if self.dummy_memory != 0 {
-            (self.buffers.free_memory)(d, self.dummy_memory, none);
+        for (image, memory, view) in self.dummies {
+            if view != 0 {
+                (f.destroy_image_view)(d, view, none);
+            }
+            if image != 0 {
+                (f.destroy_image)(d, image, none);
+            }
+            if memory != 0 {
+                (self.buffers.free_memory)(d, memory, none);
+            }
         }
         for o in [
             self.sorted,
@@ -916,9 +934,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         tex_pool: 0,
         tex_sets: [0; RING],
         sampler: 0,
-        dummy: 0,
-        dummy_memory: 0,
-        dummy_view: 0,
+        dummies: [(0, 0, 0); 2],
         dummy_ready: false,
         blocks_cleared: false,
         last_extent: [0; 2],
@@ -953,7 +969,8 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     let d = g.device as Dev;
     let none: *const c_void = std::ptr::null();
     let f = &g.fns;
-    // 0 the textures, 1 the engine's per-frame uniform block (its light).
+    // 0 the textures, 1 the engine's per-frame uniform block (its light), 2
+    // its light grid (the lamps, then the sky and sun).
     let bindings = [
         DescriptorSetLayoutBinding {
             binding: 0,
@@ -969,17 +986,24 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
             stages: SHADER_STAGE_COMPUTE,
             immutable_samplers: none.cast(),
         },
+        DescriptorSetLayoutBinding {
+            binding: 2,
+            kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+            count: 2,
+            stages: SHADER_STAGE_COMPUTE,
+            immutable_samplers: none.cast(),
+        },
     ];
     let layout = DescriptorSetLayoutCreateInfo {
         s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         p_next: none,
         flags: 0,
-        count: 2,
+        count: bindings.len() as u32,
         bindings: bindings.as_ptr(),
     };
     check((f.create_set_layout)(d, &layout, none, &mut g.tex_layout), "vkCreateDescriptorSetLayout")?;
     let sizes = [
-        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: TEXTURES * RING as u32 },
+        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: (TEXTURES + 2) * RING as u32 },
         DescriptorPoolSize { kind: DESCRIPTOR_UNIFORM_BUFFER, count: RING as u32 },
     ];
     let pool = DescriptorPoolCreateInfo {
@@ -1019,11 +1043,22 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
         unnormalized: 0,
     };
     check((f.create_sampler)(d, &sampler, none, &mut g.sampler), "vkCreateSampler")?;
-    // `VkImageCreateInfo` as words: sType, 2D, R8G8B8A8_UNORM, 1x1x1, one
+    make_dummy(g, types, 1, 0)?;
+    make_dummy(g, types, 2, 1)
+}
+
+/// A 1 by 1 image that fills a place nothing takes: `kind` 1 for 2D, 2 for
+/// 3D (the image type's and the view type's numbers agree).
+fn make_dummy(g: &mut Gpu, types: &[u32], kind: u32, which: usize) -> Result<(), String> {
+    let d = g.device as Dev;
+    let none: *const c_void = std::ptr::null();
+    let f = &g.fns;
+    let out = &mut g.dummies[which];
+    // `VkImageCreateInfo` as words: sType, 2D or 3D, R8G8B8A8_UNORM, 1x1x1, one
     // level and layer, one sample, optimal tiling, sampled, undefined.
     let mut image = [0u32; 22];
     image[0] = ST_IMAGE_CREATE_INFO;
-    image[5] = 1;
+    image[5] = kind;
     image[6] = FORMAT_RGBA8;
     image[7] = 1;
     image[8] = 1;
@@ -1032,9 +1067,9 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     image[11] = 1;
     image[12] = 1;
     image[14] = USAGE_SAMPLED;
-    check((f.create_image)(d, &image, none, &mut g.dummy), "vkCreateImage")?;
+    check((f.create_image)(d, &image, none, &mut out.0), "vkCreateImage")?;
     let mut req = super::super::frame_capture::MemoryRequirements::default();
-    (f.image_requirements)(d, g.dummy, &mut req);
+    (f.image_requirements)(d, out.0, &mut req);
     let index = (0..types.len())
         .find(|&i| req.memory_type_bits & (1 << i) != 0 && types[i] & 1 != 0)
         .ok_or("no device-local memory type fits the image")?;
@@ -1044,14 +1079,14 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
         allocation_size: req.size,
         memory_type_index: index as u32,
     };
-    check((g.buffers.allocate_memory)(d, &alloc, none, &mut g.dummy_memory), "vkAllocateMemory")?;
-    check((f.bind_image_memory)(d, g.dummy, g.dummy_memory, 0), "vkBindImageMemory")?;
+    check((g.buffers.allocate_memory)(d, &alloc, none, &mut out.1), "vkAllocateMemory")?;
+    check((f.bind_image_memory)(d, out.0, out.1, 0), "vkBindImageMemory")?;
     let view = ImageViewCreateInfo {
         s_type: ST_IMAGE_VIEW_CREATE_INFO,
         p_next: none,
         flags: 0,
-        image: g.dummy,
-        view_type: 1,
+        image: out.0,
+        view_type: kind,
         format: FORMAT_RGBA8,
         components: [0; 4],
         range: super::super::frame_capture::ImageSubresourceRange {
@@ -1062,7 +1097,7 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
             layer_count: 1,
         },
     };
-    check((f.create_image_view)(d, &view, none, &mut g.dummy_view), "vkCreateImageView")
+    check((f.create_image_view)(d, &view, none, &mut out.2), "vkCreateImageView")
 }
 
 fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Result<(), String> {
@@ -1490,7 +1525,7 @@ pub(crate) fn record(
         .iter()
         .map(|&(_, view, layout)| DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 })
         .collect();
-    infos.resize_with(TEXTURES as usize, || DescriptorImageInfo { sampler: g.sampler, view: g.dummy_view, layout: LAYOUT_SHADER_READ_ONLY });
+    infos.resize_with(TEXTURES as usize, || DescriptorImageInfo { sampler: g.sampler, view: g.dummies[0].2, layout: LAYOUT_SHADER_READ_ONLY });
     let write = WriteDescriptorSet {
         s_type: ST_WRITE_DESCRIPTOR_SET,
         p_next: std::ptr::null(),
@@ -1525,6 +1560,27 @@ pub(crate) fn record(
     };
     (f.update_descriptor_sets)(g.device as Dev, 1, &write, 0, std::ptr::null());
     st.stats.light = block.is_some();
+    // Its light grid where a captured draw of this frame read it, else our
+    // image, which FLAG_GRID keeps from being read.
+    let grid = capture::light_grid(device).filter(|_| block.is_some());
+    let grid_infos = [0, 1].map(|i| match grid {
+        Some(views) => DescriptorImageInfo { sampler: g.sampler, view: views[i].0, layout: views[i].1 as i32 },
+        None => DescriptorImageInfo { sampler: g.sampler, view: g.dummies[1].2, layout: LAYOUT_SHADER_READ_ONLY },
+    });
+    let write = WriteDescriptorSet {
+        s_type: ST_WRITE_DESCRIPTOR_SET,
+        p_next: std::ptr::null(),
+        set: g.tex_sets[slot],
+        binding: 2,
+        element: 0,
+        count: 2,
+        kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+        image: grid_infos.as_ptr(),
+        buffer: std::ptr::null(),
+        texel_views: std::ptr::null(),
+    };
+    (f.update_descriptor_sets)(g.device as Dev, 1, &write, 0, std::ptr::null());
+    st.stats.grid = grid.is_some();
     if !draws.is_empty() {
         (f.cmd_update_buffer)(cmd, g.draws.buffer, 0, 16 * draws.len() as u64, draws.as_ptr().cast());
     }
@@ -1536,8 +1592,8 @@ pub(crate) fn record(
     }
     (f.cmd_update_buffer)(cmd, g.tex_map.buffer, 0, 8 * TEX_MAP as u64, map.as_ptr().cast());
     if !dummy_was_ready {
-        // Our image, never written, in the layout its descriptors name.
-        let b = super::super::frame_capture::ImageMemoryBarrier {
+        // Our images, never written, in the layout their descriptors name.
+        let b = g.dummies.map(|(image, _, _)| super::super::frame_capture::ImageMemoryBarrier {
             s_type: ST_IMAGE_MEMORY_BARRIER,
             p_next: std::ptr::null(),
             src_access_mask: 0,
@@ -1546,7 +1602,7 @@ pub(crate) fn record(
             new_layout: LAYOUT_SHADER_READ_ONLY,
             src_queue_family_index: !0,
             dst_queue_family_index: !0,
-            image: g.dummy,
+            image,
             subresource_range: super::super::frame_capture::ImageSubresourceRange {
                 aspect_mask: 1,
                 base_mip_level: 0,
@@ -1554,8 +1610,8 @@ pub(crate) fn record(
                 base_array_layer: 0,
                 layer_count: 1,
             },
-        };
-        (g.buffers.pipeline_barrier)(cmd, STAGE_TRANSFER, STAGE_COMPUTE, 0, 0, std::ptr::null(), 0, std::ptr::null(), 1, (&b as *const super::super::frame_capture::ImageMemoryBarrier).cast());
+        });
+        (g.buffers.pipeline_barrier)(cmd, STAGE_TRANSFER, STAGE_COMPUTE, 0, 0, std::ptr::null(), 0, std::ptr::null(), b.len() as u32, b.as_ptr().cast());
     }
     g.barrier(cmd, STAGE_TRANSFER | STAGE_COMPUTE, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE);
     let mut bp = BuildParams {
@@ -1626,6 +1682,9 @@ pub(crate) fn record(
     }
     if st.stats.light {
         tp.flags |= FLAG_LIGHT;
+    }
+    if st.stats.grid && grid_switch().load(Relaxed) {
+        tp.flags |= FLAG_GRID;
     }
     let gi_run = gi_on() && g.gi_room >= GI_BYTES * blocks_of(extent);
     if gi_run {
@@ -1746,6 +1805,9 @@ pub(crate) fn record_gi_apply(cmd: *mut c_void, device: usize, ssr_set: u64, par
     let mut tp = *params;
     if st.stats.light {
         tp.flags |= FLAG_LIGHT;
+    }
+    if st.stats.grid && grid_switch().load(Relaxed) {
+        tp.flags |= FLAG_GRID;
     }
     if gi {
         tp.flags |= FLAG_GI;
@@ -1881,11 +1943,12 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shade={} engine_light={} light_grid={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         SHADES[shade().load(Relaxed)],
         if s.light { "bound" } else { "none" },
+        if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
         if env_on() { "on" } else { "off" },
         if gi_on() { "on" } else { "off" },
         gi_gain(),

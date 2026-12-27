@@ -539,6 +539,12 @@ What to know before turning it on:
   lit as the engine lights it, with its sun (a ray to the sun for the
   shadow), its ambient and its exposure, read from the engine's per-frame
   uniform block, which the trace binds as the engine does.
+  The engine's light grid around the camera, bound the same way, adds the
+  light of the lamps near a hit and tells how much sky and sun reaches it, so
+  a room or a street lamp should reflect as lit as it is
+  (`INTOXICATED_RT_GRID=0` or devctl `rt grid off` leaves it out; `rt stats`
+  says `light_grid=bound`; INFERRED: its layout was read from the engine's
+  shaders, not yet seen in a game).
   `INTOXICATED_RT_SHADE=own` leaves the light out (the colour at the
   brightness the screen shows such colours at on average), `mix` blends in
   a quarter of the screen's colour where the screen shows the hit, `screen`

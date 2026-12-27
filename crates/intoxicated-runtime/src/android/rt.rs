@@ -533,6 +533,10 @@ pub fn control(args: &[&str]) -> Result<String, String> {
             trace::set_env(*w == "on");
             Ok(trace::stats_line())
         }
+        ["grid", w @ ("on" | "off")] => {
+            trace::set_grid(*w == "on");
+            Ok(trace::stats_line())
+        }
         ["gi", w @ ("on" | "off")] => {
             trace::set_gi(*w == "on")?;
             Ok(trace::stats_line())

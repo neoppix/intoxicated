@@ -778,6 +778,48 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
     None
 }
 
+const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_SAMPLED_IMAGE: u16 = 27;
+const DIM_3D: u32 = 2;
+
+/// The descriptor set and the bindings of the engine's light grid in its lit
+/// fragment shaders: the light of the lamps, and how much sky and sun
+/// reaches each place.
+pub(crate) const GRID_SET: u32 = 1;
+pub(crate) const GRID_LAMPS: u32 = 6;
+pub(crate) const GRID_SKY: u32 = 7;
+
+/// Whether a fragment shader reads the engine's light grid: float 3D
+/// textures at both of its places (379 of the 381 shaders with 3D textures
+/// looked at do; the other two have theirs elsewhere).
+pub(crate) fn reads_light_grid(words: &[u32]) -> bool {
+    let Ok(list) = instructions(words) else { return false };
+    if !list.iter().any(|i| i.op == OP_ENTRY_POINT && i.len >= 3 && words[i.at + 1] == MODEL_FRAGMENT) {
+        return false;
+    }
+    let def = |op: u16, id: u32| list.iter().find(|i| i.op == op && i.len >= 3 && words[i.at + 1] == id);
+    let decorated = |id: u32, what: u32, value: u32| {
+        list.iter().any(|i| i.op == OP_DECORATE && i.len >= 4 && words[i.at + 1..i.at + 4] == [id, what, value])
+    };
+    let float_3d = |pointer: u32| -> bool {
+        let image = def(OP_TYPE_POINTER, pointer)
+            .filter(|p| p.len >= 4)
+            .and_then(|p| def(OP_TYPE_SAMPLED_IMAGE, words[p.at + 3]))
+            .and_then(|s| def(OP_TYPE_IMAGE, words[s.at + 2]));
+        image.is_some_and(|i| i.len >= 4 && words[i.at + 3] == DIM_3D && def(OP_TYPE_FLOAT, words[i.at + 2]).is_some())
+    };
+    [GRID_LAMPS, GRID_SKY].iter().all(|&binding| {
+        list.iter().any(|v| {
+            v.op == OP_VARIABLE
+                && v.len >= 4
+                && words[v.at + 3] == STORAGE_UNIFORM_CONSTANT
+                && decorated(words[v.at + 2], DECORATION_BINDING, binding)
+                && decorated(words[v.at + 2], DECORATION_DESCRIPTOR_SET, GRID_SET)
+                && float_3d(words[v.at + 1])
+        })
+    })
+}
+
 /// A fragment shader that gives off light rather than taking it: its colour
 /// `scale * pow(colour * gain, power)` of an input's colour, as the engine
 /// draws its Neon material (`pow(c * 1.35, 4) * 4`, unlit, before its
@@ -1138,6 +1180,7 @@ mod tests {
     #[test]
     fn a_fragment_shader_s_base_colour_texture_is_found() {
         const FS: &[u32] = include!("test_fs.spv.rs");
+    const GRID: &[u32] = include!("test_grid.spv.rs");
         const DETAIL: &[u32] = include!("test_fs_detail.spv.rs");
         const SCALED: &[u32] = include!("test_fs_scaled.spv.rs");
         assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false }));
@@ -1173,6 +1216,18 @@ mod tests {
         let list = instructions(VS).unwrap();
         let flow = Flow::new(VS, &list);
         assert!(!is_terrain(VS, &list, &flow));
+    }
+
+    #[test]
+    fn the_light_grid_is_found_by_its_places() {
+        assert!(reads_light_grid(GRID));
+        assert!(!reads_light_grid(FS), "no 3D textures");
+        assert!(!reads_light_grid(VS), "a vertex shader");
+        // The same shader with one of the two elsewhere.
+        let mut moved = GRID.to_vec();
+        let at = moved.windows(2).position(|w| w == [DECORATION_BINDING, GRID_SKY]).expect("its binding");
+        moved[at + 1] = 5;
+        assert!(!reads_light_grid(&moved));
     }
 
     #[test]

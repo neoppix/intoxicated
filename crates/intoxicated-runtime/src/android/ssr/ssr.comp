@@ -676,6 +676,12 @@ layout(set = 2, binding = 0) uniform sampler2D textures[256];
 // exposure, 32 and 33 the ambient, 34 to 45 the ambient by direction (+x,
 // -x, +y, -y, +z, -z twice). Flags bit 12 when it is bound.
 layout(set = 2, binding = 1, std140) uniform Frame { vec4 frame_block[61]; };
+// The engine's light grid around the camera, as its lit shaders read it
+// (flags bit 18 when bound): 0 the lamps' light (times alpha, times 120), 1
+// how much of the sky (x) and of the sun (y) reaches a place. In the block
+// above, 21 and 22 take a world position (its axes as yxz) into the grid
+// and 23 and 24 are the centre and the half size of the part that counts.
+layout(set = 2, binding = 2) uniform sampler3D light_grid[2];
 layout(std430, set = 1, binding = 11) readonly buffer TexMap { uvec2 tex_map[]; };
 const uint TRI_VEC4 = 6u;
 // Per block: the premultiplied colour and strength as four halves, the
@@ -972,16 +978,39 @@ vec3 hit_normal(uint tri, vec2 uv, vec3 dir) {
     return dot(n, dir) > 0.0 ? -n : n;
 }
 
-// The engine's ambient light for a world normal (see `Frame`).
-vec3 engine_ambient(vec3 n) {
+// The engine's ambient light for a world normal (see `Frame`) where `sky`
+// of the sky is open.
+vec3 engine_ambient(vec3 n, float sky) {
     vec3 pos = n * n * vec3(greaterThanEqual(n, vec3(0.0)));
     vec3 neg = n * n - pos;
-    vec3 ambient = frame_block[32].xyz + frame_block[33].xyz;
+    vec3 ambient = frame_block[32].xyz + frame_block[33].xyz * sky;
     for (int i = 0; i < 3; ++i) {
-        ambient += (frame_block[40 + 2 * i].xyz + frame_block[34 + 2 * i].xyz) * pos[i]
-            + (frame_block[41 + 2 * i].xyz + frame_block[35 + 2 * i].xyz) * neg[i];
+        ambient += (frame_block[40 + 2 * i].xyz + frame_block[34 + 2 * i].xyz * sky) * pos[i]
+            + (frame_block[41 + 2 * i].xyz + frame_block[35 + 2 * i].xyz * sky) * neg[i];
     }
     return ambient;
+}
+
+// The light that reaches world point X on a surface with normal n, from the
+// light grid as the engine takes it: 6 studs off the surface. Outside the
+// grid (or without it) no lamps, and the sky and the sun open.
+struct Placed { vec3 lamps; float sky; float sun; };
+
+Placed placed_at(vec3 X, vec3 n) {
+    Placed o = Placed(vec3(0.0), 1.0, 1.0);
+    if ((pc.flags & 262144u) == 0u) {
+        return o;
+    }
+    vec3 g = (X + n * 6.0).yxz * frame_block[21].xyz + frame_block[22].xyz;
+    if (any(greaterThanEqual(abs(g - frame_block[23].xyz), frame_block[24].xyz))) {
+        return o;
+    }
+    vec4 lamps = textureLod(light_grid[0], g.yzx, 0.0);
+    vec2 open = textureLod(light_grid[1], g.yzx, 0.0).xy;
+    o.lamps = lamps.rgb * (lamps.a * 120.0);
+    o.sky = open.x;
+    o.sun = open.y;
+    return o;
 }
 
 uint hash(uint x) {
@@ -1221,6 +1250,7 @@ const float SHADOW_REACH = 512.0;
 const float REFLECT_REACH = 1024.0;
 
 vec3 lit_linear(vec3 c, vec3 n, vec3 Hw) {
+    Placed at = placed_at(Hw, n);
     vec3 to_sun = -frame_block[16].xyz;
     float sun = max(dot(n, to_sun), 0.0);
     if (sun > 0.0) {
@@ -1230,7 +1260,10 @@ vec3 lit_linear(vec3 c, vec3 n, vec3 Hw) {
             sun = 0.0;
         }
     }
-    vec3 light = engine_ambient(n) + frame_block[15].xyz * sun + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
+    // The ray misses what the engine never drew (a roof out of view); the
+    // grid is coarse but knows it, so it shuts the sun out where it is dark.
+    sun *= smoothstep(0.05, 0.4, at.sun);
+    vec3 light = engine_ambient(n, at.sky) + at.lamps + frame_block[15].xyz * sun + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
     return c * c * light;
 }
 
@@ -1381,7 +1414,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, float wet) {
         // Only with the indirect light on (flags bit 14): without it the
         // reflections show what the engine's light alone makes, as the
         // screen does.
-        vec3 amb = engine_ambient(n);
+        vec3 amb = engine_ambient(n, placed_at(Hw, n).sky);
         if (gi.x >= 0.0) {
             lin = max(lin + albedo * (gi_held(gi, amb) - amb), 0.5 * lin);
         } else if ((pc.flags & 16384u) != 0u) {
@@ -1400,9 +1433,10 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, float wet) {
         float exposure_ = max(frame_block[20].y, 1e-3);
         vec3 n = hit_normal(tri, uv, Rw);
         vec3 lin = screen * screen / exposure_;
-        vec3 ambient = engine_ambient(n);
+        Placed at = placed_at(Hw, n);
+        vec3 ambient = engine_ambient(n, at.sky);
         vec3 to_sun = -frame_block[16].xyz;
-        vec3 light = ambient + frame_block[15].xyz * max(dot(n, to_sun), 0.0) + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
+        vec3 light = ambient + at.lamps + frame_block[15].xyz * max(dot(n, to_sun), 0.0) + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
         lin = max(lin + lin / max(light, vec3(0.02)) * (gi_held(gi, ambient) - ambient), 0.5 * lin);
         screen = sqrt(clamp(lin * exposure_, 0.0, 1.0));
     }
@@ -1813,7 +1847,9 @@ void main() {
             // colour on the screen is far brighter than the light the
             // engine gives with it, and taken as light it washed every
             // open place out (the city's roads, Jailbreak).
-            Lr = engine_ambient(dir);
+            // Where the grid says no sky reaches, there is a roof the game
+            // never drew.
+            Lr = engine_ambient(dir, clamp(2.0 * placed_at(Xo, n).sky, 0.0, 1.0));
         }
         L += min(Lr, vec3(32.0)) * (open_total / weight_sum);
     }
@@ -2604,14 +2640,15 @@ void main() {
     sum = now_gi;
     weights = 1.0;
     // Brightening held (GI_MOST, a soft knee).
-    vec3 indirect = gi_held(sum / weights, engine_ambient(n));
+    Placed at = placed_at(X, n);
+    vec3 indirect = gi_held(sum / weights, engine_ambient(n, at.sky));
     uint packed = imageLoad(result_img, p).r;
     vec4 c = unpack(packed);
     float exposure_ = max(frame_block[20].y, 1e-3);
     vec3 lin = c.rgb * c.rgb / exposure_;
-    vec3 ambient = engine_ambient(n);
+    vec3 ambient = engine_ambient(n, at.sky);
     vec3 to_sun = -frame_block[16].xyz;
-    vec3 light = ambient + frame_block[15].xyz * max(dot(n, to_sun), 0.0) + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
+    vec3 light = ambient + at.lamps + frame_block[15].xyz * max(dot(n, to_sun), 0.0) + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
     vec3 albedo = lin / max(light, vec3(0.02));
     // Never darker than 70% (a corner darkens, a room does not go dim).
     vec3 now = max(lin + albedo * (indirect - ambient), 0.7 * lin);
