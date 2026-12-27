@@ -933,6 +933,28 @@ vec3 g_lift = vec3(0.0);
 // (they still show in what does).
 bool g_own_character = false;
 
+// From point X on triangle `tri` to the round surface the triangle stands
+// for, on the side `side` points to: X moved onto each corner's tangent
+// plane, by its share. Nothing for a flat one.
+vec3 round_lift(uint tri, vec2 uv, vec3 X, vec3 side) {
+    uvec4 packed = floatBitsToUint(tris[TRI_VEC4 * tri + 5u]);
+    if ((packed.w & 1u) == 0u) {
+        return vec3(0.0);
+    }
+    vec3 lift = vec3(0.0);
+    vec3 bary = vec3(1.0 - uv.x - uv.y, uv.x, uv.y);
+    for (int k = 0; k < 3; ++k) {
+        vec3 nk = unpackSnorm4x8(packed[k]).xyz;
+        if (dot(nk, nk) < 1e-6) {
+            continue;
+        }
+        nk = normalize(nk);
+        nk = dot(nk, side) < 0.0 ? -nk : nk;
+        lift -= nk * (bary[k] * min(dot(X - tris[TRI_VEC4 * tri + uint(k)].xyz, nk), 0.0));
+    }
+    return any(isnan(lift)) || dot(lift, lift) > 4.0 ? vec3(0.0) : lift;
+}
+
 vec3 rt_normal(vec3 P, vec3 N) {
     g_own_mode = 0u;
     g_lift = vec3(0.0);
@@ -1000,21 +1022,7 @@ vec3 rt_normal(vec3 P, vec3 N) {
     if (behind > 0.0) {
         n = normalize(n - V * behind);
     }
-    // The point moved onto each corner's tangent plane, by its share.
-    vec3 X = cam_pos.xyz + D * t;
-    vec3 bary = vec3(1.0 - uv.x - uv.y, uv.x, uv.y);
-    for (int k = 0; k < 3; ++k) {
-        vec3 nk = unpackSnorm4x8(packed[k]).xyz;
-        if (dot(nk, nk) < 1e-6) {
-            continue;
-        }
-        nk = normalize(nk);
-        nk = dot(nk, flat_) < 0.0 ? -nk : nk;
-        g_lift -= nk * (bary[k] * min(dot(X - tris[TRI_VEC4 * tri + uint(k)].xyz, nk), 0.0));
-    }
-    if (any(isnan(g_lift)) || dot(g_lift, g_lift) > 4.0) {
-        g_lift = vec3(0.0);
-    }
+    g_lift = round_lift(tri, uv, cam_pos.xyz + D * t, flat_);
     return n;
 }
 
@@ -1305,14 +1313,16 @@ const uint S_COL = 17u;
 const float SHADOW_REACH = 512.0;
 const float REFLECT_REACH = 1024.0;
 
-vec3 lit_linear(vec3 c, vec3 n, vec3 Hw) {
+// The ray to the sun leaves from `lift` off it (`round_lift`), so a round
+// thing's flat triangles do not shade each other where the sun grazes it.
+vec3 lit_linear(vec3 c, vec3 n, vec3 Hw, vec3 lift) {
     Placed at = placed_at(Hw, n);
     vec3 to_sun = -frame_block[16].xyz;
     float sun = max(dot(n, to_sun), 0.0);
     if (sun > 0.0) {
         uint st;
         vec2 su;
-        if (trace_ray(Hw + n * 0.05, normalize(to_sun), 0.01, SHADOW_REACH, st, su) > 0.0) {
+        if (trace_ray(Hw + lift + n * 0.05, normalize(to_sun), 0.01, SHADOW_REACH, st, su) > 0.0) {
             sun = 0.0;
         }
     }
@@ -1339,7 +1349,7 @@ uint terrain_slot(uint tri) {
 // show terrain in its colours, in view or not.
 void learn_colour(uint slot, vec3 screen, vec3 n, vec3 Hw) {
     float exposure_ = max(frame_block[20].y, 1e-3);
-    vec3 light = lit_linear(vec3(1.0), n, Hw);
+    vec3 light = lit_linear(vec3(1.0), n, Hw, vec3(0.0));
     vec3 c = sqrt(clamp(screen * screen / exposure_ / max(light, vec3(0.02)), 0.0, 1.0));
     uint at = (slot - 1u) * SLOT_WORDS + S_COL;
     vec3 old = unpackUnorm4x8(slots[at]).rgb;
@@ -1482,7 +1492,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         // indirect light in place of the engine's ambient where the GI
         // has it, else the Neon parts' light added.
         vec3 n = hit_normal(tri, uv, Rw);
-        vec3 lin = lit_linear(own, n, Hw);
+        vec3 lin = lit_linear(own, n, Hw, round_lift(tri, uv, Hw, n));
         vec3 albedo = own * own;
         // Only with the indirect light on (flags bit 14): without it the
         // reflections show what the engine's light alone makes, as the
@@ -1897,7 +1907,8 @@ void main() {
                             learn_colour(ts, c, hit_normal(tri, uv, dir), Hw);
                         }
                         if (slot != 0u) {
-                            vec3 lit = lit_linear(hit_colour(tri, uv, t), hit_normal(tri, uv, dir), Hw);
+                            vec3 hn = hit_normal(tri, uv, dir);
+                            vec3 lit = lit_linear(hit_colour(tri, uv, t), hn, Hw, round_lift(tri, uv, Hw, hn));
                             uint at_ = (slot - 1u) * SLOT_WORDS + S_EMIT;
                             vec3 e = unpackUnorm4x8(slots[at_]).rgb * EMIT_SCALE;
                             vec3 extra = max(c * c / exposure_ - lit, vec3(0.0));
@@ -1909,7 +1920,8 @@ void main() {
                 }
             }
             if (!shown) {
-                Lr = lit_linear(hit_colour(tri, uv, t), hit_normal(tri, uv, dir), Hw);
+                vec3 hn = hit_normal(tri, uv, dir);
+                Lr = lit_linear(hit_colour(tri, uv, t), hn, Hw, round_lift(tri, uv, Hw, hn));
                 if (slot != 0u) {
                     Lr += unpackUnorm4x8(slots[(slot - 1u) * SLOT_WORDS + S_EMIT]).rgb * EMIT_SCALE;
                 }
