@@ -6,7 +6,8 @@
 //
 //     glslc -O --target-env=vulkan1.0 -mfmt=num test_fs.frag -o -
 //         -> test_fs.spv.rs
-//     (and -DDETAIL -> test_fs_detail.spv.rs, -DSCALED -> test_fs_scaled.spv.rs)
+//     (and -DDETAIL -> test_fs_detail.spv.rs, -DSCALED -> test_fs_scaled.spv.rs,
+//     -DCUTOUT -> test_fs_cutout.spv.rs)
 
 #version 450
 
@@ -25,6 +26,13 @@ void main() {
     vec3 albedo = colour.rgb * (texture(base, uv).x * 2.0);
 #elif defined(SCALED)
     vec3 albedo = (texture(base, uv * material.scale) * colour).rgb;
+#elif defined(CUTOUT)
+    // As the engine cuts leaves out (its number comes from the frame block).
+    vec4 texel = texture(base, uv);
+    if (texel.a < 0.5 * material.scale.x) {
+        discard;
+    }
+    vec3 albedo = (texel * colour).rgb;
 #else
     vec3 albedo = (texture(base, uv) * colour).rgb;
 #endif

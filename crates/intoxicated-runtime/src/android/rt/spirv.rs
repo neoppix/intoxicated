@@ -786,6 +786,9 @@ pub(crate) struct Albedo {
     /// `uv` is the studs' output (`VertexInfo::studs`): the texture is the
     /// studs' picture, four rows of which the surface takes one.
     pub studs: bool,
+    /// Pixels where the texture's alpha is less than half are left out
+    /// (leaves, grilles): see [`cut_out`].
+    pub cutout: bool,
 }
 
 /// Where the engine's fragment shaders have their material's uniform block.
@@ -972,11 +975,29 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
                     scalar,
                     scaled,
                     studs,
+                    cutout: cut_out(words, &list, &flow, sample),
                 });
             }
         }
     }
     None
+}
+
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_LABEL: u16 = 248;
+const OP_BRANCH_CONDITIONAL: u16 = 250;
+const OP_KILL: u16 = 252;
+
+/// Whether the shader leaves a pixel out where the alpha of `sample` is below
+/// something: `if (sample.a < x) discard;`, x being half a number of the
+/// frame block in all 51 of the engine's lit shaders that do.
+fn cut_out(words: &[u32], list: &[Inst], flow: &Flow, sample: u32) -> bool {
+    let below = |id: u32| {
+        let Some((OP_F_ORD_LESS_THAN, x)) = flow.defs.get(&id) else { return false };
+        matches!(x.first().and_then(|a| flow.defs.get(a)), Some((OP_COMPOSITE_EXTRACT, e)) if e[..] == [sample, 3])
+    };
+    let kills = |label: u32| list.windows(2).any(|w| w[0].op == OP_LABEL && words[w[0].at + 1] == label && w[1].op == OP_KILL);
+    list.iter().any(|i| i.op == OP_BRANCH_CONDITIONAL && i.len >= 4 && below(words[i.at + 1]) && kills(words[i.at + 2]))
 }
 
 const OP_TYPE_IMAGE: u16 = 25;
@@ -1401,8 +1422,10 @@ mod tests {
         const FS: &[u32] = include!("test_fs.spv.rs");
         const DETAIL: &[u32] = include!("test_fs_detail.spv.rs");
         const SCALED: &[u32] = include!("test_fs_scaled.spv.rs");
-        assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false, studs: false }));
-        assert_eq!(fragment_albedo(DETAIL), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: true, scaled: false, studs: false }));
+        const CUTOUT: &[u32] = include!("test_fs_cutout.spv.rs");
+        assert_eq!(fragment_albedo(CUTOUT), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false, studs: false, cutout: true }));
+        assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false, studs: false, cutout: false }));
+        assert_eq!(fragment_albedo(DETAIL), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: true, scaled: false, studs: false, cutout: false }));
         assert_eq!(fragment_albedo(SCALED), None, "scaled coordinates are not followed");
         assert_eq!(fragment_albedo(VS), None, "a vertex shader has none");
         // The test vertex shader passes its colour at 1 and has no texture

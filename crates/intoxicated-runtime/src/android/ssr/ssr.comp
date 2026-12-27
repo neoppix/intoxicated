@@ -786,6 +786,50 @@ float hit_box(vec3 O, vec3 inv_d, vec3 lo, vec3 hi, float best) {
     return t0 <= t1 && t0 < best ? t0 : 3.4e38;
 }
 
+// The place of texture `serial` among this frame's, or -1.
+int texture_place(uint serial) {
+    for (uint i = 0u; i < 4u; ++i) {
+        uvec2 e = tex_map[(serial + i) & 1023u];
+        if (e.x == serial) {
+            return int(e.y) - 1;
+        }
+        if (e.x == 0u) {
+            break;
+        }
+    }
+    return -1;
+}
+
+// The texel of the texture at `place` at `st`, `lod` counted for one of 1024
+// a side, as the engine's mostly are.
+vec4 texel_at(int place, vec2 st, float lod) {
+    if (place >= KEPT_PLACE) {
+        float smaller = 10.0 - log2(float(textureSize(kept_textures, 0).x));
+        return textureLod(kept_textures, vec3(st, float(place - KEPT_PLACE)), max(lod - smaller, 0.0));
+    }
+    return textureLod(textures[nonuniformEXT(place)], st, lod);
+}
+
+// Whether triangle `tri` is there at `uv`: a leaf's card is not where its
+// picture is see-through, by the engine's own rule (code bit 29 with mode 1,
+// `capture::CODE_CUTOUT`). `t` is the ray's length, for the level of detail:
+// not beyond 4, where a leaf's edge is gone.
+bool solid(uint tri, vec2 uv, float t) {
+    uint at = TRI_VEC4 * tri;
+    vec4 t2 = tris[at + 4u];
+    uint code = floatBitsToUint(t2.z);
+    if ((code >> 29) != 3u) {
+        return true;
+    }
+    int place = texture_place(code & 0x07ffffffu);
+    vec4 t01 = tris[at + 3u];
+    vec2 st = t01.xy * (1.0 - uv.x - uv.y) + t01.zw * uv.x + t2.xy * uv.y;
+    if (place < 0 || any(isnan(st)) || any(isinf(st))) {
+        return true;
+    }
+    return texel_at(place, st, clamp(log2(max(t, 1.0)) - 1.0, 0.0, 4.0)).a >= 0.5;
+}
+
 // The nearest hit along O + t D for t in (t_min, t_max): t, the triangle
 // and the barycentrics there, or t = -1.
 float trace_ray(vec3 O, vec3 D, float t_min, float t_max, out uint tri_hit, out vec2 uv_hit) {
@@ -818,7 +862,7 @@ float trace_ray(vec3 O, vec3 D, float t_min, float t_max, out uint tri_hit, out 
         if (tl < best && left < 0) {
             uint tri = sorted[~left].y;
             float t = hit_triangle(O, D, tri, t_min, uv);
-            if (t > 0.0 && t < best) {
+            if (t > 0.0 && t < best && solid(tri, uv, t)) {
                 best = t;
                 tri_hit = tri;
                 uv_hit = uv;
@@ -829,7 +873,7 @@ float trace_ray(vec3 O, vec3 D, float t_min, float t_max, out uint tri_hit, out 
         if (tr < best && right < 0) {
             uint tri = sorted[~right].y;
             float t = hit_triangle(O, D, tri, t_min, uv);
-            if (t > 0.0 && t < best) {
+            if (t > 0.0 && t < best && solid(tri, uv, t)) {
                 best = t;
                 tri_hit = tri;
                 uv_hit = uv;
@@ -860,20 +904,6 @@ float trace_ray(vec3 O, vec3 D, float t_min, float t_max, out uint tri_hit, out 
     return found ? best : -1.0;
 }
 
-// The place of texture `serial` among this frame's, or -1.
-int texture_place(uint serial) {
-    for (uint i = 0u; i < 4u; ++i) {
-        uvec2 e = tex_map[(serial + i) & 1023u];
-        if (e.x == serial) {
-            return int(e.y) - 1;
-        }
-        if (e.x == 0u) {
-            break;
-        }
-    }
-    return -1;
-}
-
 // The hit triangle's own colour at the hit, as the engine's fragment shader
 // makes its base colour: the colour its vertex shader passed on,
 // interpolated, times its texture where it has one this frame (all three
@@ -897,19 +927,12 @@ vec3 hit_colour(uint tri, vec2 uv, float t) {
         vec2 st = t01.xy * bary.x + t01.zw * bary.y + t2.xy * bary.z;
         if (place >= 0 && !any(isnan(st)) && !any(isinf(st))) {
             float lod = clamp(log2(max(t, 1.0)) - 1.0, 0.0, 8.0);
-            if ((code & (1u << 29)) != 0u) {
+            if (mode == 2u && (code & (1u << 29)) != 0u) {
                 // The studs' picture: x four times over, one of four rows.
                 st = vec2(st.x * 4.0, (fract(st.y) + float((code >> 27) & 3u)) * 0.25);
                 lod = min(lod, 5.0);
             }
-            vec4 tex;
-            if (place >= KEPT_PLACE) {
-                // The engine's are mostly 1024 texels a side.
-                float smaller = 10.0 - log2(float(textureSize(kept_textures, 0).x));
-                tex = textureLod(kept_textures, vec3(st, float(place - KEPT_PLACE)), max(lod - smaller, 0.0));
-            } else {
-                tex = textureLod(textures[nonuniformEXT(place)], st, lod);
-            }
+            vec4 tex = texel_at(place, st, lod);
             if (mode == 1u && (code & (3u << 27)) != 0u) {
                 // A surface's own picture that is see-through in places:
                 // there the part's colour shows (the corners' fourth bytes,

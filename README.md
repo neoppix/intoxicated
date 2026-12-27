@@ -555,7 +555,9 @@ What to know before turning it on:
   times the material's scale (copied from the engine's material block, `rt
   stats` `materials`), or, for studs, at their row of the engine's
   studs picture; a SurfaceAppearance's picture is taken with its own tint,
-  and the part's colour where it is see-through ; what the engine does not
+  and the part's colour where it is see-through;
+  leaves and other cards are cut out by their picture, as the engine does it
+  (INFERRED: not yet seen in a game); what the engine does not
   draw this frame (the room behind the camera) shows small copies the trace
   keeps of the last 256 textures (512 texels a side, about 340 MiB, with 8 GB
   of video memory or more, else 256 and about 85 MiB; `rt stats`

@@ -118,6 +118,9 @@ pub(crate) const SERIAL_MASK: u32 = (1 << 27) - 1;
 /// goes in the two bits below (`build.comp` INSERT).
 pub(crate) const CODE_STUDS: u32 = 1 << 29;
 pub(crate) const MODE_COLOUR: u32 = 1 << 30;
+/// With [`MODE_COLOUR`] (the same bit as the studs', which are a detail
+/// texture): where the texture's alpha is less than half there is nothing.
+pub(crate) const CODE_CUTOUT: u32 = 1 << 29;
 /// In a draw's fourth word: its texture is a surface's own picture (see
 /// `spirv::VertexInfo::tint`).
 pub(crate) const DRAW_SURFACE: u32 = 1 << 31;
@@ -261,6 +264,8 @@ pub(crate) struct Pipeline {
     pub scaled: bool,
     /// Its texture is the studs' picture.
     pub studs: bool,
+    /// Its texture's alpha cuts its triangles out (`spirv::Albedo::cutout`).
+    pub cutout: bool,
     /// Its texture is a surface's own picture, under a tint of its own (see
     /// `spirv::VertexInfo::tint`).
     pub surface: bool,
@@ -618,7 +623,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sky: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sky: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -661,6 +666,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
                 p.albedo = Some((a.set, a.binding, a.scalar));
                 p.scaled = a.scaled;
                 p.studs = a.studs;
+                p.cutout = a.cutout && !a.scalar;
                 p.surface = surface;
             }
         }
@@ -1568,7 +1574,8 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                             g.textures.push((serial, view, layout));
                         }
                         let studs = if p.as_ref().is_some_and(|p| p.studs) { CODE_STUDS } else { 0 };
-                        serial | studs | if scalar { MODE_DETAIL } else { MODE_COLOUR }
+                        let cutout = if !scalar && p.as_ref().is_some_and(|p| p.cutout) { CODE_CUTOUT } else { 0 };
+                        serial | studs | cutout | if scalar { MODE_DETAIL } else { MODE_COLOUR }
                     }
                     None => 0,
                 };
