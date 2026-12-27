@@ -45,7 +45,6 @@ pub mod webview;
 
 pub mod stub_table;
 pub use stub_table as stubs;
-pub mod quality;
 pub mod resolve;
 pub use resolve as symtab;
 pub mod syscall_sites;

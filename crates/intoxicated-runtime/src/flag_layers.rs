@@ -39,7 +39,7 @@ pub const CLIENT_PREFIX: &str = "Intoxicated";
 /// `FFlagUserLaunchedWithBloxstrap` is not an engine flag; it is the marker
 /// desktop launchers set. INFERRED that experiences can read it.
 ///
-/// The other four undo what Roblox's server settings hand the Android client
+/// The next four undo what Roblox's server settings hand the Android client
 /// for phones (its "mem-savings" experiment), which is wrong for a desktop GPU.
 /// Measured in Frontlines on an RTX 4070 Ti, with each depth image the engine
 /// created logged from the Vulkan layer:
@@ -58,13 +58,27 @@ pub const CLIENT_PREFIX: &str = "Intoxicated";
 ///   shortens the stalls was not established: two pairs of runs gave 248 and
 ///   365 ms of slow frames after deploying with it against 2660 and 372 ms
 ///   without.
-pub const BUILT_IN: [(&str, &str); 5] = [
+pub const BUILT_IN: [(&str, &str); 6] = [
     ("FFlagUserLaunchedWithBloxstrap", "True"),
     ("FFlagRenderShadowResolutionScaling", "False"),
     ("FFlagVulkanAllocatorPoolSmallOnly", "False"),
     ("FIntVulkanAllocatorKeepEmptyPages", "32"),
     ("FFlagVulkanAllocatorEmptyPageBudget", "False"),
+    (SSAO_MIPS, "4"),
 ];
+
+/// How many mip levels the ambient occlusion depth image gets. At 0 the image
+/// has no view to draw into and the engine reads through a null list as soon
+/// as the graphics quality is high enough for the effect (2.748, seen in a
+/// crash dump). The engine keeps the value for one more start after it is
+/// removed from `flags.json`, so its own default, 4, is always sent.
+const SSAO_MIPS: &str = "FIntSSAOMipLevels";
+
+/// The value to use for a user's `key`, when theirs would crash the engine.
+fn safe_value(key: &str, value: &str) -> Option<&'static str> {
+    let usable = |v: &str| v.trim().parse::<i32>().is_ok_and(|n| n >= 1);
+    (key == SSAO_MIPS && !usable(value)).then_some("1")
+}
 
 /// Where a value came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -122,7 +136,14 @@ pub fn collect_from(user_file: &Path) -> Vec<Layer> {
         source: Source::BuiltIn,
         values: BUILT_IN.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
     }];
-    if let Some(values) = read_user_file(user_file) {
+    if let Some(mut values) = read_user_file(user_file) {
+        for (key, value) in &mut values {
+            if let Some(safe) = safe_value(key, value) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| println!("  flags: {key} = {value} crashes the game, using {safe}"));
+                *value = safe.to_string();
+            }
+        }
         layers.push(Layer { source: Source::User, values });
     }
     layers
@@ -178,6 +199,20 @@ fn parse_user_text(text: &str) -> Result<Vec<(String, String)>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambient_occlusion_always_gets_a_mip_level() {
+        let dir = std::env::temp_dir().join(format!("intox-ssao-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("flags.json");
+        let value = || resolve(collect_from(&file))[SSAO_MIPS].value.clone();
+        assert_eq!(value(), "4", "sent without a user file, so an old 0 cannot linger");
+        for (user, used) in [("0", "1"), ("-3", "1"), ("", "1"), ("off", "1"), ("1", "1"), ("2", "2")] {
+            std::fs::write(&file, format!("{{\"{SSAO_MIPS}\":\"{user}\"}}")).unwrap();
+            assert_eq!(value(), used, "{user:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn layer(source: Source, values: &[(&str, &str)]) -> Layer {
         Layer { source, values: values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }

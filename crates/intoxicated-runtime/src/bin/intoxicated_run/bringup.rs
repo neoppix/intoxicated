@@ -207,7 +207,6 @@ pub fn run(lib: linker::Library, opt: &Options, asset_root: &str, data_root: &Pa
     // them: given the same origin twice, the engine considers itself signed
     // out and refuses joins.
     let preferences = text(&dirs.files.join("appData/GlobalBasicSettings_13.xml"));
-    match_saved_quality(Path::new(&preferences));
     let channel = switches::channel();
     call_strings(
         lib,
@@ -913,22 +912,6 @@ fn install_browser_presenter() {
             Err(e) => println!("  webview: openWindow could not be opened: {e}"),
         }
     });
-}
-
-/// Save the quality `flags.json` forces, so the engine does not jump between
-/// two qualities when its settings reload drops the flag; see `quality`.
-fn match_saved_quality(preferences: &Path) {
-    use intoxicated_runtime::{flag_layers, quality};
-    let flags = flag_layers::resolve(flag_layers::collect());
-    let forced = flags.get(quality::FLAG).map(|f| f.value.as_str());
-    match quality::sync(preferences, forced) {
-        Ok(quality::Outcome::Unchanged) => {}
-        Ok(quality::Outcome::Matched(level)) => {
-            println!("  [intoxicated] saved graphics quality set to {level}, the level {} forces", quality::FLAG)
-        }
-        Ok(quality::Outcome::Restored) => println!("  [intoxicated] your own saved graphics quality is back"),
-        Err(e) => eprintln!("[intoxicated] could not match the saved graphics quality: {e}"),
-    }
 }
 
 #[cfg(test)]
