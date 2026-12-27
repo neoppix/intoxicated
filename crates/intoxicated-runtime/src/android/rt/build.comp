@@ -556,6 +556,12 @@ void main() {
         tris[TRI_VEC4 * i + k] = vec4(W[k].xyz, uintBitsToFloat(col[k]));
     }
     uvec4 d = draw_of(i);
+    if ((d.y >> 30) == 2u && (d.y & (1u << 29)) != 0u) {
+        // Studs (`capture::CODE_STUDS`): the row of their picture, which
+        // the hit takes them from; none of the four, no studs.
+        float row = floor(xfb[VERTEX_VEC4 * 3u * i + 4u].z + 0.5);
+        d.y = row >= 0.0 && row <= 3.0 ? d.y | (uint(row) << 27) : 0u;
+    }
     if (d.w > 1u) {
         float scale = uintBitsToFloat(draws[MATERIALS + (d.w >> 1) - 1u].x);
         if (scale != 0.0 && !isnan(scale) && !isinf(scale)) {

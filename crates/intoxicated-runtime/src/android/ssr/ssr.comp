@@ -690,6 +690,11 @@ layout(set = 2, binding = 1, std140) uniform Frame { vec4 frame_block[61]; };
 // above, 21 and 22 take a world position (its axes as yxz) into the grid
 // and 23 and 24 are the centre and the half size of the part that counts.
 layout(set = 2, binding = 2) uniform sampler3D light_grid[2];
+// The engine's picture of the whole sky (flags bit 20 when bound), which its
+// lit shaders reflect. In the block above, 58 to 60 turn a direction into
+// it (58's x is 2 for not at all), 30 and 31 are its brightness towards the
+// top and the bottom.
+layout(set = 2, binding = 3) uniform samplerCube sky_cube;
 layout(std430, set = 1, binding = 11) readonly buffer TexMap { uvec2 tex_map[]; };
 const uint TRI_VEC4 = 6u;
 // Per block: the premultiplied colour and strength as four halves, the
@@ -882,10 +887,15 @@ vec3 hit_colour(uint tri, vec2 uv, float t) {
     uint code = floatBitsToUint(t2.z);
     uint mode = code >> 30;
     if (mode == 1u || mode == 2u) {
-        int place = texture_place(code & 0x3fffffffu);
+        int place = texture_place(code & 0x07ffffffu);
         vec2 st = t01.xy * bary.x + t01.zw * bary.y + t2.xy * bary.z;
         if (place >= 0 && !any(isnan(st)) && !any(isinf(st))) {
             float lod = clamp(log2(max(t, 1.0)) - 1.0, 0.0, 8.0);
+            if ((code & (1u << 29)) != 0u) {
+                // The studs' picture: x four times over, one of four rows.
+                st = vec2(st.x * 4.0, (fract(st.y) + float((code >> 27) & 3u)) * 0.25);
+                lod = min(lod, 5.0);
+            }
             vec4 tex = textureLod(textures[nonuniformEXT(place)], st, lod);
             c *= mode == 1u ? tex.rgb : vec3(2.0 * tex.x);
         }
@@ -1343,6 +1353,13 @@ void learn_colour(uint slot, vec3 screen, vec3 n, vec3 Hw) {
 float g_hit_t = 60000.0;
 
 // `flat_`: the triangle's own normal, where N is the round surface's.
+// The engine's sky in world direction d, as the screen shows its colours.
+vec3 engine_sky(vec3 d) {
+    vec3 at = frame_block[58].x != 2.0 ? mat3(frame_block[58].xyz, frame_block[59].xyz, frame_block[60].xyz) * d : d;
+    vec3 c = textureLod(sky_cube, at, 0.0).rgb * mix(frame_block[31].xyz, frame_block[30].xyz, clamp(d.y * 1.58823525905609130859375, 0.0, 1.0));
+    return any(isnan(c)) ? vec3(0.0) : sqrt(clamp(c * frame_block[20].y, 0.0, 1.0));
+}
+
 vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
     g_hit_t = 60000.0;
     vec3 V = normalize(P);
@@ -1398,6 +1415,13 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
             }
         }
         vec4 env = environment(Rw);
+        if ((pc.flags & 1048608u) == 1048576u) {
+            // Where the screen has not shown the sky yet, the engine's own
+            // picture of it, as far as the light grid says sky gets here
+            // (else a roof the game never drew is in between).
+            float open = clamp(2.0 * placed_at(O, normalize(world_dir(flat_))).sky, 0.0, 1.0);
+            env = vec4(mix(engine_sky(Rw), env.rgb, env.a), max(env.a, open));
+        }
         return vec4(env.rgb * w * env.a, w * env.a);
     }
     vec3 H = to_view_space(O + Rw * t);

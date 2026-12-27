@@ -113,7 +113,10 @@ const BIND_POINT_GRAPHICS: u32 = 0;
 
 /// Texture serials: the low 30 bits of a draw's code; its top two say how
 /// the texture combines with the colour (see `spirv::Albedo`).
-pub(crate) const SERIAL_MASK: u32 = (1 << 30) - 1;
+pub(crate) const SERIAL_MASK: u32 = (1 << 27) - 1;
+/// The texture is the studs' picture; which of its rows a triangle takes
+/// goes in the two bits below (`build.comp` INSERT).
+pub(crate) const CODE_STUDS: u32 = 1 << 29;
 pub(crate) const MODE_COLOUR: u32 = 1 << 30;
 pub(crate) const MODE_DETAIL: u32 = 2 << 30;
 /// The engine's terrain: no colour captured; the trace learns it from the
@@ -232,6 +235,8 @@ struct Module {
     emission: Option<spirv::Emission>,
     /// A fragment shader that reads the engine's light grid.
     grid: bool,
+    /// And its picture of the sky.
+    sky: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -251,6 +256,8 @@ pub(crate) struct Pipeline {
     pub albedo: Option<(u32, u32, bool)>,
     /// Its texture coordinates are scaled by the material's block.
     pub scaled: bool,
+    /// Its texture is the studs' picture.
+    pub studs: bool,
     /// It blends: its triangles count only where their colour's alpha says
     /// they are opaque (see `build.comp` INSERT).
     pub blends: bool,
@@ -261,6 +268,8 @@ pub(crate) struct Pipeline {
     pub terrain: bool,
     /// Its fragment shader reads the engine's light grid.
     pub grid: bool,
+    /// And the engine's picture of the sky.
+    pub sky: bool,
 }
 
 /// One command buffer's recording, as far as capture goes.
@@ -330,6 +339,8 @@ struct Gpu {
     /// The engine's light grid as a captured draw of this frame read it:
     /// (view, layout) of the lamps' light, then of the sky and sun.
     light_grid: Option<[(u64, u32); 2]>,
+    /// Its cube map of the whole sky, as such a draw read it.
+    sky: Option<(u64, u32)>,
     /// A draw to capture found no room this frame.
     overflowed: bool,
 }
@@ -550,7 +561,8 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
         let albedo = if !vertex && xfb { spirv::fragment_albedo(words) } else { None };
         let emission = if !vertex && xfb { spirv::fragment_emission(words) } else { None };
         let grid = !vertex && xfb && spirv::reads_light_grid(words);
-        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid });
+        let sky = !vertex && xfb && spirv::reads_sky(words);
+        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sky });
     }
     rc
 }
@@ -600,7 +612,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, blends: false, emission: 0, terrain: false, grid: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, blends: false, emission: 0, terrain: false, grid: false, sky: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -630,6 +642,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
                 fragment = m.and_then(|m| m.albedo);
                 p.emission = m.and_then(|m| m.emission).map_or(0, spirv::Emission::packed);
                 p.grid = m.is_some_and(|m| m.grid);
+                p.sky = m.is_some_and(|m| m.sky);
             }
             s if s & (STAGE_TESSELLATION | STAGE_GEOMETRY) != 0 => fail(&mut p, "a tessellation or geometry stage"),
             _ => {}
@@ -637,9 +650,10 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
     }
     if let (Some(Some(v)), Some(a)) = (vertex, fragment) {
         if let Some(o) = v.outputs {
-            if o.colour == a.colour && o.uv == Some(a.uv) {
+            if o.colour == a.colour && if a.studs { o.studs == Some(a.uv) } else { o.uv == Some(a.uv) } {
                 p.albedo = Some((a.set, a.binding, a.scalar));
                 p.scaled = a.scaled;
+                p.studs = a.studs;
             }
         }
     }
@@ -1107,6 +1121,9 @@ extern "C" fn destroy_view(device: *mut c_void, view: u64, alloc: *const c_void)
             c.pushed.retain(|_, v| v.0 != view);
         }
         for g in &mut st.gpus {
+            if g.sky.is_some_and(|v| v.0 == view) {
+                g.sky = None;
+            }
             if g.light_grid.is_some_and(|l| l.iter().any(|v| v.0 == view)) {
                 g.light_grid = None;
             }
@@ -1293,6 +1310,7 @@ pub(crate) fn pass_beginning(pass: &Pass) {
         g.textures.clear();
         g.motion_draws.clear();
         g.frame_block = None;
+        g.sky = None;
         g.light_grid = None;
         g.frame = presents;
         st.stats.frames += 1;
@@ -1534,7 +1552,8 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         if !g.textures.iter().any(|t| t.0 == serial) && g.textures.len() < MAX_TEXTURES {
                             g.textures.push((serial, view, layout));
                         }
-                        serial | if scalar { MODE_DETAIL } else { MODE_COLOUR }
+                        let studs = if p.as_ref().is_some_and(|p| p.studs) { CODE_STUDS } else { 0 };
+                        serial | studs | if scalar { MODE_DETAIL } else { MODE_COLOUR }
                     }
                     None => 0,
                 };
@@ -1545,6 +1564,10 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                         })
                     })
                 });
+                let sky = p.as_ref().filter(|p| p.sky).and_then(|_| {
+                    let c = st.cmds.get(&(cmd as usize))?;
+                    bound_view(&st, c, spirv::GRID_SET, spirv::SKY_CUBE).filter(|v| v.0 != 0)
+                });
                 let light_grid = p.as_ref().filter(|p| p.grid).and_then(|_| {
                     let c = st.cmds.get(&(cmd as usize))?;
                     let view = |b| bound_view(&st, c, spirv::GRID_SET, b).filter(|v| v.0 != 0);
@@ -1553,6 +1576,9 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                 let g = st.gpus.iter_mut().find(|g| g.device == device).expect("found above");
                 if light_grid.is_some() {
                     g.light_grid = light_grid;
+                }
+                if sky.is_some() {
+                    g.sky = sky;
                 }
                 if frame_block.is_some() {
                     g.frame_block = frame_block;
@@ -1700,6 +1726,11 @@ pub(crate) fn frame_block(device: usize) -> Option<(u64, u64, u64)> {
 /// Where this frame's material blocks are (see `Gpu::materials`).
 pub(crate) fn frame_materials(device: usize) -> Vec<(u64, u64)> {
     state().gpus.iter().find(|g| g.device == device).map(|g| g.materials.clone()).unwrap_or_default()
+}
+
+/// The engine's cube map of the sky this frame.
+pub(crate) fn sky(device: usize) -> Option<(u64, u32)> {
+    state().gpus.iter().find(|g| g.device == device).and_then(|g| g.sky)
 }
 
 /// The engine's light grid this frame (see `Gpu::light_grid`).
@@ -1995,6 +2026,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         motion_draws: Vec::new(),
         frame_block: None,
         light_grid: None,
+        sky: None,
     };
     let made = (|| {
         g.xfb = make_buffer(&g.fns, d, &types, capacity, USAGE_XFB | USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST, false)?;

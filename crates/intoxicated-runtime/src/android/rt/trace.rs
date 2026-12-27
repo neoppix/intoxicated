@@ -288,6 +288,9 @@ const FLAG_TEMPORAL: u32 = 1 << 16;
 const FLAG_TERRAIN: u32 = 1 << 17;
 /// The engine's light grid is bound (`ssr.comp` `light_at`).
 const FLAG_GRID: u32 = 1 << 18;
+/// The engine's cube map of the sky is bound (`ssr.comp` `engine_sky`).
+const FLAG_SKY: u32 = 1 << 20;
+const IMAGE_CUBE_COMPATIBLE: u32 = 0x10;
 /// The engine's light grid lights what the rays hit (its lamps, and how much
 /// sky and sun reaches each place): on unless `INTOXICATED_RT_GRID=0`;
 /// devctl `rt grid on|off`.
@@ -636,6 +639,8 @@ pub(crate) struct Stats {
     pub light: bool,
     /// The engine's light grid was bound.
     pub grid: bool,
+    /// The engine's cube map of the sky was bound.
+    pub sky: bool,
     /// The material blocks the frame's textures are scaled by.
     pub materials: usize,
 }
@@ -707,8 +712,8 @@ struct Gpu {
     tex_pool: u64,
     tex_sets: [u64; RING],
     sampler: u64,
-    /// The 1 by 1 images (image, memory, view), 2D and 3D.
-    dummies: [(u64, u64, u64); 2],
+    /// The 1 by 1 images (image, memory, view), 2D, 3D and a cube.
+    dummies: [(u64, u64, u64); 3],
     dummy_ready: bool,
     /// The blocks were cleared once (they carry the last frame's results).
     blocks_cleared: bool,
@@ -938,7 +943,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         tex_pool: 0,
         tex_sets: [0; RING],
         sampler: 0,
-        dummies: [(0, 0, 0); 2],
+        dummies: [(0, 0, 0); 3],
         dummy_ready: false,
         blocks_cleared: false,
         last_extent: [0; 2],
@@ -974,7 +979,8 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     let none: *const c_void = std::ptr::null();
     let f = &g.fns;
     // 0 the textures, 1 the engine's per-frame uniform block (its light), 2
-    // its light grid (the lamps, then the sky and sun).
+    // its light grid (the lamps, then the sky and sun), 3
+    // its cube map of the sky.
     let bindings = [
         DescriptorSetLayoutBinding {
             binding: 0,
@@ -997,6 +1003,13 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
             stages: SHADER_STAGE_COMPUTE,
             immutable_samplers: none.cast(),
         },
+        DescriptorSetLayoutBinding {
+            binding: 3,
+            kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+            count: 1,
+            stages: SHADER_STAGE_COMPUTE,
+            immutable_samplers: none.cast(),
+        },
     ];
     let layout = DescriptorSetLayoutCreateInfo {
         s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1007,7 +1020,7 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     };
     check((f.create_set_layout)(d, &layout, none, &mut g.tex_layout), "vkCreateDescriptorSetLayout")?;
     let sizes = [
-        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: (TEXTURES + 2) * RING as u32 },
+        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: (TEXTURES + 3) * RING as u32 },
         DescriptorPoolSize { kind: DESCRIPTOR_UNIFORM_BUFFER, count: RING as u32 },
     ];
     let pool = DescriptorPoolCreateInfo {
@@ -1048,11 +1061,12 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     };
     check((f.create_sampler)(d, &sampler, none, &mut g.sampler), "vkCreateSampler")?;
     make_dummy(g, types, 1, 0)?;
-    make_dummy(g, types, 2, 1)
+    make_dummy(g, types, 2, 1)?;
+    make_dummy(g, types, 3, 2)
 }
 
 /// A 1 by 1 image that fills a place nothing takes: `kind` 1 for 2D, 2 for
-/// 3D (the image type's and the view type's numbers agree).
+/// 3D, 3 for a cube (six layers of a 2D image; the view types' numbers).
 fn make_dummy(g: &mut Gpu, types: &[u32], kind: u32, which: usize) -> Result<(), String> {
     let d = g.device as Dev;
     let none: *const c_void = std::ptr::null();
@@ -1062,13 +1076,15 @@ fn make_dummy(g: &mut Gpu, types: &[u32], kind: u32, which: usize) -> Result<(),
     // level and layer, one sample, optimal tiling, sampled, undefined.
     let mut image = [0u32; 22];
     image[0] = ST_IMAGE_CREATE_INFO;
-    image[5] = kind;
+    let layers = if kind == 3 { 6 } else { 1 };
+    image[4] = if kind == 3 { IMAGE_CUBE_COMPATIBLE } else { 0 };
+    image[5] = if kind == 3 { 1 } else { kind };
     image[6] = FORMAT_RGBA8;
     image[7] = 1;
     image[8] = 1;
     image[9] = 1;
     image[10] = 1;
-    image[11] = 1;
+    image[11] = layers;
     image[12] = 1;
     image[14] = USAGE_SAMPLED;
     check((f.create_image)(d, &image, none, &mut out.0), "vkCreateImage")?;
@@ -1098,7 +1114,7 @@ fn make_dummy(g: &mut Gpu, types: &[u32], kind: u32, which: usize) -> Result<(),
             base_mip_level: 0,
             level_count: 1,
             base_array_layer: 0,
-            layer_count: 1,
+            layer_count: layers,
         },
     };
     check((f.create_image_view)(d, &view, none, &mut out.2), "vkCreateImageView")
@@ -1585,6 +1601,14 @@ pub(crate) fn record(
     };
     (f.update_descriptor_sets)(g.device as Dev, 1, &write, 0, std::ptr::null());
     st.stats.grid = grid.is_some();
+    let sky = capture::sky(device).filter(|_| block.is_some());
+    let sky_info = match sky {
+        Some((view, layout)) => DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 },
+        None => DescriptorImageInfo { sampler: g.sampler, view: g.dummies[2].2, layout: LAYOUT_SHADER_READ_ONLY },
+    };
+    let write = WriteDescriptorSet { binding: 3, count: 1, image: &sky_info, ..write };
+    (f.update_descriptor_sets)(g.device as Dev, 1, &write, 0, std::ptr::null());
+    st.stats.sky = sky.is_some();
     if !draws.is_empty() {
         (f.cmd_update_buffer)(cmd, g.draws.buffer, 0, 16 * draws.len() as u64, draws.as_ptr().cast());
     }
@@ -1619,7 +1643,7 @@ pub(crate) fn record(
                 base_mip_level: 0,
                 level_count: 1,
                 base_array_layer: 0,
-                layer_count: 1,
+                layer_count: !0,
             },
         });
         (g.buffers.pipeline_barrier)(cmd, STAGE_TRANSFER, STAGE_COMPUTE, 0, 0, std::ptr::null(), 0, std::ptr::null(), b.len() as u32, b.as_ptr().cast());
@@ -1696,6 +1720,9 @@ pub(crate) fn record(
     }
     if st.stats.grid && grid_switch().load(Relaxed) {
         tp.flags |= FLAG_GRID;
+    }
+    if st.stats.sky {
+        tp.flags |= FLAG_SKY;
     }
     let gi_run = gi_on() && g.gi_room >= GI_BYTES * blocks_of(extent);
     if gi_run {
@@ -1819,6 +1846,9 @@ pub(crate) fn record_gi_apply(cmd: *mut c_void, device: usize, ssr_set: u64, par
     }
     if st.stats.grid && grid_switch().load(Relaxed) {
         tp.flags |= FLAG_GRID;
+    }
+    if st.stats.sky {
+        tp.flags |= FLAG_SKY;
     }
     if gi {
         tp.flags |= FLAG_GI;
@@ -1954,13 +1984,14 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} sky={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         SHADES[shade().load(Relaxed)],
         if s.light { "bound" } else { "none" },
         if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
         s.materials,
+        if s.sky { "bound" } else { "none" },
         if env_on() { "on" } else { "off" },
         if gi_on() { "on" } else { "off" },
         gi_gain(),

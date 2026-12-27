@@ -100,6 +100,9 @@ pub(crate) const CAMERA_OFFSET: u32 = 32;
 pub(crate) const WORLD_OFFSET: u32 = 48;
 /// Where the texture coordinates are (when the shader has them).
 pub(crate) const UV_OFFSET: u32 = 64;
+/// Where the row of the studs' picture the surface takes is (the third
+/// component of its studs output, see `studs_output`).
+pub(crate) const STUDS_OFFSET: u32 = 72;
 /// Where the vertex normal in the world is (when the shader has one).
 pub(crate) const NORMAL_OFFSET: u32 = 80;
 /// The vertex input the engine's shaders take their texture coordinates
@@ -272,6 +275,9 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
     let (float, _, vec4) = float_types(words, &list).ok_or("no float type")?;
     let vec4 = vec4.ok_or("no vec4 type")?;
     let location = free_output_location(words, &list, &flow).ok_or("no free output location for the world position")?;
+    // The studs' row goes in an output of our own as well: the shader's has
+    // it in a vec3, too long for the place left beside the coordinates.
+    let studs = studs_output(words, &list, &flow).filter(|_| location + 1 < OUTPUT_LOCATIONS && uv_output(words, &list, &flow).is_some());
     let mut bound = words[3];
     let mut new_id = || {
         bound += 1;
@@ -313,6 +319,14 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
     if let Some(n) = normal {
         captured.push((n, NORMAL_OFFSET));
     }
+    let row = studs.map(|s| {
+        let (pointer, var, value) = (new_id(), new_id(), new_id());
+        globals.push(op(OP_TYPE_POINTER, &[pointer, STORAGE_OUTPUT, float]));
+        globals.push(op(OP_VARIABLE, &[pointer, var, STORAGE_OUTPUT]));
+        decorations.push(op(OP_DECORATE, &[var, DECORATION_LOCATION, location + 1]));
+        captured.push((var, STUDS_OFFSET));
+        (s, var, value)
+    });
     for (v, offset) in captured {
         decorations.push(op(OP_DECORATE, &[v, DECORATION_XFB_BUFFER, 0]));
         decorations.push(op(OP_DECORATE, &[v, DECORATION_XFB_STRIDE, STRIDE]));
@@ -336,10 +350,15 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
             // Our output joins the entry point's interface.
             let mut e = w(i).to_vec();
             e.push(world_out);
+            e.extend(row.iter().map(|r| r.1));
             e[0] = ((e.len() as u32) << 16) | OP_ENTRY_POINT as u32;
             out.extend(e);
         } else {
             out.extend_from_slice(w(i));
+        }
+        if let Some((s, var, value)) = row.as_ref().filter(|r| r.0.store == n) {
+            out.extend(op(OP_COMPOSITE_EXTRACT, &[float, *value, s.value, 2]));
+            out.extend(op(OP_STORE, &[*var, *value]));
         }
         if matches!(i.op, OP_F_SUB | OP_COMPOSITE_CONSTRUCT) && i.len >= 3 && w(i)[2] == after {
             // Right after the camera vector (or the projected position) is
@@ -597,6 +616,9 @@ fn normal_output(words: &[u32], list: &[Inst], flow: &Flow, camera: u32, colour:
 pub(crate) struct VertexInfo {
     pub colour: u32,
     pub uv: Option<u32>,
+    /// The output with a surface's studs: the coordinates (x four times
+    /// over) and the row of the studs' picture.
+    pub studs: Option<u32>,
     /// It passes on a vertex normal: a lit mesh, not a flat interface quad.
     pub normal: bool,
     /// It places its vertices by bones (a character), not by the part's own
@@ -605,6 +627,31 @@ pub(crate) struct VertexInfo {
     /// The engine's terrain: no colour is passed on (`colour` is `u32::MAX`),
     /// nor a normal.
     pub terrain: bool,
+}
+
+struct Studs {
+    location: u32,
+    /// Where the output is stored (the instruction's place in the module),
+    /// the value stored and its type.
+    store: usize,
+    value: u32,
+}
+
+/// The output that holds a surface's studs: the vec3 made from the texture
+/// coordinates, stored once and whole.
+fn studs_output(words: &[u32], list: &[Inst], flow: &Flow) -> Option<Studs> {
+    let (float, _, _) = float_types(words, list)?;
+    let vec3 = list
+        .iter()
+        .find(|i| i.op == OP_TYPE_VECTOR && i.len >= 4 && words[i.at + 2] == float && words[i.at + 3] == 3)
+        .map(|i| words[i.at + 1])?;
+    let inputs = flow.inputs_at(UV_INPUT_LOCATION);
+    let (location, var) = flow
+        .outputs_of(Some(vec3))
+        .into_iter()
+        .find(|&(_, v)| flow.stores.get(&v).is_some_and(|s| s.len() == 1 && !flow.memories(s[0]).is_disjoint(&inputs)))?;
+    let store = list.iter().position(|i| i.op == OP_STORE && i.len >= 3 && words[i.at + 1] == var)?;
+    Some(Studs { location, store, value: words[list[store].at + 2] })
 }
 
 /// Whether a vertex shader draws the engine's terrain: its position input
@@ -639,13 +686,14 @@ pub(crate) fn vertex_info(words: &[u32]) -> Option<VertexInfo> {
     let list = instructions(words).ok()?;
     let flow = Flow::new(words, &list);
     let Some(colour) = colour_output(words, &list, &flow) else {
-        return is_terrain(words, &list, &flow).then_some(VertexInfo { colour: u32::MAX, uv: None, normal: false, skinned: false, terrain: true });
+        return is_terrain(words, &list, &flow).then_some(VertexInfo { colour: u32::MAX, uv: None, studs: None, normal: false, skinned: false, terrain: true });
     };
     let camera = camera_vector_output(words, &list, &flow);
     let output = camera.as_ref().map_or(0, |c| c.output);
     Some(VertexInfo {
         colour: *flow.loc.get(&colour)?,
         uv: uv_output(words, &list, &flow).map(|(l, _)| l),
+        studs: studs_output(words, &list, &flow).map(|s| s.location),
         normal: normal_output(words, &list, &flow, output, colour).is_some(),
         skinned: camera.is_some_and(|c| !c.fixed),
         terrain: false,
@@ -667,6 +715,9 @@ pub(crate) struct Albedo {
     /// Its coordinates are the vertex shader's times the first value of the
     /// engine's material block (`MATERIAL_SET`, `MATERIAL_BINDING`).
     pub scaled: bool,
+    /// `uv` is the studs' output (`VertexInfo::studs`): the texture is the
+    /// studs' picture, four rows of which the surface takes one.
+    pub studs: bool,
 }
 
 /// Where the engine's fragment shaders have their material's uniform block.
@@ -746,28 +797,57 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
         }
         None
     };
+    // Every value that depends on `start`, by walking forward is costly; so
+    // each product's operands are walked back instead.
+    let reaches = |from: u32, target: u32| {
+        let mut seen = HashSet::new();
+        let mut todo = vec![from];
+        while let Some(v) = todo.pop() {
+            if v == target {
+                return true;
+            }
+            if !seen.insert(v) || seen.len() > 64 {
+                continue;
+            }
+            if let Some(d) = flow.deps.get(&v) {
+                todo.extend(d.iter().filter_map(|s| match s {
+                    Source::Value(x) => Some(*x),
+                    Source::Memory(_) => None,
+                }));
+            }
+        }
+        false
+    };
     // The input texture coordinates come from, and whether they are scaled
     // by the material: as they come, times the scale, or moved by the sine
     // of a random number (which hides a texture's repeats; the move is left
     // out, the texture is the same).
-    let coordinates_of = |id: u32| -> Option<(u32, bool)> {
+    let coordinates_of = |id: u32| -> Option<(u32, bool, bool)> {
         if let Some(at) = input_of(id) {
-            return Some((at, false));
+            return Some((at, false, false));
         }
         let (op, x) = flow.defs.get(&id)?;
+        // `(uv.x, (fract(uv.y) + row) / 4)`, all of one input.
+        if *op == OP_COMPOSITE_INSERT && x.len() == 3 && x[2] == 1 {
+            let at = input_of(x[1])?;
+            let fract = flow.defs.iter().any(|(&f, (op, y))| {
+                *op == OP_EXT_INST && y.len() >= 3 && y[1] == GLSL_FRACT && input_of(y[2]) == Some(at) && reaches(x[0], f)
+            });
+            return fract.then_some((at, false, true));
+        }
         if x.len() < 2 {
             return None;
         }
         [(x[0], x[1]), (x[1], x[0])].into_iter().find_map(|(uv, by)| {
             let at = input_of(uv)?;
             match *op {
-                OP_VECTOR_TIMES_SCALAR if is_material_scale(by) => Some((at, true)),
+                OP_VECTOR_TIMES_SCALAR if is_material_scale(by) => Some((at, true, false)),
                 OP_F_MUL => match flow.defs.get(&by) {
-                    Some((OP_COMPOSITE_CONSTRUCT, s)) if !s.is_empty() && s.iter().all(|&s| is_material_scale(s)) => Some((at, true)),
+                    Some((OP_COMPOSITE_CONSTRUCT, s)) if !s.is_empty() && s.iter().all(|&s| is_material_scale(s)) => Some((at, true, false)),
                     _ => None,
                 },
                 OP_F_ADD => match flow.defs.get(&by) {
-                    Some((OP_EXT_INST, s)) if s.len() >= 2 && s[1] == GLSL_SIN => Some((at, false)),
+                    Some((OP_EXT_INST, s)) if s.len() >= 2 && s[1] == GLSL_SIN => Some((at, false, false)),
                     _ => None,
                 },
                 _ => None,
@@ -793,28 +873,7 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
             _ => None,
         }
     };
-    // Every value that depends on `start`, by walking forward is costly; so
-    // each product's operands are walked back instead.
-    let reaches = |from: u32, target: u32| {
-        let mut seen = HashSet::new();
-        let mut todo = vec![from];
-        while let Some(v) = todo.pop() {
-            if v == target {
-                return true;
-            }
-            if !seen.insert(v) || seen.len() > 64 {
-                continue;
-            }
-            if let Some(d) = flow.deps.get(&v) {
-                todo.extend(d.iter().filter_map(|s| match s {
-                    Source::Value(x) => Some(*x),
-                    Source::Memory(_) => None,
-                }));
-            }
-        }
-        false
-    };
-    let samples: Vec<(u32, u32, (u32, bool))> = list
+    let samples: Vec<(u32, u32, (u32, bool, bool))> = list
         .iter()
         .filter(|i| matches!(i.op, OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD) && i.len >= 5)
         .filter_map(|i| {
@@ -824,7 +883,7 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
         .collect();
     for i in list.iter().filter(|i| matches!(i.op, OP_F_MUL | OP_VECTOR_TIMES_SCALAR) && i.len >= 5) {
         let (a, b) = (words[i.at + 3], words[i.at + 4]);
-        for &(sample, texture, (uv, scaled)) in &samples {
+        for &(sample, texture, (uv, scaled, studs)) in &samples {
             for (tex_side, other) in [(a, b), (b, a)] {
                 if !reaches(tex_side, sample) {
                     continue;
@@ -839,6 +898,7 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
                     colour,
                     scalar,
                     scaled,
+                    studs,
                 });
             }
         }
@@ -856,11 +916,25 @@ const DIM_3D: u32 = 2;
 pub(crate) const GRID_SET: u32 = 1;
 pub(crate) const GRID_LAMPS: u32 = 6;
 pub(crate) const GRID_SKY: u32 = 7;
+pub(crate) const SKY_CUBE: u32 = 15;
+const DIM_CUBE: u32 = 3;
 
 /// Whether a fragment shader reads the engine's light grid: float 3D
 /// textures at both of its places (379 of the 381 shaders with 3D textures
 /// looked at do; the other two have theirs elsewhere).
 pub(crate) fn reads_light_grid(words: &[u32]) -> bool {
+    [GRID_LAMPS, GRID_SKY].iter().all(|&b| reads_texture(words, b, DIM_3D))
+}
+
+/// Whether a fragment shader reads the engine's picture of the whole sky, a
+/// cube map its lit shaders reflect.
+pub(crate) fn reads_sky(words: &[u32]) -> bool {
+    reads_texture(words, SKY_CUBE, DIM_CUBE)
+}
+
+/// Whether a fragment shader has a float texture of dimension `dim` at
+/// `binding` of `GRID_SET`.
+fn reads_texture(words: &[u32], binding: u32, dim: u32) -> bool {
     let Ok(list) = instructions(words) else { return false };
     if !list.iter().any(|i| i.op == OP_ENTRY_POINT && i.len >= 3 && words[i.at + 1] == MODEL_FRAGMENT) {
         return false;
@@ -869,22 +943,20 @@ pub(crate) fn reads_light_grid(words: &[u32]) -> bool {
     let decorated = |id: u32, what: u32, value: u32| {
         list.iter().any(|i| i.op == OP_DECORATE && i.len >= 4 && words[i.at + 1..i.at + 4] == [id, what, value])
     };
-    let float_3d = |pointer: u32| -> bool {
+    let float_of_dim = |pointer: u32| -> bool {
         let image = def(OP_TYPE_POINTER, pointer)
             .filter(|p| p.len >= 4)
             .and_then(|p| def(OP_TYPE_SAMPLED_IMAGE, words[p.at + 3]))
             .and_then(|s| def(OP_TYPE_IMAGE, words[s.at + 2]));
-        image.is_some_and(|i| i.len >= 4 && words[i.at + 3] == DIM_3D && def(OP_TYPE_FLOAT, words[i.at + 2]).is_some())
+        image.is_some_and(|i| i.len >= 4 && words[i.at + 3] == dim && def(OP_TYPE_FLOAT, words[i.at + 2]).is_some())
     };
-    [GRID_LAMPS, GRID_SKY].iter().all(|&binding| {
-        list.iter().any(|v| {
-            v.op == OP_VARIABLE
-                && v.len >= 4
-                && words[v.at + 3] == STORAGE_UNIFORM_CONSTANT
-                && decorated(words[v.at + 2], DECORATION_BINDING, binding)
-                && decorated(words[v.at + 2], DECORATION_DESCRIPTOR_SET, GRID_SET)
-                && float_3d(words[v.at + 1])
-        })
+    list.iter().any(|v| {
+        v.op == OP_VARIABLE
+            && v.len >= 4
+            && words[v.at + 3] == STORAGE_UNIFORM_CONSTANT
+            && decorated(words[v.at + 2], DECORATION_BINDING, binding)
+            && decorated(words[v.at + 2], DECORATION_DESCRIPTOR_SET, GRID_SET)
+            && float_of_dim(words[v.at + 1])
     })
 }
 
@@ -910,6 +982,7 @@ impl Emission {
 }
 
 const OP_CONSTANT_COMPOSITE: u16 = 44;
+const GLSL_FRACT: u32 = 10;
 const GLSL_POW: u32 = 26;
 const GLSL_SIN: u32 = 13;
 const GLSL_MIX: u32 = 46;
@@ -1253,13 +1326,13 @@ mod tests {
         const FS: &[u32] = include!("test_fs.spv.rs");
         const DETAIL: &[u32] = include!("test_fs_detail.spv.rs");
         const SCALED: &[u32] = include!("test_fs_scaled.spv.rs");
-        assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false }));
-        assert_eq!(fragment_albedo(DETAIL), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: true, scaled: false }));
+        assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false, studs: false }));
+        assert_eq!(fragment_albedo(DETAIL), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: true, scaled: false, studs: false }));
         assert_eq!(fragment_albedo(SCALED), None, "scaled coordinates are not followed");
         assert_eq!(fragment_albedo(VS), None, "a vertex shader has none");
         // The test vertex shader passes its colour at 1 and has no texture
         // coordinates.
-        assert_eq!(vertex_info(VS), Some(VertexInfo { colour: 1, uv: None, normal: true, skinned: false, terrain: false }));
+        assert_eq!(vertex_info(VS), Some(VertexInfo { colour: 1, uv: None, studs: None, normal: true, skinned: false, terrain: false }));
         assert!(vertex_info(SKINNED).is_some_and(|v| v.skinned && v.normal));
     }
 
@@ -1268,7 +1341,7 @@ mod tests {
         const TERRAIN: &[u32] = include!("test_terrain.spv.rs");
         const NOCAMERA: &[u32] = include!("test_terrain_nocamera.spv.rs");
         for (words, what) in [(TERRAIN, "with a camera vector"), (NOCAMERA, "without one")] {
-            assert_eq!(vertex_info(words), Some(VertexInfo { colour: u32::MAX, uv: None, normal: false, skinned: false, terrain: true }), "{what}");
+            assert_eq!(vertex_info(words), Some(VertexInfo { colour: u32::MAX, uv: None, studs: None, normal: false, skinned: false, terrain: true }), "{what}");
             let out = instrument_vertex(words).unwrap_or_else(|e| panic!("{what}: {e}"));
             validate(&out);
             // The world position (and the camera vector where there is one)

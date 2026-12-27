@@ -537,8 +537,9 @@ What to know before turning it on:
   colour times its texture where the shader samples the texture at the
   coordinates it is given (clothing, faces and textured meshes) or at those
   times the material's scale (copied from the engine's material block, `rt
-  stats` `materials`), else the part's flat colour, as studs and the
-  materials laid over a part from three sides still are;
+  stats` `materials`), or, for studs, at their row of the engine's
+  studs picture, else the part's flat colour, as the materials laid over a
+  part from three sides still are;
   lit as the engine lights it, with its sun (a ray to the sun for the
   shadow), its ambient and its exposure, read from the engine's per-frame
   uniform block, which the trace binds as the engine does.
@@ -598,8 +599,10 @@ depth's) in place of the reflections; `rt view off` ends it. Rays that meet
 nothing take the sky where the screen shows it in their direction now (through
 a window or an opening), else from an environment the client builds from the
 sky the screen has shown, kept until a teleport and blurred so its edges fade;
-a direction the screen never showed sky in reflects nothing, since a ceiling
-the game never drew may be there (`INTOXICATED_RT_ENV=0` or devctl `rt env off`
+a direction the screen never showed sky in takes the engine's own cube map of
+the sky (`rt stats` `sky=bound`; INFERRED: not yet seen in a game), as far as
+its light grid says sky reaches the surface, since a ceiling the game never
+drew may be there (`INTOXICATED_RT_ENV=0` or devctl `rt env off`
 turns it off). Only parts that stayed in place for a second are kept in the
 cache, so what a moving player wears leaves no trail.
 
