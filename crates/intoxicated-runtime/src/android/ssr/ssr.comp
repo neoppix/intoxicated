@@ -2534,7 +2534,13 @@ void main() {
     vec3 acc = old;
     vec2 moments = moments_old;
     // Every second block a frame, and one in four where it has long settled.
-    bool turn_ = frames >= 32.0 && !moving ? ((uint(b.x) & 1u) + 2u * (uint(b.y) & 1u) + frame & 3u) == 0u : ((uint(b.x + b.y) + frame) & 1u) == 0u;
+    // Settled ones by whole workgroups: scattered, the others of a group only
+    // waited for the few that had rays. A change of the light cuts `frames`,
+    // and with it they come round more often again.
+    uint group_ = hash(uint(b.x >> 3) * 73856093u ^ uint(b.y >> 3) * 19349663u) + frame;
+    bool turn_ = frames >= 24.0 && !moving ? (group_ & 7u) == 0u
+               : frames >= 8.0 && !moving ? (group_ & 3u) == 0u
+               : ((uint(b.x + b.y) + frame) & 1u) == 0u;
     if (frames < 1.0 || turn_) {
     float exposure_ = max(frame_block[20].y, 1e-3);
     uint h = hash(i * 9781u + frame * 6271u);
@@ -3642,11 +3648,11 @@ void main() {
             ivec3 c = ivec3(floor((X + n * 0.37 * cell) / cell));
             float turn = 6.2831853 * float(hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u) & 0xffffu) / 65536.0;
             vec3 O = X + n * (0.03 + 0.002 * dist);
-            // Where nothing changed for long, one block in four asks a frame, in
-            // turn, and the others keep what they have: this was the dearest
+            // Where nothing changed for long, one block in four asks a frame, by
+            // whole workgroups in turn, and the others keep what they have: this was the dearest
             // part of all. What moves flags the blocks beside it (`moved`).
             bool settled = frames_ >= SUN_FRAMES - 1.0 && !moved;
-            if (settled && ((uint(b.x) & 1u) + 2u * (uint(b.y) & 1u) + frame & 3u) != 0u) {
+            if (settled && ((hash(uint(b.x >> 3) * 73856093u ^ uint(b.y >> 3) * 19349663u) + frame) & 3u) != 0u) {
                 result = uvec2(packHalf2x16(vec2(before, frames_ + 1.0)), packHalf2x16(vec2(min(P.z * g_near, 60000.0), open_before)));
                 if (odd) { sun_b[i] = result; } else { sun_a[i] = result; }
                 return;
