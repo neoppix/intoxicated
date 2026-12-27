@@ -279,6 +279,20 @@ const FLAG_GI: u32 = 1 << 14;
 /// `rt/build.comp`), and where their count is in the globals.
 const EMITTERS_BYTES: u64 = 4 * 16384;
 const GLOBALS_EMITTERS: u64 = 304;
+/// `emitter_floor` in the shaders' block.
+const GLOBALS_EMITTER_FLOOR: u64 = 340;
+
+/// The next `emitter_floor`, from how many Neon triangles passed the last
+/// one: about as many as every tile looks at each frame (`LIGHT_CANDIDATES`,
+/// 512). With all of them listed (11 to 27 thousand in one place) a tile saw
+/// 512 at random, and a large one close by was seldom among them.
+fn next_emitter_floor(floor: f32, listed: u32) -> f32 {
+    match listed {
+        256..=480 => floor,
+        0..=255 => (floor * 0.8).max(1e-7),
+        _ => (floor.max(1e-7) * (listed as f32 / 400.0).clamp(1.05, 4.0)).min(1.0),
+    }
+}
 /// The blocks' sizes in the globals (`rscale`, `gscale`).
 const GLOBALS_SCALES: u64 = 308;
 /// Pixels may trace their own reflection ray (`ssr.comp`'s upsample) only
@@ -776,6 +790,7 @@ struct Gpu {
     /// Host-visible: a copy of the globals (the camera FIT measured).
     readback: Owned,
     readback_ptr: usize,
+    emitter_floor: f32,
     /// Blocks `blocks` has room for.
     block_room: u64,
     /// Keys the buffers have room for.
@@ -1000,6 +1015,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         scales: (0, 0),
         readback: Owned::default(),
         readback_ptr: 0,
+        emitter_floor: 1e-7,
         // Soft reflections can be switched off live. Reserve both the
         // reflection and motion grids at the finest selectable scale.
         block_room: reflection_capacity(extent, block_size()),
@@ -1518,6 +1534,7 @@ pub(crate) fn record(
         // copy; a torn or old value only skews the report.
         let words: [u32; GLOBALS_READ] = unsafe { std::ptr::read_volatile(g.readback_ptr as *const [u32; GLOBALS_READ]) };
         st.stats.fit = Some(words);
+        g.emitter_floor = next_emitter_floor(g.emitter_floor, words[GLOBALS_EMITTERS as usize / 4]);
     }
     let f = &g.fns;
     let timed = g.query_pool != 0;
@@ -1574,6 +1591,7 @@ pub(crate) fn record(
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 4, 4, scales.1);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 12, 4, gi_gain().to_bits());
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_MOTION + 8, 4, neon_gain().to_bits());
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_EMITTER_FLOOR, 4, g.emitter_floor.to_bits());
     // The grid the indirect light's history was made on (0 before any).
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 8, 4, if first_clear { scales.1 } else { previous.1.max(1) });
     g.barrier(cmd, STAGE_TRANSFER | STAGE_COMPUTE, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE);
@@ -2099,6 +2117,19 @@ pub(crate) fn device_destroying(device: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_neon_list_settles_at_what_a_tile_looks_at() {
+        // 20000 triangles whose size from the camera falls off evenly.
+        let listed = |floor: f32| (0..20000).filter(|i| 0.5 / (*i as f32 + 1.0) >= floor).count() as u32;
+        let mut floor = 1e-7;
+        for _ in 0..60 {
+            floor = super::next_emitter_floor(floor, listed(floor));
+        }
+        assert!((256..=480).contains(&listed(floor)), "{} at {floor}", listed(floor));
+        assert_eq!(super::next_emitter_floor(floor, listed(floor)), floor);
+        assert_eq!(super::next_emitter_floor(1e-7, 3), 1e-7);
+    }
 
     #[test]
     fn the_sort_is_sized_with_room_and_planned_in_blocks() {

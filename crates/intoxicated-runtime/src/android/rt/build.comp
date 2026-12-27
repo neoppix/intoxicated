@@ -139,18 +139,15 @@ layout(std430, set = BUFSET, binding = 6) buffer Globals {
     float neon_gain;
     // Frames the camera could not be measured in and the last one was kept.
     uint stale_fits;
+    // Neon triangles that look smaller than this from the camera (their area
+    // over the squared distance) are left out (`trace.rs` `emitter_floor`).
+    float emitter_floor;
 };
 // This frame's listed triangles that give off light (Neon parts), by index,
 // for the trace's light sampling (ssr.comp `emitter_light`).
 layout(std430, set = BUFSET, binding = 17) buffer Emitters { uint emitters[]; };
 const uint MAX_EMITTERS = 16384u;
 
-void add_emitter(uint i) {
-    uint k = atomicAdd(emitters_n, 1u);
-    if (k < MAX_EMITTERS) {
-        emitters[k] = i;
-    }
-}
 // Triangles to trace, six vec4 each: three vertices (world xyz, the colour
 // packed in w), the texture coordinates of A and B, then those of C, the
 // texture code (see `capture::MODE_*`) and the light it gives off (packed,
@@ -213,6 +210,19 @@ const uint MISSES = 8u;
 const uint PROBES = 16u;
 const uint VERTEX_VEC4 = 6u;
 const uint TRI_VEC4 = 6u;
+
+void add_emitter(uint i) {
+    vec3 A = tris[TRI_VEC4 * i].xyz, B = tris[TRI_VEC4 * i + 1u].xyz, C = tris[TRI_VEC4 * i + 2u].xyz;
+    vec3 d = (A + B + C) / 3.0 - cam_pos.xyz;
+    if (0.5 * length(cross(B - A, C - A)) < emitter_floor * max(dot(d, d), 1.0)) {
+        return;
+    }
+    uint k = atomicAdd(emitters_n, 1u);
+    if (k < MAX_EMITTERS) {
+        emitters[k] = i;
+    }
+}
+
 const uint SLOT_WORDS = 32u;
 const uint S_TAG = 0u;
 const uint S_KEY = 1u;
@@ -259,8 +269,9 @@ const uint FIT_SAMPLES = 16384u;
 // Per thread: the normal matrix (6), the three right-hand sides (9), the
 // sum of clip z, the count and the camera's position (3); then the
 // fallback's (see below): its normal matrix (10), right-hand sides (12),
-// sum of clip z and count; then the weights summed, of both.
-const int RED = 46;
+// sum of clip z and count; then the weights summed, of both; then the sum
+// of clip z and the count of the vertices with a normal.
+const int RED = 48;
 shared float red[RED][FIT_THREADS];
 // The fallback needs this many vertices, the main fit FIT_MIN (unit
 // directions from the camera span all three axes even when the vertices
@@ -316,6 +327,14 @@ void main() {
         // were too few, so the frame had no reflections.
         if (any(isnan(c)) || any(isinf(c)) || !(abs(c.w) > 1e-6) || any(isnan(W)) || any(isinf(W))) {
             continue;
+        }
+        // Clip z is the near plane's distance, but the engine moves some of
+        // its terrain back by 0.002 of its 0.1: in Jailbreak's snow that
+        // was most of what is drawn, and all distances came out 2% short.
+        // Parts and characters, which have normals, are not moved.
+        if (W4.w > 1.5 && W4.w < 3.5) {
+            a[46] += c.z;
+            a[47] += 1.0;
         }
         // The fallback, from the world position alone, which every vertex
         // has (terrain too, which writes no camera vector): clip x, y and w
@@ -457,6 +476,9 @@ void main() {
     }
     if (!solved) {
         return;
+    }
+    if (red[47][0] >= FIT_MIN) {
+        near = red[46][0] / red[47][0];
     }
     float lw = length(mw);
     vec2 tan_xy = vec2(lw / length(mx), lw / length(my));
