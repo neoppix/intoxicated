@@ -3,13 +3,13 @@
 // This window has no network access and no sign-in: the client that started it
 // does the fetching. They talk in lines of JSON, one object each.
 //
-//   to the client    {"want":"private|friends|public","cursor":C,"ascending":B,"excludeFull":B}
+//   to the client    {"want":"private|friends|public","cursor":C,"asked":N,"ascending":B,"excludeFull":B}
 //                    {"want":"faces","keys":[K...]}
 //                    {"join":ID}  {"joinPrivate":ID}
 //                    {"want":"settings","id":ID}  {"want":"people","text":T}
 //                    {"change":ID, and one of "name":TEXT, "active":B, "friends":B, "newLink":true,
 //                     "add":[PERSON...], "remove":PERSON}
-//   from the client  {"list":"private|friends|public","servers":[...],"next":C,"error":TEXT}
+//   from the client  {"list":"private|friends|public","asked":N,"servers":[...],"next":C,"error":TEXT}
 //                    {"face":K,"image":BASE64}
 //                    {"settings":ID,"name","experience","price","active","friends",
 //                     "members":[{"id","name","face"}...],"link","icon":BASE64}, or with "error":TEXT;
@@ -81,6 +81,10 @@ struct List {
     QList<Server> servers;
     QString next, error;
     bool loading = true;
+    /// Shown until the answer to a refresh replaces it, so the page keeps its height.
+    bool old = false;
+    /// Which question the next answer has to belong to.
+    int asked = 0;
 };
 
 struct Person {
@@ -296,6 +300,11 @@ class ServerList : public Page {
         if (!m_lists.contains(which))
             return;
         List &list = m_lists[which];
+        if (o.value(QLatin1String("asked")).toInt(list.asked) != list.asked)
+            return;
+        if (list.old)
+            list.servers.clear();
+        list.old = false;
         list.loading = false;
         list.next = o.value(QLatin1String("next")).toString();
         list.error = o.value(QLatin1String("error")).toString();
@@ -326,7 +335,10 @@ class ServerList : public Page {
     int pages() const { return qMax(1, int((m_lists[QStringLiteral("public")].servers.size() + kPerPage - 1) / kPerPage)); }
 
     void refresh(const QString &which) {
-        m_lists[which] = List();
+        List &list = m_lists[which];
+        list.next.clear();
+        list.error.clear();
+        list.old = true;
         if (which == QLatin1String("public"))
             m_page = 0;
         want(which);
@@ -336,7 +348,7 @@ class ServerList : public Page {
     void want(const QString &which) {
         List &list = m_lists[which];
         list.loading = true;
-        QJsonObject o{{"want", which}, {"cursor", list.next}};
+        QJsonObject o{{"want", which}, {"cursor", list.next}, {"asked", ++list.asked}};
         if (which == QLatin1String("public")) {
             o.insert(QStringLiteral("ascending"), m_ascending);
             o.insert(QStringLiteral("excludeFull"), m_excludeFull);

@@ -871,6 +871,19 @@ fn prepare_folder() -> Result<PathBuf, String> {
     Ok(root)
 }
 
+/// Roblox's own typeface as files, for the server list's window. In a folder
+/// of its own: the engine is not meant to find them in its asset root.
+pub fn fonts_on_disk() -> Result<PathBuf, String> {
+    let apk = APK.get().ok_or("no APK registered")?;
+    let dir = cache_root().with_file_name("fonts");
+    for weight in ["Regular", "Medium", "Bold"] {
+        let leaf = format!("BuilderSans-{weight}.otf");
+        let entry = apk.entry(&format!("content/fonts/{leaf}")).ok_or_else(|| format!("the APK has no {leaf}"))?;
+        write_if_changed(apk, entry, &dir.join(leaf))?;
+    }
+    Ok(dir)
+}
+
 fn write_if_changed(apk: &Apk, e: &Entry, dest: &Path) -> Result<(), String> {
     if let Ok(have) = std::fs::read(dest) {
         if have.len() as u64 == e.size && crc32fast::hash(&have) == e.crc32 {

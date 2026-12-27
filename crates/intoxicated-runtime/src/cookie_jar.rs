@@ -68,6 +68,8 @@ static RESTORED: AtomicBool = AtomicBool::new(false);
 static OBSERVED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// When the next `periodic` save is due; `None` before the first tick.
 static NEXT_PERIODIC: Mutex<Option<Instant>> = Mutex::new(None);
+/// The session cookie as of the last save, for [`session`].
+static SESSION: Mutex<Option<Jar>> = Mutex::new(None);
 /// One save at a time.
 static SAVING: Mutex<()> = Mutex::new(());
 
@@ -327,6 +329,22 @@ pub fn tick() {
     }
 }
 
+/// The signed-in session as a `Cookie:` header body holding that one cookie,
+/// or `None` when nobody is signed in. At most [`PERIOD`] old: the engine's jar
+/// is read on the looper only, so this is the copy the last save made.
+pub fn session() -> Option<Jar> {
+    lock(&SESSION).as_ref().map(|jar| Jar::from_stored(jar.expose().to_string()))
+}
+
+fn session_of(records: &[Record]) -> Option<Jar> {
+    records
+        .iter()
+        .filter(|r| r.host.trim_start_matches('.') == "roblox.com")
+        .flat_map(|r| r.jar.expose().split("; "))
+        .find(|pair| pair.strip_prefix(".ROBLOSECURITY=").is_some_and(|value| !value.is_empty()))
+        .map(|pair| Jar::from_stored(pair.to_string()))
+}
+
 /// Read every known host's jar out of the engine and rewrite the store.
 ///
 /// `reason` is printed (`changed`, `periodic`, `teardown`). When every jar is
@@ -353,6 +371,7 @@ pub fn save(reason: &str) {
             Err(e) => eprintln!("[cookies] {host}: {e}"),
         }
     }
+    *lock(&SESSION) = session_of(&records);
     if records.is_empty() {
         if reason != "periodic" {
             println!(

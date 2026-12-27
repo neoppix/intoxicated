@@ -39,6 +39,7 @@ pub mod profile;
 pub mod profile_lock;
 pub mod roblox_settings;
 pub mod secrets;
+pub mod servers;
 pub mod secure_values;
 pub mod storage;
 pub mod webview;

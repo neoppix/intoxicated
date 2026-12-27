@@ -226,10 +226,11 @@ fn normalise_place(value: &str) -> String {
 ///
 /// `gameInstanceId` is measured on 2.748: the engine joins the server it
 /// names, and one that does not exist ends on the engine's "This experience
-/// has ended" screen instead of a matchmade server. That the engine joins the
-/// private server for `accessCode`, `linkCode` (roblox.com's
-/// `privateServerLinkCode`) or `reservedServerAccessCode` is INFERRED from its
-/// own link pattern, which names all three; no private server was tried.
+/// has ended" screen instead of a matchmade server. `accessCode` is measured
+/// too: it joined the private server it belongs to. That the engine does the
+/// same for `linkCode` (roblox.com's `privateServerLinkCode`) or
+/// `reservedServerAccessCode` is INFERRED from its own link pattern, which
+/// names all three.
 #[derive(Default)]
 struct Server {
     game_instance_id: Option<String>,
@@ -1029,6 +1030,15 @@ static DEV_BUS_PAYLOADS: AtomicU64 = AtomicU64::new(0);
 /// `buslast`. Called just before the looper pump starts.
 pub fn arm_live(lib: linker::Library) {
     *LIVE.lock().unwrap_or_else(|p| p.into_inner()) = Some(lib);
+}
+
+/// Follow a link in the running client: checked like one from the command
+/// line, then published on the looper thread. Blocks for at most 5 s.
+pub fn follow(link: &str) -> Result<(), String> {
+    match dev_request("deeplink", link) {
+        reply if reply.starts_with("ok") => Ok(()),
+        reply => Err(reply.trim_start_matches("err ").to_string()),
+    }
 }
 
 /// devctl's `bussub <id>`, `deeplink <url>` and `buslast <id>`, answered on
