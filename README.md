@@ -709,6 +709,9 @@ others, sorted by players, with or without the full ones. **Join** takes the
 running client there. The pencil beside a private server of your own opens its
 settings: the name, who may join, the members and the link.
 
+Viewing and joining are tested. Saving changes to a private server is new and
+has not been tried on a live one yet, so check the result on roblox.com.
+
 The list is a window of [Intoxicated Settings](#intoxicated-settings), which
 has to be installed; without it the page opens in your browser. The client
 fetches the servers itself with the session you are signed in with. That
