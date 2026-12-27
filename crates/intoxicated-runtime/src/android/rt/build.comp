@@ -667,10 +667,14 @@ void main() {
         return;
     }
     // Two hashes of the nine coordinates, to a sixteenth of a stud: a part
-    // that sways by a hair (a breath of an animation) stays one entry.
+    // that sways by a hair (a breath of an animation) stays one entry. To
+    // half the shortest side where that is finer, or a fine mesh's (leaves)
+    // neighbours would share one and all but one of them be lost.
+    float side = min(distance(W[0].xyz, W[1].xyz), min(distance(W[1].xyz, W[2].xyz), distance(W[2].xyz, W[0].xyz)));
+    float per_stud = exp2(clamp(1.0 - floor(log2(max(side, 1e-6))), 4.0, 12.0));
     uint h1 = 0x9747b28cu, h2 = 0x85ebca6bu;
     for (uint k = 0u; k < 3u; ++k) {
-        uvec3 b = uvec3(ivec3(round(W[k].xyz * 16.0)));
+        uvec3 b = uvec3(ivec3(round(W[k].xyz * per_stud)));
         h1 = mix_bits(mix_bits(mix_bits(h1, b.x), b.y), b.z);
         h2 = mix_bits(mix_bits(mix_bits(h2, b.z), b.x), b.y);
     }

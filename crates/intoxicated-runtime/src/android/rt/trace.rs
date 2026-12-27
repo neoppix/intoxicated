@@ -54,6 +54,11 @@ const ST_MEMORY_ALLOCATE_INFO: i32 = 5;
 const ST_IMAGE_MEMORY_BARRIER: i32 = 45;
 const FORMAT_RGBA8: u32 = 37;
 const USAGE_SAMPLED: u32 = 0x4;
+/// `VK_IMAGE_USAGE_STORAGE_BIT` (`USAGE_STORAGE` is the buffers').
+const USAGE_STORAGE_IMAGE: u32 = 0x8;
+const VIEW_2D_ARRAY: u32 = 5;
+const LAYOUT_GENERAL: i32 = 1;
+const DESCRIPTOR_STORAGE_IMAGE: u32 = 3;
 const DESCRIPTOR_COMBINED_IMAGE_SAMPLER: u32 = 1;
 const DESCRIPTOR_UNIFORM_BUFFER: u32 = 6;
 const USAGE_UNIFORM: u32 = 0x10;
@@ -103,6 +108,8 @@ const SPIRV_RESOLVE: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_resolve
 const SPIRV_LIGHTS: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_lights.spv.rs"));
 /// `ssr/ssr.comp` with `RT` and `RBLUR`.
 const SPIRV_BLUR: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_blur.spv.rs"));
+/// `store.comp`.
+const SPIRV_STORE: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_store.spv.rs"));
 
 const PREP: usize = 0;
 const SORT_LOCAL: usize = 1;
@@ -122,7 +129,8 @@ const TEMPORAL: usize = 14;
 const RESOLVE: usize = 15;
 const LIGHTS: usize = 16;
 const BLUR: usize = 17;
-const PIPELINES: usize = 18;
+const STORE: usize = 18;
+const PIPELINES: usize = 19;
 /// The bindings of our set: 0 the capture, 2 the sorted keys, 3 the nodes,
 /// 4 the parents, 5 the flags, 6 the globals, 7 the traced blocks, 8 the
 /// triangles to trace, 9 the cache, 10 this frame's draws, 11 its textures
@@ -165,6 +173,102 @@ const DRAWS_BYTES: u64 = 16 * (MAX_DRAWS + capture::MAX_MATERIALS) as u64;
 const TEX_MAP: usize = 1024;
 /// Textures in the trace's set 2.
 const TEXTURES: u32 = capture::MAX_TEXTURES as u32;
+/// Layers of the tracer's own store of textures, its levels, and the place in
+/// the table its first layer has (`KEPT_PLACE` in ssr.comp).
+const KEPT: usize = 256;
+const KEPT_LEVELS: usize = 8;
+const KEPT_PLACE: u32 = 65536;
+/// New textures copied into it a frame at most, and the frames after which
+/// one in use is copied again (the engine may have loaded a finer one into
+/// the same image), one a frame.
+const COPIES: usize = 8;
+const COPY_AGAIN: u64 = 60;
+
+/// The side of the store's layers: 512 texels (about 340 MiB in all) with 8
+/// GB of video memory or more, else 256 (about 85 MiB).
+fn kept_side(heap: Option<u64>) -> u32 {
+    if heap.is_some_and(|h| h >= 7 << 30) { 512 } else { 256 }
+}
+
+/// Which texture each layer of the store holds. The engine binds a texture
+/// only while it draws something with it; what the cache has of the rest of
+/// the room is shown with these copies, which also outlive the engine's own.
+#[derive(Default)]
+struct Kept {
+    /// (serial, the frame it was last bound, the frame it was last copied).
+    layers: Vec<(u32, u64, u64)>,
+    frame: u64,
+}
+
+impl Kept {
+    /// This frame's textures by place: which of them to copy, as (place,
+    /// layer).
+    fn frame(&mut self, now: &[u32]) -> Vec<(u32, u32)> {
+        self.frame += 1;
+        let frame = self.frame;
+        for l in self.layers.iter_mut().filter(|l| now.contains(&l.0)) {
+            l.1 = frame;
+        }
+        let mut copies = Vec::new();
+        for (place, &serial) in now.iter().enumerate() {
+            if copies.len() == COPIES {
+                break;
+            }
+            if self.layers.iter().any(|l| l.0 == serial) {
+                continue;
+            }
+            let new = (serial, frame, frame);
+            let layer = if self.layers.len() < KEPT {
+                self.layers.push(new);
+                self.layers.len() - 1
+            } else {
+                // The one unused for longest gives way; none in use does.
+                let oldest = (0..KEPT).min_by_key(|&i| self.layers[i].1).expect("it has layers");
+                if self.layers[oldest].1 == frame {
+                    break;
+                }
+                self.layers[oldest] = new;
+                oldest
+            };
+            copies.push((place as u32, layer as u32));
+        }
+        if copies.is_empty() {
+            let due = (0..self.layers.len()).filter(|&i| self.layers[i].1 == frame && frame - self.layers[i].2 >= COPY_AGAIN);
+            if let Some(i) = due.min_by_key(|&i| self.layers[i].2) {
+                self.layers[i].2 = frame;
+                let place = now.iter().position(|&s| s == self.layers[i].0).expect("bound this frame");
+                copies.push((place as u32, i as u32));
+            }
+        }
+        copies
+    }
+
+    /// The table from a texture's serial to its place plus one: this frame's
+    /// own where it is bound, else its layer of the store.
+    fn table(&self, now: &[u32]) -> Vec<[u32; 2]> {
+        let mut map = vec![[0u32; 2]; TEX_MAP];
+        let bound = now.iter().enumerate().map(|(place, &s)| (s, place as u32 + 1));
+        let kept = self.layers.iter().enumerate().filter(|(_, l)| !now.contains(&l.0)).map(|(i, l)| (l.0, KEPT_PLACE + i as u32 + 1));
+        for (serial, place) in bound.chain(kept) {
+            if let Some(e) = (0..4).map(|i| (serial as usize + i) % TEX_MAP).find(|&e| map[e][0] == 0) {
+                map[e] = [serial, place];
+            }
+        }
+        map
+    }
+}
+
+/// The store's image: its memory, the view of all of it, one of each level,
+/// and its side.
+#[derive(Default)]
+struct KeptImage {
+    image: u64,
+    memory: u64,
+    view: u64,
+    levels: [u64; KEPT_LEVELS],
+    side: u32,
+}
+
 /// Bytes of the globals (`build.comp`'s `Globals`) and of what `rt stats`
 /// reads back of them.
 const GLOBALS_BYTES: u64 = 512;
@@ -731,6 +835,8 @@ pub(crate) struct Stats {
     pub grid: bool,
     /// The engine's cube map of the sky was bound.
     pub sky: bool,
+    /// The textures the tracer keeps copies of.
+    pub kept: usize,
     /// The material blocks the frame's textures are scaled by.
     pub materials: usize,
 }
@@ -807,6 +913,8 @@ struct Gpu {
     /// The 1 by 1 images (image, memory, view), 2D, 3D and a cube.
     dummies: [(u64, u64, u64); 3],
     dummy_ready: bool,
+    kept: Kept,
+    kept_image: KeptImage,
     /// The blocks were cleared once (they carry the last frame's results).
     blocks_cleared: bool,
     last_extent: [u32; 2],
@@ -878,7 +986,11 @@ impl Gpu {
         if self.sampler != 0 {
             (f.destroy_sampler)(d, self.sampler, none);
         }
-        for (image, memory, view) in self.dummies {
+        for v in self.kept_image.levels.into_iter().filter(|&v| v != 0) {
+            (f.destroy_image_view)(d, v, none);
+        }
+        let kept = (self.kept_image.image, self.kept_image.memory, self.kept_image.view);
+        for (image, memory, view) in self.dummies.into_iter().chain([kept]) {
             if view != 0 {
                 (f.destroy_image_view)(d, view, none);
             }
@@ -1039,6 +1151,8 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         sampler: 0,
         dummies: [(0, 0, 0); 3],
         dummy_ready: false,
+        kept: Kept::default(),
+        kept_image: KeptImage::default(),
         blocks_cleared: false,
         last_extent: [0; 2],
         coarser: 0,
@@ -1105,6 +1219,20 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
             stages: SHADER_STAGE_COMPUTE,
             immutable_samplers: none.cast(),
         },
+        DescriptorSetLayoutBinding {
+            binding: 4,
+            kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+            count: 1,
+            stages: SHADER_STAGE_COMPUTE,
+            immutable_samplers: none.cast(),
+        },
+        DescriptorSetLayoutBinding {
+            binding: 5,
+            kind: DESCRIPTOR_STORAGE_IMAGE,
+            count: KEPT_LEVELS as u32,
+            stages: SHADER_STAGE_COMPUTE,
+            immutable_samplers: none.cast(),
+        },
     ];
     let layout = DescriptorSetLayoutCreateInfo {
         s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -1115,7 +1243,8 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     };
     check((f.create_set_layout)(d, &layout, none, &mut g.tex_layout), "vkCreateDescriptorSetLayout")?;
     let sizes = [
-        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: (TEXTURES + 3) * RING as u32 },
+        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: (TEXTURES + 4) * RING as u32 },
+        DescriptorPoolSize { kind: DESCRIPTOR_STORAGE_IMAGE, count: (KEPT_LEVELS * RING) as u32 },
         DescriptorPoolSize { kind: DESCRIPTOR_UNIFORM_BUFFER, count: RING as u32 },
     ];
     let pool = DescriptorPoolCreateInfo {
@@ -1123,7 +1252,7 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
         p_next: none,
         flags: 0,
         max_sets: RING as u32,
-        count: 2,
+        count: sizes.len() as u32,
         sizes: sizes.as_ptr(),
     };
     check((f.create_descriptor_pool)(d, &pool, none, &mut g.tex_pool), "vkCreateDescriptorPool")?;
@@ -1157,7 +1286,88 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     check((f.create_sampler)(d, &sampler, none, &mut g.sampler), "vkCreateSampler")?;
     make_dummy(g, types, 1, 0)?;
     make_dummy(g, types, 2, 1)?;
-    make_dummy(g, types, 3, 2)
+    make_dummy(g, types, 3, 2)?;
+    make_kept(g, types)
+}
+
+/// The store of textures' image (see `Kept`), in the general layout for
+/// good, and its places in every slot's set 2.
+fn make_kept(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
+    let d = g.device as Dev;
+    let none: *const c_void = std::ptr::null();
+    let f = &g.fns;
+    let out = &mut g.kept_image;
+    out.side = kept_side(capture::device_local_heap());
+    // The words of `make_dummy`.
+    let mut image = [0u32; 22];
+    image[0] = ST_IMAGE_CREATE_INFO;
+    image[5] = 1;
+    image[6] = FORMAT_RGBA8;
+    image[7] = out.side;
+    image[8] = out.side;
+    image[9] = 1;
+    image[10] = KEPT_LEVELS as u32;
+    image[11] = KEPT as u32;
+    image[12] = 1;
+    image[14] = USAGE_SAMPLED | USAGE_STORAGE_IMAGE;
+    check((f.create_image)(d, &image, none, &mut out.image), "vkCreateImage")?;
+    let mut req = super::super::frame_capture::MemoryRequirements::default();
+    (f.image_requirements)(d, out.image, &mut req);
+    let index = (0..types.len())
+        .find(|&i| req.memory_type_bits & (1 << i) != 0 && types[i] & 1 != 0)
+        .ok_or("no device-local memory type fits the textures' store")?;
+    let alloc = super::super::frame_capture::MemoryAllocateInfo {
+        s_type: ST_MEMORY_ALLOCATE_INFO,
+        p_next: none,
+        allocation_size: req.size,
+        memory_type_index: index as u32,
+    };
+    check((g.buffers.allocate_memory)(d, &alloc, none, &mut out.memory), "vkAllocateMemory")?;
+    check((f.bind_image_memory)(d, out.image, out.memory, 0), "vkBindImageMemory")?;
+    let image = out.image;
+    let view = |first: u32, count: u32, to: &mut u64| {
+        let info = ImageViewCreateInfo {
+            s_type: ST_IMAGE_VIEW_CREATE_INFO,
+            p_next: none,
+            flags: 0,
+            image,
+            view_type: VIEW_2D_ARRAY,
+            format: FORMAT_RGBA8,
+            components: [0; 4],
+            range: super::super::frame_capture::ImageSubresourceRange {
+                aspect_mask: 1,
+                base_mip_level: first,
+                level_count: count,
+                base_array_layer: 0,
+                layer_count: KEPT as u32,
+            },
+        };
+        check((f.create_image_view)(d, &info, none, to), "vkCreateImageView")
+    };
+    view(0, KEPT_LEVELS as u32, &mut out.view)?;
+    for (i, v) in out.levels.iter_mut().enumerate() {
+        view(i as u32, 1, v)?;
+    }
+    let all = DescriptorImageInfo { sampler: g.sampler, view: out.view, layout: LAYOUT_GENERAL };
+    let levels = out.levels.map(|view| DescriptorImageInfo { sampler: 0, view, layout: LAYOUT_GENERAL });
+    for set in g.tex_sets {
+        let write = WriteDescriptorSet {
+            s_type: ST_WRITE_DESCRIPTOR_SET,
+            p_next: none,
+            set,
+            binding: 4,
+            element: 0,
+            count: 1,
+            kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+            image: &all,
+            buffer: std::ptr::null(),
+            texel_views: std::ptr::null(),
+        };
+        (f.update_descriptor_sets)(d, 1, &write, 0, none);
+        let write = WriteDescriptorSet { binding: 5, count: KEPT_LEVELS as u32, kind: DESCRIPTOR_STORAGE_IMAGE, image: levels.as_ptr(), ..write };
+        (f.update_descriptor_sets)(d, 1, &write, 0, none);
+    }
+    Ok(())
 }
 
 /// A 1 by 1 image that fills a place nothing takes: `kind` 1 for 2D, 2 for
@@ -1329,6 +1539,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         SPIRV_RESOLVE,
         SPIRV_LIGHTS,
         SPIRV_BLUR,
+        SPIRV_STORE,
     ];
     for (i, code) in codes.into_iter().enumerate() {
         g.shaders[i] = shader(f, d, code)?;
@@ -1345,7 +1556,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
                 name: c"main".as_ptr(),
                 specialization: none,
             },
-            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR) { g.trace_layout } else { g.build_layout },
+            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE) { g.trace_layout } else { g.build_layout },
             base_pipeline: 0,
             base_pipeline_index: -1,
         };
@@ -1639,12 +1850,10 @@ pub(crate) fn record(
     let (draws, textures) = capture::frame_textures(device);
     // (first triangle, texture code, emission, blends).
     let draws: Vec<[u32; 4]> = draws.iter().take(MAX_DRAWS).map(|d| [d[0], d[1], d[3], d[2]]).collect();
-    let mut map = vec![[0u32; 2]; TEX_MAP];
-    for (place, &(serial, _, _)) in textures.iter().enumerate() {
-        if let Some(e) = (0..4).map(|i| (serial as usize + i) % TEX_MAP).find(|&e| map[e][0] == 0) {
-            map[e] = [serial, place as u32 + 1];
-        }
-    }
+    let serials: Vec<u32> = textures.iter().map(|t| t.0).collect();
+    let copies = g.kept.frame(&serials);
+    let map = g.kept.table(&serials);
+    st.stats.kept = g.kept.layers.len();
     let mut infos: Vec<DescriptorImageInfo> = textures
         .iter()
         .map(|&(_, view, layout)| DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 })
@@ -1751,6 +1960,15 @@ pub(crate) fn record(
             },
         });
         (g.buffers.pipeline_barrier)(cmd, STAGE_TRANSFER, STAGE_COMPUTE, 0, 0, std::ptr::null(), 0, std::ptr::null(), b.len() as u32, b.as_ptr().cast());
+        let whole = super::super::frame_capture::ImageSubresourceRange { level_count: !0, ..b[0].subresource_range };
+        let kept = super::super::frame_capture::ImageMemoryBarrier {
+            dst_access_mask: ACCESS_SHADER_READ | ACCESS_SHADER_WRITE,
+            new_layout: LAYOUT_GENERAL,
+            image: g.kept_image.image,
+            subresource_range: whole,
+            ..b[0]
+        };
+        (g.buffers.pipeline_barrier)(cmd, STAGE_TRANSFER, STAGE_COMPUTE, 0, 0, std::ptr::null(), 0, std::ptr::null(), 1, (&raw const kept).cast());
     }
     g.barrier(cmd, STAGE_TRANSFER | STAGE_COMPUTE, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE);
     let mut bp = BuildParams {
@@ -1779,6 +1997,21 @@ pub(crate) fn record(
         g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
     };
     let all_sets = [ssr_set, g.set, g.tex_sets[slot]];
+    if !copies.is_empty() {
+        // The textures not kept yet, each level of its own; they write
+        // apart from each other and read only the engine's.
+        (f.cmd_bind_descriptor_sets)(cmd, BIND_POINT_COMPUTE, g.trace_layout, 0, 3, all_sets.as_ptr(), 0, std::ptr::null());
+        (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[STORE]);
+        for &(place, layer) in &copies {
+            for level in 0..KEPT_LEVELS as u32 {
+                let push = [place, layer, level, g.kept_image.side];
+                (f.cmd_push_constants)(cmd, g.trace_layout, SHADER_STAGE_COMPUTE, 0, 16, push.as_ptr().cast());
+                let groups = (g.kept_image.side >> level).div_ceil(8);
+                (f.cmd_dispatch)(cmd, groups, groups, 1);
+            }
+        }
+        g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
+    }
     (f.cmd_bind_descriptor_sets)(cmd, BIND_POINT_COMPUTE, g.build_layout, 0, 1, &g.set, 0, std::ptr::null());
     dispatch(FIT, &bp, 1, g.build_layout);
     dispatch(INSERT, &bp, current.div_ceil(256), g.build_layout);
@@ -2094,12 +2327,13 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         SHADES[shade().load(Relaxed)],
         if s.light { "bound" } else { "none" },
         if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
+        s.kept,
         s.materials,
         if s.sky { "bound" } else { "none" },
         bounces().load(Relaxed),
@@ -2154,6 +2388,33 @@ pub(crate) fn device_destroying(device: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_texture_no_longer_bound_is_taken_from_the_store() {
+        let place = |map: &[[u32; 2]], serial: u32| (0..4).map(|i| map[(serial as usize + i) % TEX_MAP]).find(|e| e[0] == serial).map(|e| e[1] - 1);
+        let mut k = Kept::default();
+        // Ten new ones: eight copied at once, the rest the frame after.
+        let room: Vec<u32> = (1..=10).collect();
+        assert_eq!(k.frame(&room), (0..8).map(|i| (i, i)).collect::<Vec<_>>());
+        assert_eq!(k.frame(&room), [(8, 8), (9, 9)]);
+        assert!(k.frame(&room).is_empty());
+        // Facing a wall: one bound, of its own, the others kept.
+        assert_eq!(k.frame(&[50]), [(0, 10)]);
+        let map = k.table(&[50]);
+        assert_eq!((place(&map, 50), place(&map, 3), place(&map, 11)), (Some(0), Some(KEPT_PLACE + 2), None));
+        // One in use is copied again after a while.
+        let again: Vec<_> = (0..COPY_AGAIN + 1).flat_map(|_| k.frame(&[50])).collect();
+        assert_eq!(again, [(0, 10)]);
+        // Full: the one unused for longest gives way, none in use does.
+        let many: Vec<u32> = (1000..1000 + KEPT as u32).collect();
+        for _ in 0..KEPT / COPIES + 1 {
+            k.frame(&many);
+        }
+        assert!(many.iter().all(|s| k.layers.iter().any(|l| l.0 == *s)));
+        assert!(k.frame(&[many.clone(), vec![5000]].concat()).is_empty());
+        assert_eq!(k.layers.len(), KEPT);
+        assert_eq!((kept_side(Some(12 << 30)), kept_side(Some(4 << 30)), kept_side(None)), (512, 256, 256));
+    }
 
     #[test]
     fn the_neon_list_settles_at_what_a_tile_looks_at() {

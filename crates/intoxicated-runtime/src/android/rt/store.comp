@@ -1,0 +1,45 @@
+// One texture of this frame into its layer of the tracer's own store, one
+// level a dispatch (`trace.rs` `Kept`): what is off the screen is traced from
+// the cache, and the engine binds its textures only while it draws them.
+// Set 2 is the trace's.
+//
+//     glslc -O --target-env=vulkan1.0 -mfmt=num store.comp -o -
+//         -> store.spv.rs
+
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 2, binding = 0) uniform sampler2D textures[256];
+layout(set = 2, binding = 5, rgba8) writeonly uniform image2DArray levels[8];
+
+layout(push_constant) uniform Push {
+    uint place;
+    uint layer;
+    uint level;
+    // The side of the store's first level.
+    uint size;
+} pc;
+
+void main() {
+    int side = int(pc.size >> pc.level);
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= side || p.y >= side) {
+        return;
+    }
+    vec2 from = vec2(textureSize(textures[pc.place], 0));
+    float lod = max(log2(max(from.x, from.y) / float(side)), 0.0);
+    vec4 c = textureLod(textures[pc.place], (vec2(p) + 0.5) / float(side), lod);
+    ivec3 at = ivec3(p, int(pc.layer));
+    // By constant places: an index of its own would need a device feature.
+    switch (pc.level) {
+        case 0u: imageStore(levels[0], at, c); break;
+        case 1u: imageStore(levels[1], at, c); break;
+        case 2u: imageStore(levels[2], at, c); break;
+        case 3u: imageStore(levels[3], at, c); break;
+        case 4u: imageStore(levels[4], at, c); break;
+        case 5u: imageStore(levels[5], at, c); break;
+        case 6u: imageStore(levels[6], at, c); break;
+        default: imageStore(levels[7], at, c); break;
+    }
+}

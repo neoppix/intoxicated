@@ -679,6 +679,11 @@ layout(std430, set = 1, binding = 8) readonly buffer Tris { vec4 tris[]; };
 // This frame's base colour textures, and from a texture's serial to its
 // place among them: 1024 entries (serial, place + 1), by serial.
 layout(set = 2, binding = 0) uniform sampler2D textures[256];
+// Our own small copies of the textures seen so far (`rt/store.comp`), for
+// what the engine does not draw this frame. The table's places from
+// KEPT_PLACE on are layers of it.
+layout(set = 2, binding = 4) uniform sampler2DArray kept_textures;
+const int KEPT_PLACE = 65536;
 // The engine's per-frame uniform block, as its lit shaders read it (std140;
 // see FINDINGS): in vec4s, 15 the sun's colour, 16 the direction its light
 // travels, 17 the colour of the light from the other side, 20 (y) the
@@ -897,7 +902,14 @@ vec3 hit_colour(uint tri, vec2 uv, float t) {
                 st = vec2(st.x * 4.0, (fract(st.y) + float((code >> 27) & 3u)) * 0.25);
                 lod = min(lod, 5.0);
             }
-            vec4 tex = textureLod(textures[nonuniformEXT(place)], st, lod);
+            vec4 tex;
+            if (place >= KEPT_PLACE) {
+                // The engine's are mostly 1024 texels a side.
+                float smaller = 10.0 - log2(float(textureSize(kept_textures, 0).x));
+                tex = textureLod(kept_textures, vec3(st, float(place - KEPT_PLACE)), max(lod - smaller, 0.0));
+            } else {
+                tex = textureLod(textures[nonuniformEXT(place)], st, lod);
+            }
             if (mode == 1u && (code & (3u << 27)) != 0u) {
                 // A surface's own picture that is see-through in places:
                 // there the part's colour shows (the corners' fourth bytes,

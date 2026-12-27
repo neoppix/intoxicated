@@ -552,8 +552,11 @@ What to know before turning it on:
   times the material's scale (copied from the engine's material block, `rt
   stats` `materials`), or, for studs, at their row of the engine's
   studs picture; a SurfaceAppearance's picture is taken with its own tint,
-  and the part's colour where it is see-through (INFERRED: tested on dumped
-  shaders, not yet seen in a running game); else the part's flat colour, as the materials laid over a
+  and the part's colour where it is see-through ; what the engine does not
+  draw this frame (the room behind the camera) shows small copies the trace
+  keeps of the last 256 textures (512 texels a side, about 340 MiB, with 8 GB
+  of video memory or more, else 256 and about 85 MiB; `rt stats`
+  `textures_kept`; INFERRED: not yet seen in a running game); else the part's flat colour, as the materials laid over a
   part from three sides still are;
   lit as the engine lights it, with its sun (a ray to the sun for the
   shadow), its ambient and its exposure, read from the engine's per-frame

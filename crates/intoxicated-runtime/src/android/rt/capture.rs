@@ -200,7 +200,7 @@ pub(crate) fn triangles_for(budget: u64) -> u64 {
 }
 
 /// The size of the GPU's largest device-local heap.
-fn device_local_heap() -> Option<u64> {
+pub(super) fn device_local_heap() -> Option<u64> {
     let (_, physical) = frame_capture::current_device()?;
     let mp = super::super::vk_layer::host_instance_proc(c"vkGetPhysicalDeviceMemoryProperties");
     if mp.is_null() {
