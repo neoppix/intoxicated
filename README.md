@@ -707,16 +707,25 @@ pictures bound. In a furnished room at 1280x720 it made no difference to the
 time that stood out from the noise (reflection rays 15.9 ms with it, 17.3
 without, on a GPU not at full clocks). Not covered: surfaces without such a
 picture (smooth plastic), which reflect as before, and those the engine
-textures from three sides. At very strong reflections the scatter shows grain.
+textures from three sides.
+
+Reflections follow the bumps of what they lie on, from the picture the engine
+has of them: studs, planks and plaster bend them (`INTOXICATED_RT_BUMPS=0`,
+devctl `rt bumps on|off` or the menu; `bump_maps` in `rt stats`). Bumps too
+small to see from where the camera is become a blur. Rough and bumpy surfaces
+are averaged over more frames: with the camera still they change no more from
+picture to picture than without (0.1 to 0.7 of 255); INFERRED for a moving
+camera, where fewer frames are kept.
 
 The sun's shadows are traced too, in place of the engine's shadow map: one ray
 a block towards a point of the sun, kept over 12 frames, so a shadow is sharp
 where it touches what casts it and softer farther away. On by default with ray
 tracing (`INTOXICATED_RT_SHADOWS=0`, devctl `rt shadows on|off` or the menu
-turn it off; `rt shadow-soft 0..8` sets the softness). It needs the engine's
+turn it off; `rt shadow-soft 0..8` sets the softness, 0 for sharp edges at
+full resolution). It needs the engine's
 own shadow map to be bound: where a place has none, as in the Timebomb Duels
 lobby, nothing changes (`sun_map=none` in `rt stats`). Seen on the Baseplate
-only; its cost in a full place is not measured yet.
+and in a furnished room; the cost in a full place is not measured yet.
 
 Diffuse indirect light, more experimental still and off unless
 `INTOXICATED_RT_GI=1` at start (devctl `rt gi on|off` then), a hybrid of
