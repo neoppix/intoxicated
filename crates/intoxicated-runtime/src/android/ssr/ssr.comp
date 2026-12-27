@@ -226,6 +226,14 @@ float wetness(vec3 N) {
     return smoothstep(pc.up_threshold - UP_SOFTNESS, pc.up_threshold + UP_SOFTNESS, up);
 }
 
+#ifdef RT
+// Whether a flat triangle may stand for a round surface that is wet: the
+// round normal is found with a ray, only asked for where it could be.
+bool may_be_wet(vec3 N) {
+    return (pc.flags & 1u) == 0u || dot(N, g_up) > pc.up_threshold - UP_SOFTNESS - 0.4;
+}
+#endif
+
 #ifdef COMPOSE
 
 // The engine's colour format, bit for bit, as a 32-bit word; a pixel read
@@ -907,8 +915,14 @@ bool g_own_found = true;
 // where known; 0 where it found none or its move is not known).
 vec4 g_own_motion = vec4(0.0);
 
+// From the point on the flat triangle to where the round surface it stands
+// for would be (world space, studs), set by `rt_normal`: a ray that leaves
+// from there does not run into the mesh's own next triangles.
+vec3 g_lift = vec3(0.0);
+
 vec3 rt_normal(vec3 P, vec3 N) {
     g_own_mode = 0u;
+    g_lift = vec3(0.0);
     g_own_found = true;
     g_own_motion = vec4(0.0);
     float dist = length(P) * g_near;
@@ -958,8 +972,35 @@ vec3 rt_normal(vec3 P, vec3 N) {
         return N;
     }
     n = normalize(vec3(dot(n, right.xyz), dot(n, up.xyz), dot(n, forward.xyz)));
-    n = dot(n, P) > 0.0 ? -n : n;
-    return dot(n, N) > 0.5 ? n : N;
+    vec3 flat_ = normalize(world_dir(N));
+    // Turned away from the camera by more than its flat triangle, as at a
+    // round thing's edge: still its normal, turned to where the camera
+    // just sees it, so the edge does not change to the flat normal.
+    n = dot(n, N) < 0.0 ? -n : n;
+    if (dot(n, N) <= 0.5) {
+        return N;
+    }
+    vec3 V = normalize(P);
+    float behind = dot(n, V) + 0.01;
+    if (behind > 0.0) {
+        n = normalize(n - V * behind);
+    }
+    // The point moved onto each corner's tangent plane, by its share.
+    vec3 X = cam_pos.xyz + D * t;
+    vec3 bary = vec3(1.0 - uv.x - uv.y, uv.x, uv.y);
+    for (int k = 0; k < 3; ++k) {
+        vec3 nk = unpackSnorm4x8(packed[k]).xyz;
+        if (dot(nk, nk) < 1e-6) {
+            continue;
+        }
+        nk = normalize(nk);
+        nk = dot(nk, flat_) < 0.0 ? -nk : nk;
+        g_lift -= nk * (bary[k] * min(dot(X - tris[TRI_VEC4 * tri + uint(k)].xyz, nk), 0.0));
+    }
+    if (any(isnan(g_lift)) || dot(g_lift, g_lift) > 4.0) {
+        g_lift = vec3(0.0);
+    }
+    return n;
 }
 
 // The hit triangle's normal in the world at the hit, facing the ray's
@@ -1296,7 +1337,8 @@ void learn_colour(uint slot, vec3 screen, vec3 n, vec3 Hw) {
 // The last reflection ray's hit distance (studs; far for none).
 float g_hit_t = 60000.0;
 
-vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, float wet) {
+// `flat_`: the triangle's own normal, where N is the round surface's.
+vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
     g_hit_t = 60000.0;
     vec3 V = normalize(P);
     float cos_v = clamp(dot(-V, N), 0.0, 1.0);
@@ -1310,11 +1352,13 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, float wet) {
         w = 1.0;
     }
     vec3 R = reflect(V, N);
+    // Never into the triangle it leaves.
+    R = normalize(R + flat_ * max(0.01 - dot(R, flat_), 0.0));
     bool opaque = (pc.flags & 4u) != 0u;
     // Off the surface a little, so the ray does not find the triangle the
     // pixel lies on; the depth it came from is only so precise. In world
     // space, studs.
-    vec3 O = to_world(P + N * (0.002 * P.z));
+    vec3 O = to_world(P + flat_ * (0.002 * P.z)) + g_lift;
     vec3 Rw = normalize(world_dir(R));
     float scale = g_near;
     float t_max = pc.max_distance > 0.0 ? min(pc.max_distance * length(P) * scale, REFLECT_REACH) : REFLECT_REACH;
@@ -2688,14 +2732,18 @@ void main() {
         if (view_ == 3u && N != vec3(0.0)) {
             wet = 1.0;
         }
-        if (N != vec3(0.0) && (wet > 0.0 || debug_)) {
+        if (N != vec3(0.0) && (wet > 0.0 || debug_ || may_be_wet(N))) {
             vec3 n = surface_normal(p, P, N);
             curved = g_source > 1.5 && dot(n, N) < 0.9995;
+            // By the round surface, so its triangles do not show.
+            if (view_ != 3u) {
+                wet = wetness(n);
+            }
             if (debug_) {
                 r = debug_view(n);
             } else if (wet > 0.0 && (g_own_mode != 3u || view_ == 3u)) {
                 // (Not on terrain: grass, sand and rock are rough.)
-                r = reflection_rt(p, P, n, wet);
+                r = reflection_rt(p, P, n, N, wet);
             }
         }
     }
@@ -2727,7 +2775,11 @@ void main() {
             wet = 1.0;
         }
 #endif
+#ifdef UPSAMPLE
+        if (wet > 0.0 || (N != vec3(0.0) && may_be_wet(N))) {
+#else
         if (wet > 0.0) {
+#endif
 #ifdef UPSAMPLE
             // The rays of the blocks around that left from this pixel's
             // plane, by a tent over three pixels of distance.
@@ -2774,7 +2826,7 @@ void main() {
                     // Terrain is rough (grass, sand, rock): no reflection.
                     bool rough_ = g_own_mode == 3u && view_ != 3u;
                     imageStore(trace_img, p, view_ == 1u || view_ == 2u ? debug_view(n)
-                        : rough_ ? vec4(0.0) : reflection_rt(p, P, n, view_ == 3u ? 1.0 : wet));
+                        : rough_ ? vec4(0.0) : reflection_rt(p, P, n, N, view_ == 3u ? 1.0 : wetness(n)));
                     return;
                 }
             }
