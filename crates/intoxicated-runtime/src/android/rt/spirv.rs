@@ -1180,7 +1180,6 @@ mod tests {
     #[test]
     fn a_fragment_shader_s_base_colour_texture_is_found() {
         const FS: &[u32] = include!("test_fs.spv.rs");
-    const GRID: &[u32] = include!("test_grid.spv.rs");
         const DETAIL: &[u32] = include!("test_fs_detail.spv.rs");
         const SCALED: &[u32] = include!("test_fs_scaled.spv.rs");
         assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false }));
@@ -1220,6 +1219,9 @@ mod tests {
 
     #[test]
     fn the_light_grid_is_found_by_its_places() {
+        const GRID: &[u32] = include!("test_grid.spv.rs");
+        const FS: &[u32] = include!("test_fs.spv.rs");
+        const VS: &[u32] = include!("test_vs.spv.rs");
         assert!(reads_light_grid(GRID));
         assert!(!reads_light_grid(FS), "no 3D textures");
         assert!(!reads_light_grid(VS), "a vertex shader");
