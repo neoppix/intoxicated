@@ -839,6 +839,14 @@ void main() {
     if (seen == frame) {
         return;
     }
+    // Never still for long enough and not drawn now: whatever moves (snow, a
+    // swinging sign) leaves a new entry a frame. Its count would start over
+    // anyway, and kept they filled the table, which then forgot what it had
+    // not seen for longest: the houses behind the camera.
+    if (slots[base + S_PROMOTED] == 0u && frame - seen > 1u) {
+        slots[base + S_TAG] = 0u;
+        return;
+    }
     vec3 W[3];
     for (uint k = 0u; k < 3u; ++k) {
         W[k] = uintBitsToFloat(uvec3(slots[base + S_POS + 3u * k], slots[base + S_POS + 3u * k + 1u], slots[base + S_POS + 3u * k + 2u]));

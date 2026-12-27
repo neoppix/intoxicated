@@ -555,6 +555,8 @@ void main() {
     vec3 lo = c;
     vec3 hi = c;
     vec3 sides = vec3(0.0);
+    // The same without the pixel.
+    vec3 near_lo = vec3(1.0), near_hi = vec3(0.0);
     for (int k = 0; k < 8; ++k) {
         vec3 s = scene_px(p + around[k]).rgb;
         if (aware) {
@@ -568,6 +570,8 @@ void main() {
         }
         lo = min(lo, s);
         hi = max(hi, s);
+        near_lo = min(near_lo, s);
+        near_hi = max(near_hi, s);
         if (k < 4) {
             sides += s;
         }
@@ -580,6 +584,10 @@ void main() {
     vec3 amount = sqrt(room) * pc.sharpen;
     vec3 detail = c - 0.25 * sides;
     vec3 delta = clamp(2.0 * amount * detail, -pc.sharpen_limit, pc.sharpen_limit);
+    // A pixel well beyond every one around it is a speck and no detail:
+    // sharpened, the edges of leaves sparkled.
+    vec3 beyond = max(c - near_hi, near_lo - c);
+    delta *= 1.0 - smoothstep(0.02, 0.1, max(beyond.r, max(beyond.g, beyond.b)));
     base.rgb = clamp(c + delta, 0.0, 1.0);
     imageStore(result_img, p, uvec4(pack(base), 0u, 0u, 0u));
 }

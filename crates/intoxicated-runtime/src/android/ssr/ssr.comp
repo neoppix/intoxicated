@@ -3368,7 +3368,7 @@ void main() {
         // The depth is the near plane's distance over that along the view.
         float z_scene = d > 0.0 ? g_near / d : 1.0e9;
         const vec2 points[4] = vec2[4](vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(0.125, 0.375), vec2(-0.375, 0.125));
-        vec3 mid = normalize(to_world(view_pos(vec2(p) + 0.5, 1.0)) - O);
+        vec3 mid = normalize(world_dir(view_pos(vec2(p) + 0.5, 1.0)));
         float near_ = 1.0e9;
         bool close_ = false;
         for (uint i = 0u; i < props.y && !close_; ++i) {
@@ -3382,7 +3382,7 @@ void main() {
             vec3 sum = vec3(0.0);
             float n_hits = 0.0, z_near = 1.0e9;
             for (int k = 0; k < 4; ++k) {
-                vec3 D = normalize(to_world(view_pos(vec2(p) + 0.5 + points[k], 1.0)) - O);
+                vec3 D = normalize(world_dir(view_pos(vec2(p) + 0.5 + points[k], 1.0)));
                 float per_t = dot(D, forward.xyz);
                 uint tri;
                 vec2 uv;
