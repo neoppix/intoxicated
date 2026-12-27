@@ -13,6 +13,7 @@
 //   intoxicated-settings --self-test     check the load and save code
 //                                        against scratch directories
 
+#include "servers.h"
 #include "app.h"
 #include "core.h"
 #include "style.h"
@@ -47,6 +48,8 @@ int main(int argc, char **argv) {
             QCoreApplication app(argc, argv);
             return intox::runSelfTestClient(QString::fromLocal8Bit(argv[i + 1]));
         }
+        if (std::strcmp(argv[i], "--servers") == 0)
+            return intox::runServers(argc, argv);
         if (std::strcmp(argv[i], "--askpass") == 0)
             return intox::runAskpass(argc, argv);
     }

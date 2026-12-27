@@ -36,6 +36,8 @@ qt_add_executable(intoxicated-settings
   src/profiles_page.cpp
   src/other_pages.cpp
   src/several_clients.cpp
+  src/servers.h
+  src/servers.cpp
   src/selftest.cpp
 )
 # libutil: kinfo_getfile(3), to see which process holds a profile's lock.
