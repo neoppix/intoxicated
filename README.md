@@ -714,6 +714,13 @@ menu (devctl `rt blocks 1`, `INTOXICATED_RT_BLOCK=1` at start) traces every
 pixel, which draws studs and planks much crisper. It takes up to four times
 the reflection rays; the time it costs at full resolution is not measured yet.
 
+With High, pixels on surfaces without visible bumps, or rough ones, share one
+ray between four (devctl `rt share on|off`). `rt bench` starts the times in
+`rt stats` anew.
+
+What signs and leaderboards show is reflected too, taken from the screen: only
+while the sign itself is on it. Off the screen their bare panel is reflected.
+
 Reflections follow the bumps of what they lie on, from the picture the engine
 has of them: studs, planks and plaster bend them (`INTOXICATED_RT_BUMPS=0`,
 devctl `rt bumps on|off` or the menu; `bump_maps` in `rt stats`). Bumps too

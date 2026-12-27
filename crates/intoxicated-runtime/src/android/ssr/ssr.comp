@@ -1788,6 +1788,18 @@ vec3 bumped(uint tri, vec2 uv, float t, vec3 n, float facing) {
 // too, 0 to 1. Kept with the block for the upsample and the history.
 vec2 g_scatter = vec2(0.0);
 
+// With a ray for every pixel (flags bit 28): this pixel may do with the ray
+// of the one its 2 by 2 pixels take turns at, where the surface has no bumps
+// to show or scatters anyway; then it did (g_shared).
+bool g_may_share = false;
+bool g_shared = false;
+
+// The pixel of the 2 by 2 around `p` whose turn it is.
+ivec2 turn_of(ivec2 p) {
+    uint k = frame & 3u;
+    return (p & ~1) + ivec2(k == 1u || k == 2u ? 1 : 0, k == 1u || k == 3u ? 1 : 0);
+}
+
 float pack_scatter(bool curved) {
     ivec2 v = ivec2(round(clamp(g_scatter, 0.0, 1.0) * 7.0));
     return float((curved ? 64 : 0) + v.x * 8 + v.y);
@@ -1834,6 +1846,10 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
     }
     if (category) {
         w = 1.0;
+    }
+    if (g_may_share && (g_scatter.y < 0.15 || g_scatter.x > 0.5)) {
+        g_shared = true;
+        return vec4(0.0);
     }
     vec3 R = reflect(V, N);
     if (rough > 0.05) {
@@ -1991,6 +2007,16 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         screen = sqrt(clamp(lin * exposure_, 0.0, 1.0));
     }
     vec3 c = mix(own, screen, screen_share * on_screen);
+    if (on_screen > 0.0 && !emits(tri) && dot(hit_normal(tri, uv, Rw), Hw - cam_pos.xyz) < 0.0) {
+        // What a sign or a leaderboard shows is drawn over its bare panel
+        // after the opaque world, and is not among the traced triangles:
+        // where the finished scene differs from the opaque copy, on the side
+        // the camera sees too, the reflection takes the finished one's.
+        vec3 bare = textureLod(opaque_tex, at / vec2(textureSize(opaque_tex, 0)), 0.0).rgb;
+        vec3 shown = textureLod(color_tex, at / vec2(textureSize(color_tex, 0)), 0.0).rgb;
+        vec3 painted = abs(shown - bare);
+        c = mix(c, shown, on_screen * smoothstep(0.04, 0.12, max(painted.r, max(painted.g, painted.b))));
+    }
     float sure = 1.0;
     // A ray that ends somewhere fades out over the last 40% of it.
     if (pc.max_distance > 0.0) {
@@ -2900,6 +2926,13 @@ void main() {
     uvec2 hs = half_size();
     uvec2 hb = min(uvec2(p) / s, hs - 1u);
     float t = unpackHalf2x16(blocks[hb.y * hs.x + hb.x].w).x;
+    if (t < 0.0) {
+        // It shared another's ray: that one's distance.
+        uint k = frame & 3u;
+        uvec2 q = (hb & ~1u) + uvec2(k == 1u || k == 2u ? 1u : 0u, k == 1u || k == 3u ? 1u : 0u);
+        q = min(q, hs - 1u);
+        t = max(unpackHalf2x16(blocks[q.y * hs.x + q.x].w).x, 0.0);
+    }
     float far_ = 4096.0;
     float th = clamp(t, 0.0, far_);
     // The move of the surface under the block since the last frame (a
@@ -3532,6 +3565,11 @@ void main() {
             } else if (wet > 0.0 && ((g_own_mode != 3u && !g_own_character && g_own_found) || view_ == 3u)) {
                 // (Not on terrain: grass, sand and rock are rough; nor on
                 // characters, nor where it is not known what it is.)
+                if ((pc.flags & 268435456u) != 0u && view_ != 3u) {
+                    ivec2 q = turn_of(p);
+                    float dq = q != p && all(lessThan(uvec2(q), pc.size)) ? depth_at(q) : 0.0;
+                    g_may_share = dq > 0.0 && abs(dot(N, view_pos(vec2(q) + 0.5, dq) - P)) < 0.004 * P.z;
+                }
                 r = reflection_rt(p, P, n, N, wet);
             }
         }
@@ -3540,7 +3578,8 @@ void main() {
     block_motion[i] = uvec2(packHalf2x16(g_own_motion.xy), packHalf2x16(g_own_motion.zw));
     // The history is kept per pixel (RTEMPORAL); here the hit distance
     // for its reprojection, and whether the block is on a curved mesh.
-    blocks[i] = uvec4(packHalf2x16(r.rg), packHalf2x16(r.ba), from, packHalf2x16(vec2(min(g_hit_t, 60000.0), pack_scatter(curved))));
+    // (A shared one has no colour, and a distance below 0.)
+    blocks[i] = uvec4(packHalf2x16(r.rg), packHalf2x16(r.ba), g_shared ? NO_PIXEL : from, packHalf2x16(vec2(g_shared ? -1.0 : min(g_hit_t, 60000.0), pack_scatter(curved))));
 }
 
 #else

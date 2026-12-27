@@ -614,6 +614,14 @@ pub fn control(args: &[&str]) -> Result<String, String> {
             trace::set_gi_gain(v.parse::<f32>().map_err(|_| format!("not a number: {v}"))?)?;
             Ok(trace::stats_line())
         }
+        ["share", w @ ("on" | "off")] => {
+            trace::set_share(*w == "on");
+            Ok(trace::stats_line())
+        }
+        ["bench"] => {
+            trace::clear_times();
+            Ok(trace::stats_line())
+        }
         ["blocks", v] => {
             trace::set_block_size(v)?;
             Ok(trace::stats_line())

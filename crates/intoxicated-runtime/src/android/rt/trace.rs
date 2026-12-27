@@ -593,6 +593,24 @@ pub(crate) fn block_size() -> u32 {
     block_switch().load(Relaxed)
 }
 
+/// With a ray a pixel: those whose surface has no bumps to show, or is
+/// rough, share one between four (`ssr.comp` g_may_share). On; devctl `rt
+/// share on|off`, to measure and compare.
+const FLAG_SHARE: u32 = 1 << 28;
+static SHARE: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_share(on: bool) {
+    SHARE.store(on, Relaxed);
+}
+
+/// devctl `rt bench`: the times start anew.
+pub(crate) fn clear_times() {
+    let mut st = state();
+    st.stats.build_ms.clear();
+    st.stats.trace_ms.clear();
+    st.stats.parts_ms.iter_mut().for_each(|q| q.clear());
+}
+
 pub(crate) fn set_block_size(v: &str) -> Result<(), String> {
     let n = v.trim().parse().ok().filter(|n| matches!(n, 1 | 2)).ok_or("rt blocks 1 or 2 (pixels a side)")?;
     block_switch().store(n, Relaxed);
@@ -2240,6 +2258,9 @@ pub(crate) fn record(
     if scales.0 == 2 && g.coarser == 0 {
         tp.flags |= FLAG_FULL_RATE;
     }
+    if scales.0 == 1 && SHARE.load(Relaxed) && extent[0] as u64 * extent[1] as u64 <= g.pixel_room {
+        tp.flags |= FLAG_SHARE;
+    }
     let temporal = extent[0] as u64 * extent[1] as u64 <= g.pixel_room;
     if temporal {
         tp.flags |= FLAG_TEMPORAL;
@@ -2453,6 +2474,14 @@ fn mean(q: &std::collections::VecDeque<f64>) -> f64 {
     }
 }
 
+/// What the fastest tenth of them stay under: the work itself, without what
+/// else the GPU was doing.
+fn p10(q: &std::collections::VecDeque<f64>) -> f64 {
+    let mut v: Vec<f64> = q.iter().copied().collect();
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 10).copied().unwrap_or(0.0)
+}
+
 fn p95(q: &std::collections::VecDeque<f64>) -> f64 {
     let mut v: Vec<f64> = q.iter().copied().collect();
     if v.is_empty() {
@@ -2504,7 +2533,7 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shadows={} sun_map={} surface_maps={} bump_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shadows={} sun_map={} surface_maps={} bump_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} trace_p10={:.3} rays_p10={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         if shadows_on() { "on" } else { "off" },
@@ -2540,6 +2569,8 @@ pub(crate) fn stats_line() -> String {
         p95(&s.build_ms),
         mean(&s.trace_ms),
         p95(&s.trace_ms),
+        p10(&s.trace_ms),
+        p10(&s.parts_ms[4]),
         mean(&s.parts_ms[0]),
         mean(&s.parts_ms[1]),
         mean(&s.parts_ms[2]),
