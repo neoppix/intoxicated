@@ -1878,6 +1878,14 @@ vec3 bumped(uint tri, vec2 uv, float t, vec3 n, float facing) {
     g_bumps_lost = max(gone, smoothstep(0.1, 0.4, 1.0 - length(m)));
     m = mix(m, vec3(0.0, 0.0, 1.0), gone);
     m = mix(vec3(0.0, 0.0, 1.0), m, clamp(1.0 - t / 300.0, 0.0, 1.0));
+    // A smooth surface (ice, glazed tiles) sends its reflection twice as far
+    // off as it tilts: at the picture's full tilt the reflection fell apart
+    // into patches of whatever lay around. Held to a ripple there; a rough
+    // one, which blurs it anyway, keeps its bumps.
+    float rough = material_at(tri, uv, t).y;
+    float most = mix(0.045, 1.0, smoothstep(0.25, 0.6, rough < 0.0 ? 0.3 : rough));
+    float tilt = length(m.xy);
+    m.xy /= 1.0 + tilt / most * (1.0 - smoothstep(0.6, 1.0, most));
     vec3 r = normalize(T) * m.x + normalize(B) * m.y + n * max(m.z, 0.05);
     return dot(r, r) > 1e-6 && !any(isnan(r)) ? normalize(r) : n;
 }
@@ -3473,7 +3481,12 @@ void main() {
                     uvec2 e = odd ? sun_a[at.y * hs.x + at.x] : sun_b[at.y * hs.x + at.x];
                     vec2 old = unpackHalf2x16(e.x);
                     vec2 more = unpackHalf2x16(e.y);
-                    if (old.y > 0.0 && abs(more.x - v.z) < 0.02 * v.z + 0.05) {
+                    // A block of a floor seen flat reaches far into the
+                    // depth: its own other pixels are the same place. Taken
+                    // for another one, it started over every frame, in dark
+                    // blotches.
+                    float deep = v.z * 2.0 * TAN_HALF.y / float(pc.size.y) * float(grid_scale()) / max(abs(dot(N, normalize(P))), 0.03);
+                    if (old.y > 0.0 && abs(more.x - v.z) < 0.02 * v.z + 0.05 + min(1.5 * deep, 0.25 * v.z)) {
                         frames_ = min(old.y, SUN_FRAMES - 1.0);
                         before = old.x;
                         open_before = more.y;
@@ -3496,8 +3509,15 @@ void main() {
                 }
             }
             if (before >= 0.0) {
+                // A shadow that moves: all four points say one thing and what
+                // was kept another. Blended over sixteen frames it dragged
+                // behind whoever walked. (In a still soft edge the four, one
+                // from each ring of the sun, rarely differ that much.)
+                float off = abs(seen - before);
+                frames_ = min(frames_, mix(SUN_FRAMES, 1.0, smoothstep(0.3, 0.6, off)));
                 seen = mix(before, seen, 1.0 / (frames_ + 1.0));
-                open_ = mix(open_before, open_, 1.0 / (frames_ + 1.0));
+                float open_frames = min(frames_, mix(SUN_FRAMES, 3.0, smoothstep(0.25, 0.5, abs(open_ - open_before))));
+                open_ = mix(open_before, open_, 1.0 / (open_frames + 1.0));
             }
             result = uvec2(packHalf2x16(vec2(seen, frames_ + 1.0)), packHalf2x16(vec2(min(P.z * g_near, 60000.0), open_)));
         }
@@ -3626,8 +3646,9 @@ void steady_sun(ivec2 p, vec3 P, vec3 N, uvec4 kept) {
         g_open = was.y;
         return;
     }
-    g_traced = mix(g_traced, was.x - 1.0, 0.9 * few);
-    g_open = mix(g_open, was.y, 0.9 * few);
+    // (Four frames: more, and shadows trailed on edges.)
+    g_traced = mix(g_traced, was.x - 1.0, 0.75 * few);
+    g_open = mix(g_open, was.y, 0.75 * few);
 }
 
 void apply_contact(ivec2 p, vec3 P, vec3 N, vec4 r) {

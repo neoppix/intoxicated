@@ -296,7 +296,7 @@ struct KeptImage {
 /// Bytes of the globals (`build.comp`'s `Globals`) and of what `rt stats`
 /// reads back of them.
 const GLOBALS_BYTES: u64 = 512;
-const GLOBALS_READ: usize = 85;
+const GLOBALS_READ: usize = 90;
 /// The motion's counts in the globals (`motion_known`, `motion_moving`).
 const GLOBALS_MOTION: u64 = 324;
 /// Our mapped copy of the globals' first `GLOBALS_READ` words.
@@ -2537,14 +2537,15 @@ pub(crate) fn dump_cache(path: &str) -> Result<String, String> {
     }
     let st = state();
     let g = st.gpus.first().ok_or("no trace on any device")?;
-    let generation = st.stats.fit.map_or(0, |w| w[32]) & 0xff;
+    // (`build.comp` LIVE.)
+    let live_tag = 1;
     // SAFETY: our mapping of the whole copy, written six frames ago.
     let words = unsafe { std::slice::from_raw_parts(g.cache_copy_ptr as *const u32, (SLOT_BYTES / 4 * slots() as u64) as usize) };
     let mut text = String::from("born\tseen\tmisses\temission\tcode\tedge\tA\tB\tC\n");
     let mut live = 0;
     for slot in words.chunks(32) {
         let tag = slot[0];
-        if tag == 0 || tag >> 24 != generation {
+        if tag == 0 || tag >> 24 != live_tag {
             continue;
         }
         live += 1;
@@ -2607,7 +2608,7 @@ fn fit_text(fit: Option<[u32; GLOBALS_READ]>) -> String {
     }
     format!(
         "fit=ok fit_samples={} fov_x={:.2} fov_y={:.2} near={:.4} forward_len={:.4} world_up={:.3},{:.3},{:.3} exposure={:.3} \
-         camera={:.1},{:.1},{:.1} cache_listed={} cache_new={} cache_dropped={} cache_full={} cache_generation={} \
+         camera={:.1},{:.1},{:.1} cache_listed={} cache_new={} cache_dropped={} cache_full={} cache_generation={} cache_place={} \
          list_cut={} fit_failures={} stale_fits={} full_rate_pixels={} emitters={} motion_known={} motion_moving={}",
         w[1],
         2.0 * f(4).atan().to_degrees(),
@@ -2626,6 +2627,7 @@ fn fit_text(fit: Option<[u32; GLOBALS_READ]>) -> String {
         w[33],
         w[34],
         w[32] & 0xff,
+        ["checking", "known", "new"].get(w[89] as usize).unwrap_or(&"?"),
         w[40],
         w[41],
         w[84],

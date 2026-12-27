@@ -32,6 +32,8 @@ mod build;
 #[path = "menu/no_build.rs"]
 mod build;
 mod compare;
+#[cfg(feature = "rt")]
+mod tip;
 pub(crate) mod overlay;
 mod paint;
 
@@ -87,7 +89,7 @@ enum Shape {
 
 /// The ray tracing's settings: the name `rt::setting` knows, what the menu
 /// calls it, how it is changed and its default.
-const RT: [(&str, &str, Shape, f32); 13] = [
+const RT: [(&str, &str, Shape, f32); 14] = [
     ("on", "Ray traced reflections", Shape::Switch, 1.0),
     ("bounces", "Mirror bounces", Shape::Slider { min: 0.0, max: 15.0, step: 1.0 }, 10.0),
     ("soft", "Soft reflections", Shape::Switch, 0.0),
@@ -101,6 +103,7 @@ const RT: [(&str, &str, Shape, f32); 13] = [
     ("bumps", "Bumps in reflections", Shape::Switch, 1.0),
     ("shadows", "Ray traced shadows", Shape::Switch, 1.0),
     ("shadow_soft", "Shadow softness (0 is sharp)", Shape::Slider { min: 0.0, max: 8.0, step: 0.1 }, 1.0),
+    ("tips", "Look around tip", Shape::Switch, 1.0),
 ];
 const RT_ON: usize = 0;
 const RT_GI: usize = 3;
@@ -973,7 +976,7 @@ static NOTED: AtomicBool = AtomicBool::new(false);
 
 /// What goes on it, the last on top.
 pub(crate) fn frames() -> Vec<Arc<Frame>> {
-    let panel = if panel_open() { lock(&FRAME).clone() } else { compare::note() };
+    let panel = if panel_open() { lock(&FRAME).clone() } else { compare::note().or_else(build::tip) };
     build::frames().into_iter().chain(panel).collect()
 }
 
@@ -1087,7 +1090,8 @@ fn on_picture(x: f32, y: f32, (w, h): (i32, i32)) -> (f32, f32) {
 pub(crate) fn tick() {
     if active() {
         compare::tick(next_version);
-        NOTED.store(compare::note().is_some(), Relaxed);
+        build::tick_tip(super::frame_capture::extent());
+        NOTED.store(compare::note().or_else(build::tip).is_some(), Relaxed);
     }
     build::tick(super::frame_capture::extent());
     if panel_open() {

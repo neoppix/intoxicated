@@ -823,6 +823,7 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
             .find(|i| i.op == OP_DECORATE && i.len >= 4 && words[i.at + 1] == id && words[i.at + 2] == what)
             .map(|i| words[i.at + 3])
     };
+    let is_value = |id: u32, v: f32| list.iter().any(|i| i.op == OP_CONSTANT && i.len >= 4 && words[i.at + 2] == id && words[i.at + 3] == v.to_bits());
     let is_one = |id: u32| {
         let mut id = id;
         for _ in 0..2 {
@@ -913,6 +914,27 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
         }
         if x.len() < 2 {
             return None;
+        }
+        // Cut into four by four pieces, laid out by a second picture so the
+        // texture does not seem to repeat (stone floors): `(that picture at
+        // floor(c)) + fract(c) / 4`, c four times the scaled coordinates.
+        // Taken as the texture laid out plainly: its pieces fit each other.
+        if *op == OP_F_ADD {
+            let times = |id: u32, by: f32| match flow.defs.get(&id) {
+                Some((OP_VECTOR_TIMES_SCALAR, x)) if x.len() >= 2 && is_value(x[1], by) => Some(x[0]),
+                _ => None,
+            };
+            let piece = |id: u32| {
+                let Some((OP_EXT_INST, y)) = flow.defs.get(&times(id, 0.25)?) else { return None };
+                let whole = (y.len() >= 3 && y[1] == GLSL_FRACT).then(|| times(y[2], 4.0))??;
+                match flow.defs.get(&whole) {
+                    Some((OP_VECTOR_TIMES_SCALAR, z)) if z.len() >= 2 && is_material_scale(z[1]) => input_of(z[0]),
+                    _ => None,
+                }
+            };
+            if let Some(at) = piece(x[0]).or_else(|| piece(x[1])) {
+                return Some((at, true, false));
+            }
         }
         [(x[0], x[1]), (x[1], x[0])].into_iter().find_map(|(uv, by)| {
             let at = input_of(uv)?;
@@ -1485,6 +1507,8 @@ mod tests {
         assert_eq!(fragment_albedo(CUTOUT), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false, studs: false, cutout: true }));
         assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false, studs: false, cutout: false }));
         assert_eq!(fragment_albedo(DETAIL), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: true, scaled: false, studs: false, cutout: false }));
+        const TILES: &[u32] = include!("test_fs_tiles.spv.rs");
+        assert_eq!(fragment_albedo(TILES), Some(Albedo { set: 1, binding: 3, uv: 0, colour: 1, scalar: false, scaled: true, studs: false, cutout: false }));
         assert_eq!(fragment_albedo(SCALED), None, "scaled coordinates are not followed");
         assert_eq!(fragment_albedo(VS), None, "a vertex shader has none");
         // The test vertex shader passes its colour at 1 and has no texture

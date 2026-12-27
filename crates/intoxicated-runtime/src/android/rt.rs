@@ -517,6 +517,9 @@ pub(crate) fn gi_possible() -> bool {
     trace::gi_requested()
 }
 
+/// Whether the first games say to look around once (`menu/tip.rs`).
+static TIPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// One of the menu's settings (`menu::RT`), a switch as 0 or 1.
 pub(crate) fn setting(name: &str) -> f32 {
     match name {
@@ -532,6 +535,7 @@ pub(crate) fn setting(name: &str) -> f32 {
         "shadows" => f32::from(trace::shadows_on()),
         "materials" => f32::from(trace::materials_on()),
         "bumps" => f32::from(trace::bumps_on()),
+        "tips" => f32::from(TIPS.load(Relaxed)),
         "shadow_soft" => trace::sun_soft(),
         _ => 0.0,
     }
@@ -551,6 +555,7 @@ pub(crate) fn set_setting(name: &str, v: f32) -> Result<(), String> {
         "shadows" => trace::set_shadows(v != 0.0),
         "materials" => trace::set_materials(v != 0.0),
         "bumps" => trace::set_bumps(v != 0.0),
+        "tips" => TIPS.store(v != 0.0, Relaxed),
         "shadow_soft" => return trace::set_sun_soft(v),
         _ => return Err(format!("no ray tracing setting {name:?}")),
     }

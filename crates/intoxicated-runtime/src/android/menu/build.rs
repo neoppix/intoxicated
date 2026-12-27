@@ -73,6 +73,16 @@ pub(super) fn on() -> bool {
     ON.load(Relaxed)
 }
 
+pub(super) fn tip() -> Option<Arc<Frame>> {
+    super::tip::frame()
+}
+
+pub(super) fn tick_tip(screen: (u32, u32)) {
+    if screen.0 > 0 && screen.1 > 0 {
+        super::tip::tick(screen, next_version);
+    }
+}
+
 pub(super) fn frames() -> Vec<Arc<Frame>> {
     if !on() {
         return Vec::new();

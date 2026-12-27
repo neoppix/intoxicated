@@ -142,6 +142,14 @@ layout(std430, set = BUFSET, binding = 6) buffer Globals {
     // Neon triangles that look smaller than this from the camera (their area
     // over the squared distance) are left out (`trace.rs` `emitter_floor`).
     float emitter_floor;
+    // After a jump of the camera (a round starts, a reset): the frame it
+    // came in; triangles kept from before that were drawn again since, and
+    // that the view showed gone; whether what was kept is still so here
+    // (0 not known yet, 1 yes, 2 no).
+    uint arrived;
+    uint known_again;
+    uint gone_since;
+    uint still_so;
 };
 // This frame's listed triangles that give off light (Neon parts), by index,
 // for the trace's light sampling (ssr.comp `emitter_light`).
@@ -201,10 +209,14 @@ layout(push_constant) uniform Params {
 } pc;
 
 const float JUMP = 64.0;
+// Triangles that must have shown whether a place is as it was.
+const uint ENOUGH = 300u;
+// The tag of the cache's live entries.
+const uint LIVE = 1u;
 const uint MIN_AGE = 240u;
-// Unseen for this long (about two minutes at 240 fps) and this far from the
+// Unseen for this long (half an hour at 240 fps) and this far from the
 // camera, a cached triangle is dropped; nearer ones are kept.
-const uint MAX_AGE = 240u * 120u;
+const uint MAX_AGE = 240u * 1800u;
 const float FAR = 512.0;
 // Frames in a row the view must show a cached triangle's place empty before
 // it is dropped, so one frame the engine skips does not drop it.
@@ -505,6 +517,14 @@ void main() {
         if ((gen & 0xffu) == 0u) {
             gen += 1u;
         }
+        // (The generation is the light's; the triangles stay.)
+        arrived = frame;
+        known_again = 0u;
+        gone_since = 0u;
+        still_so = 0u;
+    }
+    if (still_so == 0u && known_again + gone_since > ENOUGH) {
+        still_so = known_again > 2u * gone_since ? 1u : 2u;
     }
     last_cam = vec4(cam, 1.0);
     fit_ok = 1u;
@@ -702,7 +722,7 @@ void main() {
     h1 ^= h1 >> 16;
     h1 *= 0x85ebca6bu;
     h1 ^= h1 >> 13;
-    uint tag = ((gen & 0xffu) << 24) | max(h1 & 0xffffffu, 1u);
+    uint tag = (LIVE << 24) | max(h1 & 0xffffffu, 1u);
     uint mask = pc.slot_count - 1u;
     // The whole probe window is searched for the triangle first: a slot
     // before it may have been freed since it was put in, and taking that
@@ -715,6 +735,9 @@ void main() {
             if (slots[base + S_SEEN] + 1u == frame) {
                 // Drawn here, to the bit, the frame before too.
                 tri_motion[i] = vec4(0.0, 0.0, 0.0, 1.0);
+            }
+            if (slots[base + S_SEEN] < arrived && slots[base + S_PROMOTED] != 0u) {
+                atomicAdd(known_again, 1u);
             }
             uint streak = slots[base + S_SEEN] + 1u == frame ? min(slots[base + S_STREAK] + 1u, 65535u) : 1u;
             slots[base + S_STREAK] = streak;
@@ -742,7 +765,7 @@ void main() {
             }
             return;
         }
-        if (t == 0u || (t >> 24) != (gen & 0xffu)) {
+        if (t == 0u || (t >> 24) != LIVE) {
             free_at = min(free_at, p);
         } else {
             uint seen = slots[base + S_SEEN];
@@ -760,7 +783,7 @@ void main() {
         }
         uint base = ((h2 + p) & mask) * SLOT_WORDS;
         uint t = slots[base + S_TAG];
-        bool takeable = t == 0u || (t >> 24) != (gen & 0xffu) || frame - slots[base + S_SEEN] > MIN_AGE;
+        bool takeable = t == 0u || (t >> 24) != LIVE || frame - slots[base + S_SEEN] > MIN_AGE;
         if (takeable && atomicCompSwap(slots[base + S_TAG], t, tag) == t) {
             best = base;
         }
@@ -810,7 +833,8 @@ bool inside(vec3 v) {
 }
 
 // Whether the screen shows the place of the triangle whose centre is `v`:
-// nothing drawn in front of it there (the depth there is sky or behind it).
+// nothing drawn well in front of it there (the depth there is sky, behind it
+// or at the same place).
 // Hidden behind something, it is kept.
 bool place_shown(vec3 v) {
     uvec2 size = uvec2(pc.size & 0xffffu, pc.size >> 16);
@@ -822,7 +846,11 @@ bool place_shown(vec3 v) {
     float d = imageLoad(depth_copy, p).r;
     // Depth is near / distance; the triangle's distance in near units.
     float z = v.z / camera.z;
-    return d <= 0.0 || 1.0 / d > z * 1.02;
+    // At the same depth something else is drawn in its place: the engine
+    // swaps a thing for a finer or a coarser shape by how far it is. The old
+    // shape kept around the new one shut its light out and caught its rays.
+    float near_by = min(0.02 * z, 0.25 / camera.z);
+    return d <= 0.0 || 1.0 / d > z - near_by;
 }
 
 void main() {
@@ -832,7 +860,7 @@ void main() {
     }
     uint base = s * SLOT_WORDS;
     uint t = slots[base + S_TAG];
-    if (t == 0u || (t >> 24) != (gen & 0xffu)) {
+    if (t == 0u || (t >> 24) != LIVE) {
         return;
     }
     uint seen = slots[base + S_SEEN];
@@ -854,14 +882,18 @@ void main() {
     vec3 a = view_of(W[0]), b = view_of(W[1]), c = view_of(W[2]);
     float distance_ = length((a + b + c) / 3.0);
     float reach = uintBitsToFloat(pc.reach_bits);
-    if (distance_ > 2.0 * reach || (frame - seen > MAX_AGE && distance_ > FAR)) {
+    // From before the camera jumped: a lobby come back to, or another map at
+    // the same place.
+    bool old = seen < arrived;
+    if ((frame - seen > MAX_AGE && distance_ > FAR) || (old && still_so == 2u && distance_ <= reach)) {
         slots[base + S_TAG] = 0u;
         return;
     }
     // Gone: in view while the frame (captured whole) did not draw it, for
     // several frames in a row where its place shows empty, for a second
     // where something is drawn in front of it.
-    if (inside(a) && inside(b) && inside(c) && (pc.flags_ & 1u) != 0u) {
+    // (Its middle in view is enough: the engine draws a part any of which is.)
+    if (inside((a + b + c) / 3.0) && (pc.flags_ & 1u) != 0u) {
         bool empty = place_shown((a + b + c) / 3.0);
         uint at = empty ? S_MISSES : S_HIDDEN;
         uint n = slots[base + at] + 1u;
@@ -869,13 +901,16 @@ void main() {
         if (n >= (empty ? MISSES : HIDDEN_FRAMES)) {
             slots[base + S_TAG] = 0u;
             atomicAdd(dropped, 1u);
+            if (old) {
+                atomicAdd(gone_since, 1u);
+            }
             return;
         }
     } else {
         slots[base + S_MISSES] = 0u;
         slots[base + S_HIDDEN] = 0u;
     }
-    if (slots[base + S_PROMOTED] == 0u || distance_ > reach) {
+    if (slots[base + S_PROMOTED] == 0u || distance_ > reach || (old && still_so == 0u)) {
         return;
     }
     uint k = atomicAdd(cached, 1u);
