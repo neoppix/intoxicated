@@ -113,7 +113,7 @@ const RT_GI: usize = 3;
 fn wording(fx: &Effect, k: &Knob) -> (String, Option<(f32, f32)>) {
     let (label, range) = match (fx.name, k.name) {
         ("ssr", "intensity") => ("Strength", None),
-        ("ssr", "roughness") => ("Blur", None),
+        ("ssr", "roughness") => ("Floor and reflection blur", None),
         ("ssr", "fresnel") => ("Fade when seen head on", None),
         ("ssr", "up_only") => ("Floors only", None),
         ("ssr", "up_threshold") => ("How flat a floor must be", None),

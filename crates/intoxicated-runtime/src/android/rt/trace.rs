@@ -296,7 +296,7 @@ struct KeptImage {
 /// Bytes of the globals (`build.comp`'s `Globals`) and of what `rt stats`
 /// reads back of them.
 const GLOBALS_BYTES: u64 = 512;
-const GLOBALS_READ: usize = 90;
+const GLOBALS_READ: usize = 91;
 /// The motion's counts in the globals (`motion_known`, `motion_moving`).
 const GLOBALS_MOTION: u64 = 324;
 /// Our mapped copy of the globals' first `GLOBALS_READ` words.
@@ -413,6 +413,8 @@ const GLOBALS_EMITTERS: u64 = 304;
 const GLOBALS_EMITTER_FLOOR: u64 = 340;
 /// `sun_size`, after it.
 const GLOBALS_SUN_SIZE: u64 = 344;
+/// `sscale`, the last of them.
+const GLOBALS_SUN_SCALE: u64 = 364;
 /// The sun's radius seen from the ground, as a tangent, twice the real one:
 /// the engine's own shadows are softer than the real sun's.
 const SUN_SIZE: f32 = 0.0093;
@@ -2128,6 +2130,7 @@ pub(crate) fn record(
         (f.cmd_fill_buffer)(cmd, g.refl[0].buffer, 0, REFL_BYTES * g.pixel_room, 0);
         (f.cmd_fill_buffer)(cmd, g.refl[1].buffer, 0, REFL_BYTES * g.pixel_room, 0);
     }
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SUN_SCALE, 4, fine);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES, 4, scales.0);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 4, 4, scales.1);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 12, 4, gi_gain().to_bits());
@@ -2431,6 +2434,7 @@ pub(crate) fn record(
         let s = match pipeline {
             GI | GI_FILTER => scales.1,
             ENV => 2,
+            SUN => fine,
             _ => scales.0,
         };
         (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[pipeline]);
@@ -2698,7 +2702,7 @@ fn fit_text(fit: Option<[u32; GLOBALS_READ]>) -> String {
         w[33],
         w[34],
         w[32] & 0xff,
-        ["checking", "known", "new"].get(w[89] as usize).unwrap_or(&"?"),
+        ["checking", "known", "new"].get(w[90] as usize).unwrap_or(&"?"),
         w[40],
         w[41],
         w[84],
@@ -2881,6 +2885,49 @@ mod tests {
         assert_eq!(gi_scale([1920, 1300], 0), 3);
         // Far from it, the size follows.
         assert_eq!(gi_scale([3440, 1440], 2), 3);
+    }
+
+    /// The members of a shader's `Globals`: type, name and byte offset.
+    fn globals_of(shader: &str) -> Vec<(String, String, u64)> {
+        let block = shader.split_once("buffer Globals {").expect("the block").1.split_once("};").expect("its end").0;
+        let mut at = 0u64;
+        block
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or("").trim())
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                let (kind, name) = l.trim_end_matches(';').split_once(' ').expect("a type and a name");
+                let long = match kind {
+                    "uint" | "float" => 4,
+                    "vec4" => 16,
+                    _ => panic!("{kind}: say here how long it is"),
+                };
+                let from = at.next_multiple_of(long);
+                at = from + long;
+                (kind.to_string(), name.trim().to_string(), from)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn both_shaders_and_this_file_agree_on_the_globals() {
+        // They did not once: the shadows' softness and the frame of the
+        // camera's last jump were the same four bytes.
+        let build = globals_of(include_str!("build.comp"));
+        assert_eq!(build, globals_of(include_str!("../ssr/ssr.comp")));
+        let at = |name: &str| build.iter().find(|m| m.1 == name).unwrap_or_else(|| panic!("{name}")).2;
+        for (name, here) in [
+            ("full_rate", GLOBALS_FULL_RATE),
+            ("emitters_n", GLOBALS_EMITTERS),
+            ("rscale", GLOBALS_SCALES),
+            ("motion_known", GLOBALS_MOTION),
+            ("emitter_floor", GLOBALS_EMITTER_FLOOR),
+            ("sun_size", GLOBALS_SUN_SIZE),
+            ("sscale", GLOBALS_SUN_SCALE),
+            ("still_so", 4 * (GLOBALS_READ as u64 - 1)),
+        ] {
+            assert_eq!(at(name), here, "{name}");
+        }
     }
 
     #[test]

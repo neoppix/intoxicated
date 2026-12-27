@@ -628,6 +628,14 @@ layout(std430, set = 1, binding = 6) buffer Globals {
     float emitter_floor;
     // The sun's radius for its shadows, as a tangent (`trace.rs` SUN_SIZE).
     float sun_size;
+    // The cache's, after a jump of the camera (`rt/build.comp`).
+    uint arrived;
+    uint known_again;
+    uint gone_since;
+    uint still_so;
+    // The pixels a side of the sun's shadows' blocks: as fine when the
+    // reflections are soft, whose blocks are coarse.
+    uint sscale;
 };
 // Each listed triangle's move since the last frame, in studs (w 1 where
 // known; `rt/build.comp` INSERT), and per reflection block the move of the
@@ -764,7 +772,11 @@ uint grid_scale() {
 #if defined(GI) || defined(GIFILTER) || defined(GIAPPLY)
     return clamp(gscale, 1u, 16u);
 #else
+#ifdef SUN
+    return clamp(sscale, 1u, 16u);
+#else
     return clamp(rscale, 1u, 16u);
+#endif
 #endif
 }
 
@@ -1584,11 +1596,14 @@ bool world_light(vec3 X, vec3 n, out vec3 L) {
     return world_on() && world_cell(world_key(X, n, world_size(X)), L);
 }
 
-// The same, evened out between the four cells around X on its surface.
-bool cells_smooth(vec3 X, vec3 n, uint kind, out vec3 L) {
+// The same, evened out between the four cells around X on its surface; how
+// much is known there, 0 to 1. Where some of the four hold nothing, the
+// sixteen around fill in for them: a hole showed as a dark star or line with
+// a hard edge, all over reflected walls and ceilings.
+float cells_smooth(vec3 X, vec3 n, uint kind, out vec3 L) {
     L = vec3(0.0);
     if (!world_on()) {
-        return false;
+        return 0.0;
     }
     vec3 a = abs(n);
     int way = a.x > a.y && a.x > a.z ? 0 : a.y > a.z ? 1 : 2;
@@ -1608,12 +1623,34 @@ bool cells_smooth(vec3 X, vec3 n, uint kind, out vec3 L) {
             total += w.x * w.y;
         }
     }
-    L /= max(total, 1e-4);
-    return total > 0.1;
+    if (total > 0.999) {
+        L /= total;
+        return 1.0;
+    }
+    // Each reaches two cells far and is nothing there, so no edge shows
+    // where another sixteen begin.
+    vec3 around = vec3(0.0);
+    float known = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        vec2 side = vec2(i & 3, i >> 2) - 1.0;
+        vec2 w = max(1.0 - 0.5 * abs(side - f), 0.0);
+        vec3 Y = X;
+        Y[u] += (side.x - 0.5) * size;
+        Y[v] += (side.y - 0.5) * size;
+        vec3 l;
+        if (w.x * w.y > 0.0 && world_cell(max(world_key(Y, n, size) ^ kind, 1u), l)) {
+            around += w.x * w.y * l;
+            known += w.x * w.y;
+        }
+    }
+    float fill = (1.0 - total) * smoothstep(0.0, 0.5, known);
+    L += fill * around / max(known, 1e-4);
+    L /= max(total + fill, 1e-4);
+    return total + fill;
 }
 
 bool world_light_smooth(vec3 X, vec3 n, out vec3 L) {
-    return cells_smooth(X, n, 0u, L);
+    return cells_smooth(X, n, 0u, L) > 0.1;
 }
 
 // Cells of the same table for another thing: how much more light (or less)
@@ -1623,7 +1660,10 @@ bool world_light_smooth(vec3 X, vec3 n, out vec3 L) {
 const uint LEARNED = 0x5bd1e995u;
 
 bool learned_light(vec3 X, vec3 n, out vec3 L) {
-    return cells_smooth(X, n, LEARNED, L);
+    // Fading out where less and less is known, not cut off.
+    float known = cells_smooth(X, n, LEARNED, L);
+    L *= smoothstep(0.0, 0.6, known);
+    return known > 0.0;
 }
 
 void cell_store(uint key, vec3 L) {
@@ -1739,6 +1779,41 @@ vec4 sky_from(vec3 X, vec3 n, vec3 d) {
     return env;
 }
 
+vec2 material_at(uint tri, vec2 uv, float t);
+
+// What a ray in direction D meets at X, lit, as the screen shows its colours;
+// its texture as from `away` studs.
+vec3 lit_hit(uint tri, vec2 uv, vec3 X, vec3 D, float away, bool smooth_) {
+    vec3 own = hit_colour(tri, uv, away);
+    if (emits(tri)) {
+        return glowing(emission_of(tri, own));
+    }
+    vec3 hn = hit_normal(tri, uv, D);
+    vec3 lin = lit_linear(own, hn, X, round_lift(tri, uv, X, hn));
+    vec3 E;
+    if ((pc.flags & 16384u) != 0u && (smooth_ ? world_light_smooth(X, hn, E) : world_light(X, hn, E))) {
+        lin = with_indirect(lin, own, hn, X, E);
+    }
+    return sqrt(clamp(lin * frame_block[20].y, 0.0, 1.0));
+}
+
+// How far a rough surface scatters its rays: with its material as
+// `reflection_rt` does, and with the soft look at least a little, as its blur
+// does on the screen.
+float scatter_of(float rough) {
+    float r = rough > 0.05 ? 0.3 * rough * rough : 0.0;
+    return rscale >= 4u ? max(r, 0.03 * (0.5 + pc.roughness)) : r;
+}
+
+#ifdef OWN
+// No history evens these out: more rays instead, the same every frame.
+const int LOBE_RAYS = 6;
+#else
+const int LOBE_RAYS = 1;
+#endif
+// Which of the pixel's rays asks (OWN), so that each takes other ones.
+int g_lobe = 0;
+
 // Mirrors in mirrors: what triangle `tri`, hit at X by a ray in direction D
 // that came `far_` studs, reflects over its own colour `own`. At most as
 // many more bounces as flags bits 21 to 24 say, and only while what is left
@@ -1758,13 +1833,59 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
         vec3 n = hit_normal(tri, uv, D);
         float w = wetness(vec3(dot(n, right.xyz), dot(n, up.xyz), dot(n, forward.xyz)));
         float schlick = 0.04 + 0.96 * pow(1.0 - clamp(dot(-D, n), 0.0, 1.0), 5.0);
-        w = clamp(w * pc.intensity * mix(1.0, schlick, pc.fresnel), 0.0, 1.0);
+        // By its material, as it is seen without a mirror (`reflection_rt`).
+        vec2 m = (pc.flags & 524288u) != 0u ? material_at(tri, uv, far_) : vec2(0.0, -1.0);
+        float metal = m.y >= 0.0 ? m.x : 0.0;
+        w = w * pc.intensity * mix(1.0, schlick, pc.fresnel * (1.0 - metal));
+        if (m.y >= 0.0) {
+            w *= ((pc.flags & 1u) == 0u ? 1.5 * pow(1.0 - m.y, 0.7) : 1.65 * pow(1.0 - m.y, 1.4)) * (1.0 + 0.5 * metal);
+        }
+        w = clamp(w, 0.0, 1.0);
         // Too little of it left to see.
         if (left * w < 0.03) {
             break;
         }
         vec3 from = X + round_lift(tri, uv, X, n) + n * 0.02;
         D = normalize(reflect(D, n));
+        bool own_object = (floatBitsToUint(tris[TRI_VEC4 * tri + 4u].z) & PROP_MASK) == PROP;
+        float wide = own_object && m.y < 0.08 ? 0.0 : scatter_of(m.y);
+        if (wide > 0.002) {
+            // A blur, and the last bounce: what a rough surface shows of
+            // another reflection cannot be told apart.
+            uvec2 px = gl_GlobalInvocationID.xy;
+            float turn = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+#ifndef OWN
+            turn = fract(turn + float(frame & 4095u) * 0.7548777);
+#endif
+            vec3 u = normalize(cross(D, abs(D.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+            vec3 v = cross(D, u);
+            vec3 blur = vec3(0.0);
+            float solid = 0.0;
+            for (int k = 0; k < LOBE_RAYS; ++k) {
+                float j = float(4 * k + g_lobe);
+#ifdef OWN
+                float r = wide * sqrt((j + 0.5) / float(4 * LOBE_RAYS));
+#else
+                float r = wide * sqrt(fract(turn * 7.13 + float(frame & 4095u) * 0.5698403));
+#endif
+                float a = 6.2831853 * turn + 2.3999632 * j;
+                vec3 E = normalize(D + r * (cos(a) * u + sin(a) * v));
+                E = normalize(E + n * max(0.01 - dot(E, n), 0.0));
+                uint tk;
+                vec2 uk;
+                float t = trace_ray(from, E, 0.01, REFLECT_REACH, tk, uk);
+                if (t < 0.0) {
+                    vec4 sky = sky_from(from, n, E);
+                    blur += sky.rgb * sky.a;
+                    solid += sky.a;
+                } else {
+                    // (Coarser textures the wider the ray has become.)
+                    blur += lit_hit(tk, uk, from + E * t, E, (far_ + t) * 2.0 + 64.0 * wide * t, true);
+                    solid += 1.0;
+                }
+            }
+            return sum + left * (own * (1.0 - w * solid / float(LOBE_RAYS)) + w * blur / float(LOBE_RAYS));
+        }
         float t = trace_ray(from, D, 0.01, REFLECT_REACH, tri, uv);
         if (t < 0.0) {
             vec4 sky = sky_from(from, n, D);
@@ -1774,18 +1895,7 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
         left *= w;
         X = from + D * t;
         far_ += t;
-        own = hit_colour(tri, uv, far_ * float(2u << min(b, 2u)));
-        if (emits(tri)) {
-            own = glowing(emission_of(tri, own));
-        } else {
-            vec3 hn = hit_normal(tri, uv, D);
-            vec3 lin = lit_linear(own, hn, X, round_lift(tri, uv, X, hn));
-            vec3 E;
-            if ((pc.flags & 16384u) != 0u && (b == 0u ? world_light_smooth(X, hn, E) : world_light(X, hn, E))) {
-                lin = with_indirect(lin, own, hn, X, E);
-            }
-            own = sqrt(clamp(lin * frame_block[20].y, 0.0, 1.0));
-        }
+        own = lit_hit(tri, uv, X, D, far_ * float(2u << min(b, 2u)), b == 0u);
     }
     return sum + left * own;
 }
@@ -3210,13 +3320,14 @@ void main() {
             float t = min(unpackHalf2x16(blocks[hb.y * hs.x + hb.x].w).x, 4096.0);
             float dist = length(P) * g_near;
             float spread = t / (t + dist + 1.0);
-            float radius = clamp((2.0 + 12.0 * spread) * (0.5 + pc.roughness), 1.5, 16.0);
+            // (The slider doubles it and more either way from 0.4.)
+            float radius = clamp((2.0 + 12.0 * spread) * 0.9 * exp2(2.5 * (pc.roughness - 0.4)), 1.0, 40.0);
             // Stretched down the screen (along a floor's reflections, as a
             // glossy floor streaks them), more the further the reflected
             // thing and the more grazing the view: up to 6 to 1.
             float grazing = 1.0 - abs(dot(N, normalize(P)));
             if (!across) {
-                radius = min(radius * clamp(1.5 + 6.0 * spread * grazing, 1.0, 6.0), 64.0);
+                radius = min(radius * clamp(1.5 + 6.0 * spread * grazing, 1.0, 6.0), 110.0);
             }
             ivec2 axis = across ? ivec2(1, 0) : ivec2(0, 1);
             float plane = dot(N, P);
@@ -3297,6 +3408,7 @@ void main() {
         g_own_tri = tri;
         g_own_uv = uv;
         g_own_found = true;
+        g_lobe = k;
         r += reflection_rt(p, to_view_space(cam_pos.xyz + D * t), vec3(dot(n, right.xyz), dot(n, up.xyz), dot(n, forward.xyz)),
             vec3(dot(flat_, right.xyz), dot(flat_, up.xyz), dot(flat_, forward.xyz)), 1.0);
         hits += 1.0;
@@ -3520,8 +3632,13 @@ void main() {
                 }
             }
             float seen = 0.0;
-            // The points turn with the block, not with the frame.
-            float turn = 6.2831853 * float(hash(i * 7919u) & 0xffffu) / 65536.0;
+            // The points turn with the place in the world, in cells about a
+            // block wide: with the block, soft edges shifted whenever the
+            // camera moved. (Off the surface a little, or a floor that lies
+            // on a cell's side would be in two.)
+            float cell = exp2(ceil(log2(max(dist * 2.0 * TAN_HALF.y / float(pc.size.y) * float(grid_scale()), 1e-3))));
+            ivec3 c = ivec3(floor((X + n * 0.37 * cell) / cell));
+            float turn = 6.2831853 * float(hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u) & 0xffffu) / 65536.0;
             vec3 O = X + n * (0.03 + 0.002 * dist);
             uint half_ = frame & 7u;
             float open_ = 0.5 * (open_near(O, n, half_, turn) + open_near(O, n, 8u + half_, turn));
@@ -3616,8 +3733,8 @@ float g_traced = -1.0;
 
 float traced_sun(ivec2 p, vec3 P, vec3 N) {
     bool odd = (frame & 1u) != 0u;
-    uvec2 hs = (pc.size + max(rscale, 1u) - 1u) / max(rscale, 1u);
-    float s = float(max(rscale, 1u));
+    uvec2 hs = (pc.size + max(sscale, 1u) - 1u) / max(sscale, 1u);
+    float s = float(max(sscale, 1u));
     vec2 g = (vec2(p) + 0.5) / s - 0.5;
     ivec2 b0 = ivec2(floor(g)) - 1;
     float sum = 0.0, weights = 0.0, opens = 0.0;
@@ -4207,7 +4324,8 @@ void main() {
             // as each block's ray moves over it, the history then gathers the
             // bumps at full resolution instead of an average over blocks.
             float near_ = scatters.y * (1.0 - scatter);
-            int side = scatter > 0.1 ? 7 : 3;
+            // (The soft look blurs it all again: the nearest will do.)
+            int side = scatter > 0.1 ? (s_ >= 4.0 ? 5 : 7) : 3;
             vec4 samples[49];
             float ks[49];
             float weights = 0.0, mean = 0.0;
@@ -4223,9 +4341,13 @@ void main() {
                     continue;
                 }
                 ivec2 q = ivec2(e.z & 0xffffu, e.z >> 16);
+                float tent = 1.0 - length(vec2(q - p)) / wide;
+                if (tent <= 0.0) {
+                    continue;
+                }
                 vec3 Q = view_pos(vec2(q) + 0.5, depth_at(q));
                 float off_plane = abs(dot(N, Q - P)) / P.z;
-                float k = (1.0 - smoothstep(0.004, 0.02, off_plane)) * max(1.0 - length(vec2(q - p)) / wide, 0.0) * mix(1.0, exp(-1.5 * dot(vec2(q - p), vec2(q - p))) + 0.01, near_);
+                float k = (1.0 - smoothstep(0.004, 0.02, off_plane)) * tent * mix(1.0, exp(-1.5 * dot(vec2(q - p), vec2(q - p))) + 0.01, near_);
                 if (k > 0.0) {
                     samples[n] = vec4(unpackHalf2x16(e.x), unpackHalf2x16(e.y));
                     ks[n] = k;

@@ -142,6 +142,8 @@ layout(std430, set = BUFSET, binding = 6) buffer Globals {
     // Neon triangles that look smaller than this from the camera (their area
     // over the squared distance) are left out (`trace.rs` `emitter_floor`).
     float emitter_floor;
+    // The sun's radius for its shadows (ssr.comp).
+    float sun_size;
     // After a jump of the camera (a round starts, a reset): the frame it
     // came in; triangles kept from before that were drawn again since, and
     // that the view showed gone; whether what was kept is still so here
@@ -150,6 +152,8 @@ layout(std430, set = BUFSET, binding = 6) buffer Globals {
     uint known_again;
     uint gone_since;
     uint still_so;
+    // The pixels a side of the sun's shadows' blocks (ssr.comp SUN).
+    uint sscale;
 };
 // This frame's listed triangles that give off light (Neon parts), by index,
 // for the trace's light sampling (ssr.comp `emitter_light`).
