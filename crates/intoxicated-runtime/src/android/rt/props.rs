@@ -6,6 +6,7 @@
 //! a model over [`MOST_TRIANGLES`] is refused.
 
 pub(crate) mod edit;
+pub(crate) mod saved;
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -263,6 +264,8 @@ pub(crate) const BOUNDS_BYTES: u64 = 16 * (9 + MOST_OBJECTS as u64);
 #[derive(Clone, Debug)]
 struct Object {
     name: String,
+    /// The shape's word or the model's file (`model`).
+    from: String,
     model: Arc<Vec<Triangle>>,
     at: [f32; 3],
     size: [f32; 3],
@@ -416,8 +419,10 @@ pub(crate) fn control(args: &[&str], camera: Option<edit::Camera>) -> Result<Str
             if s.objects.iter().map(|o| o.model.len()).sum::<usize>() + m.len() > MOST_IN_ALL {
                 return Err(format!("more than {MOST_IN_ALL} triangles in all"));
             }
+            // A file by its whole path: the next start may be from elsewhere.
+            let from = std::fs::canonicalize(what).ok().and_then(|p| p.to_str().map(String::from)).filter(|_| what.contains('.')).unwrap_or_else(|| what.to_string());
             let name = what.rsplit('/').next().unwrap_or(what).to_string();
-            s.objects.push(Object { name, model: Arc::new(m), at, size: [4.0; 3], turn: [0.0; 3], colour: [0.8; 3], metal: 0.0, rough: 0.4 });
+            s.objects.push(Object { name, from, model: Arc::new(m), at, size: [4.0; 3], turn: [0.0; 3], colour: [0.8; 3], metal: 0.0, rough: 0.4 });
         }
         ["remove", n] => {
             let mut s = scene();

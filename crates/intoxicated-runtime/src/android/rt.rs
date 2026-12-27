@@ -562,6 +562,11 @@ pub(crate) fn set_setting(name: &str, v: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// The player is in `place` now (`engine_log.rs`).
+pub fn joined(place: u64) {
+    props::saved::joined(place);
+}
+
 /// devctl `rt`: what the devices got.
 pub fn control(args: &[&str]) -> Result<String, String> {
     match args {

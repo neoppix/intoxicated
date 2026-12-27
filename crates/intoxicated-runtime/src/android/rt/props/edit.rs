@@ -67,6 +67,17 @@ pub(super) struct Edit {
 
 impl Edit {
     pub(super) const NEW: Edit = Edit { on: false, selected: None, tool: Tool::Select, snap: true, hover: None, drag: None, undo: Vec::new(), redo: Vec::new() };
+
+    pub(super) fn dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Another scene is there: nothing chosen in it, nothing to undo.
+    pub(super) fn forget(&mut self) {
+        (self.selected, self.hover, self.drag) = (None, None, None);
+        self.undo.clear();
+        self.redo.clear();
+    }
 }
 
 const UNDO_MOST: usize = 100;
@@ -487,7 +498,7 @@ mod tests {
     }
 
     fn object() -> Object {
-        Object { name: "block".into(), model: Arc::new(block()), at: [0.0; 3], size: [2.0; 3], turn: [0.0; 3], colour: [1.0; 3], metal: 0.0, rough: 0.5 }
+        Object { name: "block".into(), from: "block".into(), model: Arc::new(block()), at: [0.0; 3], size: [2.0; 3], turn: [0.0; 3], colour: [1.0; 3], metal: 0.0, rough: 0.5 }
     }
 
     fn with(tool: Tool) -> Scene {

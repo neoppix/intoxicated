@@ -256,6 +256,9 @@ pub fn poll() {
             continue;
         }
         println!("{}", event.line());
+        if let Event::Joined { place, .. } = event {
+            crate::android::rt::joined(place);
+        }
         if event == Event::Left && close_on_leave() {
             println!("[intoxicated] game: {CLOSE_ON_LEAVE_VARIABLE} is set; closing");
             crate::android::looper::request_quit();

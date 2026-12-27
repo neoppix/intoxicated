@@ -58,6 +58,8 @@ pub(crate) fn set_setting(_name: &str, _v: f32) -> Result<(), String> {
     Err(format!("the ray tracing is not built in this client; {HOW_TO_ADD}"))
 }
 
+pub fn joined(_place: u64) {}
+
 /// devctl `rt`: not built.
 pub fn control(_args: &[&str]) -> Result<String, String> {
     Err(format!("the ray tracing is not built in this client; {HOW_TO_ADD}"))
