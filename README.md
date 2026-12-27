@@ -721,6 +721,11 @@ ray between four (devctl `rt share on|off`). `rt bench` starts the times in
 What signs and leaderboards show is reflected too, taken from the screen: only
 while the sign itself is on it. Off the screen their bare panel is reflected.
 
+Places with the engine's older light (no detailed shadow maps) get traced
+shadows too, in place of its soft blobs under characters. Where no sun reaches,
+what stands close to a surface darkens it a little. `rt sun` tells why a frame
+had no traced shadows.
+
 Reflections follow the bumps of what they lie on, from the picture the engine
 has of them: studs, planks and plaster bend them (`INTOXICATED_RT_BUMPS=0`,
 devctl `rt bumps on|off` or the menu; `bump_maps` in `rt stats`). Bumps too

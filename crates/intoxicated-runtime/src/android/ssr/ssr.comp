@@ -3155,6 +3155,22 @@ void main() {
 // Kept over frames at the same place; put on the picture by the apply.
 const float SUN_FRAMES = 16.0;
 
+// And what is close by, whatever the light: two short rays a block over the
+// half sphere, of sixteen, so that things stand on the floor where no sun
+// reaches it. 1 where nothing is within CONTACT_REACH studs.
+const float CONTACT_REACH = 5.0;
+
+float open_near(vec3 X, vec3 n, uint j, float turn) {
+    float a = turn + 2.3999632 * float(j);
+    float r2 = (float(j) + 0.5) / 16.0;
+    vec3 u = normalize(cross(n, abs(n.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 d = normalize(sqrt(r2) * (cos(a) * u + sin(a) * cross(n, u)) + sqrt(1.0 - r2) * n);
+    uint tri;
+    vec2 uv;
+    float t = trace_ray(X, d, 0.01, CONTACT_REACH, tri, uv);
+    return t > 0.0 ? t / CONTACT_REACH : 1.0;
+}
+
 // Whether point `j` of the sixteen is seen from X; `turn` turns them all.
 float sees_sun(vec3 X, vec3 to_sun, uint j, float turn) {
     float a = turn + 2.3999632 * float(j);
@@ -3186,7 +3202,7 @@ void main() {
         float dist = length(P) * g_near;
         vec3 to_sun = normalize(-frame_block[16].xyz);
         if (N != vec3(0.0)) {
-            float frames_ = 0.0, before = -1.0;
+            float frames_ = 0.0, before = -1.0, open_before = 1.0;
             vec3 rp = X - prev_pos.xyz;
             vec3 v = vec3(dot(rp, prev_right.xyz), dot(rp, prev_up.xyz), dot(rp, prev_forward.xyz));
             if (prev_camera.w > 0.0 && v.z > 0.0) {
@@ -3195,17 +3211,21 @@ void main() {
                     uvec2 at = min(uvec2(q) / grid_scale(), hs - 1u);
                     uvec2 e = odd ? sun_a[at.y * hs.x + at.x] : sun_b[at.y * hs.x + at.x];
                     vec2 old = unpackHalf2x16(e.x);
-                    if (old.y > 0.0 && abs(uintBitsToFloat(e.y) - v.z) < 0.02 * v.z + 0.05) {
+                    vec2 more = unpackHalf2x16(e.y);
+                    if (old.y > 0.0 && abs(more.x - v.z) < 0.02 * v.z + 0.05) {
                         frames_ = min(old.y, SUN_FRAMES - 1.0);
                         before = old.x;
+                        open_before = more.y;
                     }
                 }
             }
             float seen = 0.0;
+            // The points turn with the block, not with the frame.
+            float turn = 6.2831853 * float(hash(i * 7919u) & 0xffffu) / 65536.0;
+            vec3 O = X + n * (0.03 + 0.002 * dist);
+            uint half_ = frame & 7u;
+            float open_ = 0.5 * (open_near(O, n, half_, turn) + open_near(O, n, 8u + half_, turn));
             if (dot(n, to_sun) > 0.0) {
-                // The points turn with the block, not with the frame.
-                float turn = 6.2831853 * float(hash(i * 7919u) & 0xffffu) / 65536.0;
-                vec3 O = X + n * (0.03 + 0.002 * dist);
                 uint k = frame & 3u;
                 // First one near the rim, where an edge is met first.
                 seen = sees_sun(O, to_sun, 12u + k, turn);
@@ -3216,8 +3236,9 @@ void main() {
             }
             if (before >= 0.0) {
                 seen = mix(before, seen, 1.0 / (frames_ + 1.0));
+                open_ = mix(open_before, open_, 1.0 / (frames_ + 1.0));
             }
-            result = uvec2(packHalf2x16(vec2(seen, frames_ + 1.0)), floatBitsToUint(P.z * g_near));
+            result = uvec2(packHalf2x16(vec2(seen, frames_ + 1.0)), packHalf2x16(vec2(min(P.z * g_near, 60000.0), open_)));
         }
     }
     if (odd) { sun_b[i] = result; } else { sun_a[i] = result; }
@@ -3285,14 +3306,17 @@ float engine_sun(vec3 X, float grid) {
 }
 
 // The traced sun at pixel `p` (view space P, normal N): the blocks around it
-// that lie on its plane. Below 0 where there is none.
+// that lie on its plane. Below 0 where there is none. `g_open`: how open the
+// place is close by (see CONTACT_REACH), 1 where not known.
+float g_open = 1.0;
+
 float traced_sun(ivec2 p, vec3 P, vec3 N) {
     bool odd = (frame & 1u) != 0u;
     uvec2 hs = (pc.size + max(rscale, 1u) - 1u) / max(rscale, 1u);
     float s = float(max(rscale, 1u));
     vec2 g = (vec2(p) + 0.5) / s - 0.5;
     ivec2 b0 = ivec2(floor(g)) - 1;
-    float sum = 0.0, weights = 0.0;
+    float sum = 0.0, weights = 0.0, opens = 0.0;
     for (int k = 0; k < 16; ++k) {
         ivec2 b = b0 + ivec2(k & 3, k >> 2);
         if (any(greaterThanEqual(uvec2(b), hs))) {
@@ -3304,14 +3328,17 @@ float traced_sun(ivec2 p, vec3 P, vec3 N) {
             continue;
         }
         vec2 q = (vec2(b) + 0.5) * s;
-        vec3 Q = view_pos(q, g_near / max(uintBitsToFloat(e.y), 1e-3));
+        vec2 more = unpackHalf2x16(e.y);
+        vec3 Q = view_pos(q, g_near / max(more.x, 1e-3));
         float off_plane = abs(dot(N, Q - P)) / P.z;
         vec2 o = vec2(b) - g;
         // (Soft ones over a little more, as their edges are wide anyway.)
         float w = exp((sun_size > 0.0 ? -0.45 : -0.7) * dot(o, o)) * (1.0 - smoothstep(0.004, 0.02, off_plane));
         sum += w * v.x;
+        opens += w * more.y;
         weights += w;
     }
+    g_open = weights > 1e-3 ? opens / weights : 1.0;
     return weights > 1e-3 ? sum / weights : -1.0;
 }
 
@@ -3319,6 +3346,30 @@ float traced_sun(ivec2 p, vec3 P, vec3 N) {
 // one: the scene's own colour (not what it reflects) by what its light
 // becomes. Only where the engine lets some sun through, so a roof the trace
 // has not seen yet lets none in.
+// Darkens what light other than the sun's there is where something is close
+// by, and nothing that is bright itself.
+const float CONTACT = 0.75;
+
+void apply_contact(ivec2 p, vec3 P, vec3 N, vec4 r) {
+    float traced = traced_sun(p, P, N);
+    if (traced < 0.0 || g_open > 0.995 || isnan(g_open)) {
+        return;
+    }
+    vec3 n = normalize(world_dir(N));
+    vec3 X = to_world(P);
+    Placed at = placed_at(X, n);
+    vec3 sun = frame_block[15].xyz * (max(dot(n, normalize(-frame_block[16].xyz)), 0.0) * frame_block[14].w * min(traced, at.sun));
+    vec3 rest = engine_ambient(n, at.sky) + at.lamps;
+    vec3 held = rest * (1.0 - CONTACT * (1.0 - clamp(g_open, 0.0, 1.0)));
+    vec3 change = sqrt((held + sun) / max(rest + sun, vec3(1e-3)));
+    vec3 base = texelFetch(color_tex, p, 0).rgb;
+    change = mix(change, vec3(1.0), smoothstep(0.75, 0.95, max(base.r, max(base.g, base.b))));
+    base *= 1.0 - clamp(r.a, 0.0, 1.0);
+    vec4 c = unpack(imageLoad(result_img, p).r);
+    c.rgb = clamp(c.rgb + base * (change - 1.0), 0.0, 1.0);
+    imageStore(result_img, p, uvec4(pack_result(c), 0u, 0u, 0u));
+}
+
 void apply_sun(ivec2 p, vec3 P, vec3 N, vec4 r) {
     vec3 n = normalize(world_dir(N));
     vec3 X = to_world(P);
@@ -3333,9 +3384,16 @@ void apply_sun(ivec2 p, vec3 P, vec3 N, vec4 r) {
     // not find itself in its map; more so farther off, where the depth this
     // point comes from and the map are coarser.
     float lift = 0.25 + 0.004 * distance(X, cam_pos.xyz);
-    float was = clamp(engine_sun(X + n * 0.05 + to_sun * lift, at.sun), 0.0, 1.0);
+    // Not without cascades: what casts and what is under it are so close in
+    // that map that the step would lose the shadow.
+    bool plain = (pc.flags & 536870912u) != 0u;
+    float was = clamp(engine_sun(plain ? X : X + n * 0.05 + to_sun * lift, at.sun), 0.0, 1.0);
     float traced = traced_sun(p, P, N);
-    if (was < 0.01 || traced < 0.0 || isnan(was)) {
+    // How much sun may come back. Without cascades the engine's map has only
+    // characters, whose own shadows the rays draw: by the grid alone, or its
+    // soft blob would stay under the traced one.
+    float most = plain ? clamp(at.sun, 0.0, 1.0) : was;
+    if (most < 0.01 || traced < 0.0 || isnan(was)) {
         return;
     }
     if (sun_size <= 0.0 && traced > 0.01 && traced < 0.99) {
@@ -3356,8 +3414,8 @@ void apply_sun(ivec2 p, vec3 P, vec3 N, vec4 r) {
     // Where the sun grazes a surface, a round thing's flat triangles would
     // show; far away the cache ends.
     float share = smoothstep(0.05, 0.2, facing) * (1.0 - smoothstep(0.7, 1.0, distance(X, cam_pos.xyz) / SHADOW_REACH));
-    float now = mix(was, min(traced, clamp(3.0 * was, 0.0, 1.0)), share);
-    float far_ = (pc.flags & 536870912u) != 0u ? 1.0 : clamp((distance(X, frame_block[11].xyz) - frame_block[51].w) * frame_block[52].y, 0.0, 1.0);
+    float now = mix(was, min(traced, clamp(3.0 * most, 0.0, 1.0)), share);
+    float far_ = plain ? 1.0 : clamp((distance(X, frame_block[11].xyz) - frame_block[51].w) * frame_block[52].y, 0.0, 1.0);
     vec3 rest = engine_ambient(n, at.sky) + at.lamps * far_ + frame_block[17].xyz * max(-facing, 0.0);
     vec3 change = sqrt((rest + sun * now) / max(rest + sun * was, vec3(1e-3)));
     vec3 base = texelFetch(color_tex, p, 0).rgb * (1.0 - clamp(r.a, 0.0, 1.0));
@@ -3414,6 +3472,7 @@ void main() {
     }
     if ((pc.flags & 67108864u) != 0u) {
         apply_sun(p, P, N, r);
+        apply_contact(p, P, N, r);
     }
     if ((pc.flags & 16384u) == 0u) {
         return;
