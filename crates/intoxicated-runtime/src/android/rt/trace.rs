@@ -432,6 +432,27 @@ pub(crate) fn gi_scale(extent: [u32; 2], last: u32) -> u32 {
     now
 }
 
+/// The indirect light's blocks, pixels a side, set by hand: 2 to 4, 0 for
+/// by the output's size (`gi_scale`) and the budget. `INTOXICATED_RT_GI_BLOCKS`
+/// or devctl `rt gi-blocks N`; smaller is sharper and dearer.
+pub const GI_BLOCKS_ENV: &str = "INTOXICATED_RT_GI_BLOCKS";
+static GI_BLOCKS: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+
+fn parse_gi_blocks(v: &str) -> Option<u32> {
+    v.trim().parse().ok().filter(|n| matches!(n, 0 | 2..=4))
+}
+
+fn gi_blocks() -> &'static std::sync::atomic::AtomicU32 {
+    GI_BLOCKS.get_or_init(|| {
+        std::sync::atomic::AtomicU32::new(std::env::var(GI_BLOCKS_ENV).ok().and_then(|v| parse_gi_blocks(&v)).unwrap_or(0))
+    })
+}
+
+pub(crate) fn set_gi_blocks(v: &str) -> Result<(), String> {
+    gi_blocks().store(parse_gi_blocks(v).ok_or("rt gi-blocks takes 2 to 4, or 0 for by itself")?, Relaxed);
+    Ok(())
+}
+
 fn env_switch() -> &'static AtomicBool {
     ENV_ON.get_or_init(|| AtomicBool::new(std::env::var(ENV_ENV).map_or(true, |v| v.trim() != "0")))
 }
@@ -476,10 +497,10 @@ static GI_ON: OnceLock<AtomicBool> = OnceLock::new();
 
 /// How strongly the indirect light's bounces show: what the screen and the
 /// traced rays bring in (not the open sky, not Neon) is taken this many
-/// times over (`INTOXICATED_RT_GI_GAIN`, 0 to 4, 1.6 unless set; devctl
+/// times over (`INTOXICATED_RT_GI_GAIN`, 0 to 4, 2.2 unless set; devctl
 /// `rt gi-gain <x>`).
 pub const GI_GAIN_ENV: &str = "INTOXICATED_RT_GI_GAIN";
-const GI_GAIN: f32 = 1.6;
+const GI_GAIN: f32 = 2.2;
 static GI_GAIN_BITS: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
 
 fn gi_gain_bits() -> &'static std::sync::atomic::AtomicU32 {
@@ -494,11 +515,11 @@ pub(crate) fn gi_gain() -> f32 {
 }
 
 /// How strongly Neon lights the indirect light, times its engine brightness
-/// (`INTOXICATED_RT_NEON_GAIN`, 0 to 4, 1 unless set; devctl `rt
+/// (`INTOXICATED_RT_NEON_GAIN`, 0 to 4, 1.6 unless set; devctl `rt
 /// neon-gain <x>`). It was a fixed half before, which the owner found weak
 /// beside the vending machines' panels.
 pub const NEON_GAIN_ENV: &str = "INTOXICATED_RT_NEON_GAIN";
-const NEON_GAIN: f32 = 1.0;
+const NEON_GAIN: f32 = 1.6;
 static NEON_GAIN_BITS: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
 
 fn neon_gain_bits() -> &'static std::sync::atomic::AtomicU32 {
@@ -1517,7 +1538,11 @@ pub(crate) fn record(
     // 4 above: coarser blocks showed as steps (the owner, 5 by 5 at
     // 3440x1440).
     let gi_most = if g.gi_base <= 3 { 3 } else { 4 };
-    let scales = (rscale, (g.gi_base + g.coarser).min(gi_most));
+    let gi_side = match gi_blocks().load(Relaxed) {
+        0 => (g.gi_base + g.coarser).min(gi_most),
+        n => n,
+    };
+    let scales = (rscale, gi_side);
     let previous = g.scales;
     g.scales = scales;
     st.stats.scales = scales;

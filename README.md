@@ -680,11 +680,12 @@ continues as one traced ray into an open sector: a hit the screen shows takes
 its light from the screen, any other hit is lit as the engine lights it, and
 open sky gives the engine's own ambient from that side (the sky's colour on
 the screen, taken as light, washed open places out). The Neon light is added
-as above, at its full engine brightness (`INTOXICATED_RT_NEON_GAIN`, 1 unless
+as above, at its full engine brightness (`INTOXICATED_RT_NEON_GAIN`, 1.6 unless
 set, 0 to 4; devctl `rt neon-gain <x>`). The bounces count
-`INTOXICATED_RT_GI_GAIN` times over (1.6 unless set, 0 to 4; devctl `rt
-gi-gain <x>`). The point a block traces from moves over its block from frame
-to frame. The result is gathered over up to 32
+`INTOXICATED_RT_GI_GAIN` times over (2.2 unless set, 0 to 4; devctl `rt
+gi-gain <x>`). Smaller blocks are sharper and take longer
+(`INTOXICATED_RT_GI_BLOCKS` or devctl `rt gi-blocks`, 2 to 4, 0 for by itself). The point a block traces from moves over its block from frame
+to frame. The result is gathered over up to 48
 frames at the same point in the world (sooner forgotten when the light there
 changes), smoothed by three a-trous filter passes that stop at edges in depth
 and normal and between light and dark (guided by the noise measured at each

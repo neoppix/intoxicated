@@ -1504,6 +1504,15 @@ void learn_colour(uint slot, vec3 screen, vec3 n, vec3 Hw) {
 float g_hit_t = 60000.0;
 
 // `flat_`: the triangle's own normal, where N is the round surface's.
+// Emitted light `lin` (linear, before the exposure) as the screen shows it,
+// but kept above white: the colour capped channel by channel as the engine
+// caps it, times how far the strongest is over white (4 at most). Uncapped,
+// a white lamp of slightly more green reflected green.
+vec3 glowing(vec3 lin) {
+    vec3 c = sqrt(max(lin * frame_block[20].y, vec3(0.0)));
+    return min(c, vec3(1.0)) * clamp(max(c.r, max(c.g, c.b)), 1.0, 4.0);
+}
+
 // The engine's sky in world direction d, as the screen shows its colours.
 vec3 engine_sky(vec3 d) {
     vec3 at = frame_block[58].x != 2.0 ? mat3(frame_block[58].xyz, frame_block[59].xyz, frame_block[60].xyz) * d : d;
@@ -1563,7 +1572,7 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
         far_ += t;
         own = hit_colour(tri, uv, far_ * float(2u << min(b, 2u)));
         if (emits(tri)) {
-            own = sqrt(clamp(emission_of(tri, own) * frame_block[20].y, 0.0, 16.0));
+            own = glowing(emission_of(tri, own));
         } else {
             vec3 hn = hit_normal(tri, uv, D);
             vec3 lin = lit_linear(own, hn, X, round_lift(tri, uv, X, hn));
@@ -1682,7 +1691,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         // percent of reflection at a steep angle shows it glowing, where a
         // white of 1 would leave it dull grey. Held to 16 before the
         // exposure's square root.
-        own = sqrt(clamp(emission_of(tri, own) * frame_block[20].y, 0.0, 16.0));
+        own = glowing(emission_of(tri, own));
     } else if ((pc.flags & 12288u) == 12288u) {
         // Lit (flags bit 13, with the engine's light bound, bit 12; bits 8
         // to 11 are the colour format's): the hit's
@@ -2196,18 +2205,25 @@ void main() {
     // LIGHTS pass), in view or not.
     L += neon_gain * tile_light(uvec2(p), Xo, n);
     L = min(L, vec3(32.0));
-    // Accumulated over up to 32 frames, with the first two moments of its
+    // Accumulated over up to 48 frames, with the first two moments of its
     // brightness for the filter's variance. A sample far outside what the
     // history's moments allow (the light changed) halves the history, so it
     // follows sooner (history clamping, by its weight).
     float l = dot(L, vec3(0.2126, 0.7152, 0.0722));
     if (frames >= 4.0) {
         float sd = sqrt(max(moments_old.y - moments_old.x * moments_old.x, 0.0));
-        if (abs(l - moments_old.x) > 4.0 * sd + 0.1 * moments_old.x + 0.02) {
+        float far_ = 4.0 * sd + 0.1 * moments_old.x + 0.02;
+        if (abs(l - moments_old.x) > far_) {
             frames = max(0.5 * frames, 1.0);
+            // One bright ray is held to what the history allows, so it does
+            // not flash; light that stays on raises the history itself.
+            if (l > moments_old.x + far_) {
+                L *= (moments_old.x + far_) / l;
+                l = moments_old.x + far_;
+            }
         }
     }
-    frames = min(frames + 1.0, 32.0);
+    frames = min(frames + 1.0, 48.0);
     acc = mix(old, L, 1.0 / frames);
     moments = mix(moments_old, vec2(l, l * l), 1.0 / frames);
     }
@@ -2991,7 +3007,9 @@ void main() {
     vec3 ambient = engine_ambient(n, at.sky);
     vec3 to_sun = -frame_block[16].xyz;
     vec3 light = ambient + at.lamps + frame_block[15].xyz * max(dot(n, to_sun), 0.0) + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
-    vec3 albedo = lin / max(light, vec3(0.02));
+    // At most white: what is brighter gives off light itself, and a Neon
+    // part took on far too much of its neighbours'.
+    vec3 albedo = min(lin / max(light, vec3(0.02)), vec3(1.0));
     // Never darker than 70% (a corner darkens, a room does not go dim).
     vec3 now = max(lin + albedo * (indirect - ambient), 0.7 * lin);
     vec3 shown = sqrt(max(now * exposure_, vec3(0.0)));

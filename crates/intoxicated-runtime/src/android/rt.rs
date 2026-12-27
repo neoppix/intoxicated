@@ -553,6 +553,10 @@ pub fn control(args: &[&str]) -> Result<String, String> {
             trace::set_gi_gain(v.parse::<f32>().map_err(|_| format!("not a number: {v}"))?)?;
             Ok(trace::stats_line())
         }
+        ["gi-blocks", v] => {
+            trace::set_gi_blocks(v)?;
+            Ok(trace::stats_line())
+        }
         ["neon-gain", v] => {
             trace::set_neon_gain(v.parse::<f32>().map_err(|_| format!("not a number: {v}"))?)?;
             Ok(trace::stats_line())
