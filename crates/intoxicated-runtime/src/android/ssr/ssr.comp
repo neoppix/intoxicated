@@ -1764,11 +1764,22 @@ vec3 bumped(uint tri, vec2 uv, float t, vec3 n) {
     return dot(r, r) > 1e-6 && !any(isnan(r)) ? normalize(r) : n;
 }
 
+// How much this pixel's rays scatter: x by its roughness, y by its bumps
+// too, 0 to 1. Kept with the block for the upsample and the history.
+vec2 g_scatter = vec2(0.0);
+
+float pack_scatter(bool curved) {
+    ivec2 v = ivec2(round(clamp(g_scatter, 0.0, 1.0) * 7.0));
+    return float((curved ? 64 : 0) + v.x * 8 + v.y);
+}
+
 vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
     g_hit_t = 60000.0;
     vec3 V = normalize(P);
     if ((pc.flags & 134217728u) != 0u && g_own_tri != NO_PIXEL) {
-        vec3 b = bumped(g_own_tri, g_own_uv, length(P) * g_near, normalize(world_dir(N)));
+        vec3 n0 = normalize(world_dir(N));
+        vec3 b = bumped(g_own_tri, g_own_uv, length(P) * g_near, n0);
+        g_scatter.y = smoothstep(0.002, 0.05, 1.0 - dot(b, n0));
         N = normalize(vec3(dot(b, right.xyz), dot(b, up.xyz), dot(b, forward.xyz)));
     }
     float cos_v = clamp(dot(-V, N), 0.0, 1.0);
@@ -1805,12 +1816,16 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
     }
     vec3 R = reflect(V, N);
     if (rough > 0.05) {
+        g_scatter.x = smoothstep(0.05, 0.5, rough);
         // A rough surface scatters: the ray leaves it a little aside, anew
         // each frame, which the history evens out to a blur that grows with
         // the distance to what it shows.
-        uint h = hash(uint(p.y) * 8191u + uint(p.x) + frame * 15731u);
-        float a = 6.2831853 * float(h & 0xffffu) / 65536.0;
-        float r = 0.3 * rough * rough * sqrt(float(h >> 16) / 65536.0);
+        // (An even walk over the lobe, begun elsewhere by each block, so few
+        // frames cover all of it.)
+        uint h = hash(uint(p.y / 2) * 8191u + uint(p.x / 2));
+        vec2 at = fract(vec2(h & 0xffffu, h >> 16) / 65536.0 + float(frame & 4095u) * vec2(0.7548777, 0.5698403));
+        float a = 6.2831853 * at.x;
+        float r = 0.3 * rough * rough * sqrt(at.y);
         vec3 u = normalize(cross(R, abs(R.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
         R = normalize(R + r * (cos(a) * u + sin(a) * cross(R, u)));
     }
@@ -1994,6 +2009,17 @@ vec4 debug_view(vec3 n) {
         return vec4(1.0, 0.0, 1.0, 1.0);
     }
     return vec4(g_source > 1.5 ? vec3(0.0, 1.0, 0.0) : g_source > 0.5 ? vec3(1.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), 1.0);
+}
+
+// A block's fourth word, its second half: whether it lies on a curved mesh,
+// and how its rays scatter (by roughness, by bumps, 0 to 1 in sevenths).
+bool block_curved(uint w) {
+    return unpackHalf2x16(w).y > 63.5;
+}
+
+vec2 block_scatter(uint w) {
+    int v = int(unpackHalf2x16(w).y + 0.5) & 63;
+    return vec2(v >> 3, v & 7) / 7.0;
 }
 
 // The pixel of block `b` (s by s pixels) its ray leaves from: the first of
@@ -2864,14 +2890,16 @@ void main() {
         mv = vec4(0.0);
     }
     bool moving = dot(mv.xyz, mv.xyz) > 1e-4;
-    vec3 Y = mix(X + V * th, X, clamp(pc.roughness * 2.0, 0.0, 1.0)) - mv.xyz;
+    vec2 scatter = block_scatter(blocks[hb.y * hs.x + hb.x].w);
+    float loose = max(scatter.x, scatter.y);
+    vec3 Y = mix(X + V * th, X, clamp(pc.roughness * 2.0 + scatter.x, 0.0, 1.0)) - mv.xyz;
     float frames = 0.0;
     vec4 hist = vec4(0.0);
     float camera_turn = 1.0 - dot(forward.xyz, prev_forward.xyz);
     float moved = distance(cam_pos.xyz, prev_pos.xyz);
-    float most = mix(12.0, 3.0, max(smoothstep(0.0002, 0.004, camera_turn), smoothstep(0.05, 1.0, moved)));
+    float most = mix(mix(12.0, 40.0, scatter.x), mix(3.0, 12.0, scatter.x), max(smoothstep(0.0002, 0.004, camera_turn), smoothstep(0.05, 1.0, moved)));
     if (moving) {
-        most = min(most, 3.0);
+        most = min(most, mix(3.0, 8.0, scatter.x));
     }
     if (prev_camera.w > 0.0) {
         // Where the surface point was on the screen, and its depth then.
@@ -2889,7 +2917,9 @@ void main() {
                 vec2 ty = unpackHalf2x16(ey.w);
                 float ty_ = ty.x;
                 bool same_surface = abs(zs - vs.z) < 0.02 * vs.z + 0.05;
-                bool same_hit = abs(min(ty_, far_) - th) < 0.15 * th + 1.0;
+                // (Rays that scatter hit something else each frame: no sign
+                // that what is kept is old.)
+                bool same_hit = loose > 0.1 || abs(min(ty_, far_) - th) < 0.15 * th + 1.0;
                 if (same_surface && same_hit && ty.y > 0.0) {
                     hist = vec4(unpackHalf2x16(ey.x), unpackHalf2x16(ey.y));
                     frames = ty.y;
@@ -2903,7 +2933,7 @@ void main() {
     vec4 o = cur;
     if (frames > 0.0) {
         // Held inside what the neighbourhood shows now, a little widened.
-        vec3 pad = 0.1 * (hi - lo) + vec3(0.002);
+        vec3 pad = mix(0.1, 1.0, loose) * (hi - lo) + vec3(mix(0.002, 0.03, loose));
         vec3 y = clamp(ycocg(hist.rgb), lo - pad, hi + pad);
         vec3 rgb = vec3(y.x + y.y - y.z, y.x + y.z, y.x - y.y - y.z);
         hist = vec4(rgb, clamp(hist.a, alo - 0.02, ahi + 0.02));
@@ -3470,7 +3500,7 @@ void main() {
     block_motion[i] = uvec2(packHalf2x16(g_own_motion.xy), packHalf2x16(g_own_motion.zw));
     // The history is kept per pixel (RTEMPORAL); here the hit distance
     // for its reprojection, and whether the block is on a curved mesh.
-    blocks[i] = uvec4(packHalf2x16(r.rg), packHalf2x16(r.ba), from, packHalf2x16(vec2(min(g_hit_t, 60000.0), curved ? 1.0 : 0.0)));
+    blocks[i] = uvec4(packHalf2x16(r.rg), packHalf2x16(r.ba), from, packHalf2x16(vec2(min(g_hit_t, 60000.0), pack_scatter(curved))));
 }
 
 #else
@@ -3505,13 +3535,18 @@ void main() {
             uvec2 hs = half_size();
             float s_ = float(grid_scale());
             ivec2 b0 = p / int(grid_scale());
-            vec4 samples[9];
-            float ks[9];
+            // Where the surface is rough, more blocks and farther ones: what
+            // it reflects is a blur there, and this evens its noise out.
+            float scatter = block_scatter(blocks[min(uint(b0.y), hs.y - 1u) * hs.x + min(uint(b0.x), hs.x - 1u)].w).x;
+            float wide = 1.5 * s_ * (1.0 + 2.0 * scatter);
+            int side = scatter > 0.1 ? 7 : 3;
+            vec4 samples[49];
+            float ks[49];
             float weights = 0.0, mean = 0.0;
-            for (int n = 0; n < 9; ++n) {
+            for (int n = 0; n < side * side; ++n) {
                 ks[n] = 0.0;
                 samples[n] = vec4(0.0);
-                ivec2 b = b0 + ivec2(n % 3 - 1, n / 3 - 1);
+                ivec2 b = b0 + ivec2(n % side, n / side) - side / 2;
                 if (any(greaterThanEqual(uvec2(b), hs))) {
                     continue;
                 }
@@ -3522,7 +3557,7 @@ void main() {
                 ivec2 q = ivec2(e.z & 0xffffu, e.z >> 16);
                 vec3 Q = view_pos(vec2(q) + 0.5, depth_at(q));
                 float off_plane = abs(dot(N, Q - P)) / P.z;
-                float k = (1.0 - smoothstep(0.004, 0.02, off_plane)) * max(1.0 - length(vec2(q - p)) / (1.5 * s_), 0.0);
+                float k = (1.0 - smoothstep(0.004, 0.02, off_plane)) * max(1.0 - length(vec2(q - p)) / wide, 0.0);
                 if (k > 0.0) {
                     samples[n] = vec4(unpackHalf2x16(e.x), unpackHalf2x16(e.y));
                     ks[n] = k;
@@ -3536,9 +3571,9 @@ void main() {
             // turning more than about 5 degrees), the pixel traces its own
             // ray instead: a 2 by 2 block is too coarse there. At most
             // FULL_RATE_MAX pixels a frame.
-            if (P.z * g_near < 24.0 && g_fit && (pc.flags & 32768u) != 0u) {
+            if (scatter < 0.3 && P.z * g_near < 24.0 && g_fit && (pc.flags & 32768u) != 0u) {
                 uvec4 own = blocks[uint(b0.y) * hs.x + uint(b0.x)];
-                bool curved = unpackHalf2x16(own.w).y > 0.5 || dot(smoothed(p, P, N), N) < 0.996;
+                bool curved = block_curved(own.w) || dot(smoothed(p, P, N), N) < 0.996;
                 if (curved && atomicAdd(full_rate, 1u) < FULL_RATE_MAX) {
                     vec3 n = surface_normal(p, P, N);
                     uint view_ = (pc.flags >> 6) & 3u;
@@ -3553,9 +3588,9 @@ void main() {
                 // A ray that slipped through a gap the others did not (a
                 // lattice, a thin pole) is held to twice its neighbours'
                 // brightness, so it does not show as a flickering speck.
-                float cap = 2.0 * mean / weights + 0.02;
+                float cap = mix(2.0, 1.3, scatter) * mean / weights + 0.02;
                 vec4 sum = vec4(0.0);
-                for (int n = 0; n < 9; ++n) {
+                for (int n = 0; n < side * side; ++n) {
                     float l = dot(samples[n].rgb, vec3(0.2126, 0.7152, 0.0722));
                     vec4 v = samples[n];
                     if (l > cap) {
