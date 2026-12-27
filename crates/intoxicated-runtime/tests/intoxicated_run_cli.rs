@@ -205,7 +205,7 @@ fn print_ssr_looks_prints_the_knobs_and_looks_and_nothing_else() {
     assert_eq!(doc["look_env"], "INTOXICATED_SSR_LOOK");
     assert_eq!(doc["default_look"], "competitive");
     let looks: Vec<&str> = doc["looks"].as_array().unwrap().iter().map(|l| l["name"].as_str().unwrap()).collect();
-    assert_eq!(looks, ["competitive", "wet_road", "clean_mirror", "chrome", "puddles", "glossy"]);
+    assert_eq!(looks, ["competitive", "wet_road", "clean_mirror", "chrome", "polished", "puddles", "glossy"]);
     let knobs = doc["knobs"].as_array().unwrap();
     assert!(knobs.iter().all(|k| k["env"].as_str().unwrap().starts_with("INTOXICATED_SSR_")));
     // The environment does not change the table: it is the client's own, not

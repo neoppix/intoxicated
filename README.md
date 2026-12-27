@@ -333,7 +333,7 @@ switched on one by one, or all at once with a mode:
 | Bloom | `INTOXICATED_BLOOM=1` | a glow around bright lights and neon |
 | Lens | `INTOXICATED_LENS=1` | chromatic aberration, a vignette, a halo round bright areas |
 | Sharpen | `INTOXICATED_SHARPEN=1` | contrast adaptive sharpening |
-| Modes | `INTOXICATED_SHADERS_MODE=competitive`, `cinematic` or `showcase` | every effect at once, from a playable or a clip look to every surface a mirror |
+| Modes | `INTOXICATED_SHADERS_MODE=competitive`, `cinematic` or `showcase` | every effect at once, from a playable or a clip look to every surface polished |
 
 The settings app's Shaders page sets all of this. The effects are optional:
 the installer asks whether to build them in (no by default), and a client
@@ -353,7 +353,7 @@ sharp mirror. Competitive keeps the reflected colours. Set
 `INTOXICATED_SSR_KEEP_COLOUR=0.5` for the previous surface tint. Both SSR
 and RT exclude foreground samples when blurring visible sky reflections.
 `INTOXICATED_SSR_LOOK` starts from another named look
-(`competitive`, `wet_road`, `clean_mirror`, `chrome`, `puddles` or `glossy`), and every
+(`competitive`, `wet_road`, `clean_mirror`, `chrome`, `polished`, `puddles` or `glossy`), and every
 look is a switch of its own (`INTOXICATED_SSR_INTENSITY`, `_ROUGHNESS`,
 `_FRESNEL`, `_UP_ONLY`, `_UP_THRESHOLD`, `_MAX_DISTANCE`, `_EDGE_FADE`,
 `_DARKEN`, `_TINT`, `_KEEP_COLOUR` and more; `--help` lists them with their

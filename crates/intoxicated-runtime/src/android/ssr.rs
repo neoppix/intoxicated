@@ -279,7 +279,7 @@ const NOT_A_LOOK: [&str; 3] = ["steps", "thickness", "fov"];
 /// The looks, the default first. Only the default was tuned in game, on
 /// Timebomb Duels; the others are starting points whose look is INFERRED
 /// (`ssr look wet_road` was applied live there, not judged).
-pub(crate) const LOOKS: [Look; 6] = [
+pub(crate) const LOOKS: [Look; 7] = [
     Look {
         name: "competitive",
         description: "Faint and soft, on floors only: depth without drawing the eye. Tuned for competitive play.",
@@ -308,6 +308,11 @@ pub(crate) const LOOKS: [Look; 6] = [
         values: &[("intensity", [0.95; 3]), ("roughness", [0.0; 3]), ("fresnel", [0.35; 3]), ("up_only", [0.0; 3]), ("keep_colour", [0.0; 3])],
     },
     Look {
+        name: "polished",
+        description: "Every surface polished, walls too: faint from straight on, clear at a low angle.",
+        values: &[("intensity", [0.6; 3]), ("roughness", [0.05; 3]), ("fresnel", [0.8; 3]), ("up_only", [0.0; 3]), ("keep_colour", [0.2; 3])],
+    },
+    Look {
         name: "puddles",
         description: "Only the flattest floors, darkened, with a strong and fairly clear reflection.",
         values: &[
@@ -328,7 +333,7 @@ pub(crate) const LOOKS: [Look; 6] = [
 
 pub(crate) const USAGE: &str = "ssr on|off|stats|get|reset|look <name>|intensity <0..1>|set <name> <value>; names: \
      intensity roughness fresnel up_only up_threshold max_distance edge_fade darken tint steps thickness fov keep_colour; \
-     looks: competitive wet_road clean_mirror chrome puddles glossy";
+     looks: competitive wet_road clean_mirror chrome polished puddles glossy";
 
 /// One of the effects recorded before the swapchain pass: its switch, its
 /// knobs and looks and where their values live. [`SSR`] here,
@@ -430,8 +435,8 @@ pub(crate) const MODES: [Mode; 4] = [
     Mode {
         name: "showcase",
         title: "Showcase",
-        description: "For showing off: every surface a mirror, strong glow and sharpening, everything in focus.",
-        effects: [(true, "chrome"), (false, "playable"), (true, "neon"), (false, "subtle"), (true, "crunchy")],
+        description: "For showing off: every surface polished, clearest at a low angle, a soft glow, everything in focus.",
+        effects: [(true, "polished"), (false, "playable"), (true, "soft"), (false, "subtle"), (true, "light")],
     },
 ];
 
@@ -3675,7 +3680,7 @@ mod tests {
         assert_eq!((p.edge_fade, p.thickness), (EDGE_FADE, 0.06));
         let s = parse_settings(|name| (name == LOOK_ENV).then(|| "shiny".to_string()));
         assert_eq!(s.values, KNOBS.iter().map(|k| k.default).collect::<Vec<_>>());
-        assert!(s.warnings[0].contains("is not a look (competitive wet_road clean_mirror chrome puddles glossy)"), "{:?}", s.warnings);
+        assert!(s.warnings[0].contains("is not a look (competitive wet_road clean_mirror chrome polished puddles glossy)"), "{:?}", s.warnings);
     }
 
     #[test]
