@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Fix a crash two minutes into a game with a forced low graphics quality, as
+  the Potato and Lowest presets set it.
+
 ## v0.1.0-alpha.1
 
 First source pre-release of Intoxicated for FreeBSD 14.4-RELEASE amd64.

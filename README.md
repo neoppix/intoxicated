@@ -853,6 +853,11 @@ What clients on different profiles share, and how it is kept safe:
 - A pause of about 3.3 s can occur even while idle in a lobby with all
   effects disabled. In Timebomb Duels this happened about 42 s after startup
   on Hyprland with XWayland. The cause is still under investigation.
+- While `DFIntDebugFRMQualityLevelOverride` is set, as in most graphics
+  presets, the client also saves that level as the in-game graphics quality,
+  because a large jump at Roblox's two-minute settings reload crashed the
+  game. Your own level returns on the first start without the flag. On a new
+  profile this only works once Roblox has written its settings file.
 - Microphone support is experimental. Two-way voice remains unverified.
 - Game controllers are not supported yet: the old
   support read Linux-only joystick paths and never found a device on FreeBSD,
