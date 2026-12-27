@@ -1975,6 +1975,9 @@ pub(crate) fn record(
     // Grown since then: two pixels a side.
     let fine = if grid_count(extent, block_size()) > g.block_room { 2 } else { block_size() };
     let rscale = if soft_on() { SOFT_BLOCK } else { fine };
+    // The shadows' blocks: never one pixel, which took 28 ms at 3440x1440 for
+    // soft ones; the edges of sharp ones have a ray for every pixel anyway.
+    let sun_side = fine.max(2);
     if grid_count(extent, fine) > g.block_room || grid_count(extent, LIGHT_TILE) > g.tile_room {
         return Err(format!("the scene ({}x{}) is larger than the trace has room for", extent[0], extent[1]));
     }
@@ -2130,7 +2133,7 @@ pub(crate) fn record(
         (f.cmd_fill_buffer)(cmd, g.refl[0].buffer, 0, REFL_BYTES * g.pixel_room, 0);
         (f.cmd_fill_buffer)(cmd, g.refl[1].buffer, 0, REFL_BYTES * g.pixel_room, 0);
     }
-    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SUN_SCALE, 4, fine);
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SUN_SCALE, 4, sun_side);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES, 4, scales.0);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 4, 4, scales.1);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 12, 4, gi_gain().to_bits());
@@ -2434,7 +2437,7 @@ pub(crate) fn record(
         let s = match pipeline {
             GI | GI_FILTER => scales.1,
             ENV => 2,
-            SUN => fine,
+            SUN => sun_side,
             _ => scales.0,
         };
         (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[pipeline]);
@@ -2717,7 +2720,7 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shadows={} sun_map={} surface_maps={} bump_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} trace_p10={:.3} rays_p10={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shadows={} sun_map={} surface_maps={} bump_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} trace_p10={:.3} rays_p10={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} parts_p10={} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         if shadows_on() { "on" } else { "off" },
@@ -2766,6 +2769,7 @@ pub(crate) fn stats_line() -> String {
         p95(&s.parts_ms[3]),
         mean(&s.parts_ms[4]),
         mean(&s.parts_ms[5]),
+        s.parts_ms.iter().map(|q| format!("{:.2}", p10(q))).collect::<Vec<_>>().join("/"),
         s.build_ms.len(),
         s.last_skip.as_ref().map_or(String::new(), |w| format!(" last_skip={w:?}"))
     )

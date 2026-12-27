@@ -2533,7 +2533,9 @@ void main() {
     }
     vec3 acc = old;
     vec2 moments = moments_old;
-    if (frames < 1.0 || ((uint(b.x + b.y) + frame) & 1u) == 0u) {
+    // Every second block a frame, and one in four where it has long settled.
+    bool turn_ = frames >= 32.0 && !moving ? ((uint(b.x) & 1u) + 2u * (uint(b.y) & 1u) + frame & 3u) == 0u : ((uint(b.x + b.y) + frame) & 1u) == 0u;
+    if (frames < 1.0 || turn_) {
     float exposure_ = max(frame_block[20].y, 1e-3);
     uint h = hash(i * 9781u + frame * 6271u);
     float jitter = float(h & 0xffffu) / 65536.0;
@@ -3640,11 +3642,22 @@ void main() {
             ivec3 c = ivec3(floor((X + n * 0.37 * cell) / cell));
             float turn = 6.2831853 * float(hash(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(c.z) * 83492791u) & 0xffffu) / 65536.0;
             vec3 O = X + n * (0.03 + 0.002 * dist);
-            uint half_ = frame & 7u;
+            // Where nothing changed for long, one block in four asks a frame, in
+            // turn, and the others keep what they have: this was the dearest
+            // part of all. What moves flags the blocks beside it (`moved`).
+            bool settled = frames_ >= SUN_FRAMES - 1.0 && !moved;
+            if (settled && ((uint(b.x) & 1u) + 2u * (uint(b.y) & 1u) + frame & 3u) != 0u) {
+                result = uvec2(packHalf2x16(vec2(before, frames_ + 1.0)), packHalf2x16(vec2(min(P.z * g_near, 60000.0), open_before)));
+                if (odd) { sun_b[i] = result; } else { sun_a[i] = result; }
+                return;
+            }
+            // (Its turns come every fourth frame: the other points then.)
+            uint round_ = settled ? frame >> 2 : frame;
+            uint half_ = round_ & 7u;
             float open_ = 0.5 * (open_near(O, n, half_, turn) + open_near(O, n, 8u + half_, turn));
             bool whole = false;
             if (dot(n, to_sun) > 0.0) {
-                uint k = frame & 3u;
+                uint k = round_ & 3u;
                 // First one near the rim, where an edge is met first.
                 seen = sees_sun(O, to_sun, 12u + k, turn);
                 bool agreed = frames_ >= 8.0 && !moved && abs(before - seen) < 0.004;
