@@ -1911,6 +1911,9 @@ struct Output {
     /// the ray-traced reflections (see `copy_opaque`), in the scene
     /// colour's format.
     opaque: Owned,
+    /// The owner's own objects as drawn, and how much of the pixel they
+    /// cover (`rt::props`).
+    props: Owned,
     colour_format: u32,
     post: Option<post::PostImages>,
     extent: [u32; 2],
@@ -1983,6 +1986,7 @@ impl Gpu {
         self.destroy_owned(&o.trace);
         self.destroy_owned(&o.result);
         self.destroy_owned(&o.opaque);
+        self.destroy_owned(&o.props);
         if let Some(p) = &o.post {
             self.destroy_post_images(p);
         }
@@ -2075,6 +2079,7 @@ impl Gpu {
             trace: Owned::default(),
             result: Owned::default(),
             opaque: Owned::default(),
+            props: Owned::default(),
             colour_format,
             post: None,
             extent,
@@ -2084,6 +2089,7 @@ impl Gpu {
             .and_then(|()| self.make_image(&mut o.trace, extent, FORMAT_R16G16B16A16_SFLOAT, USAGE_STORAGE | USAGE_SAMPLED))
             .and_then(|()| self.make_image(&mut o.result, extent, FORMAT_R32_UINT, USAGE_STORAGE | USAGE_TRANSFER_SRC))
             .and_then(|()| self.make_image(&mut o.opaque, extent, colour_format, USAGE_SAMPLED | USAGE_TRANSFER_DST))
+            .and_then(|()| self.make_image(&mut o.props, extent, FORMAT_R16G16B16A16_SFLOAT, USAGE_STORAGE | USAGE_SAMPLED))
             .and_then(|()| {
                 if post {
                     o.post = Some(self.make_post_images(extent)?);
@@ -2153,8 +2159,8 @@ impl Gpu {
         if let Some(&s) = self.sets.get(&key) {
             return Ok(s);
         }
-        let (depth_copy, trace, opaque) = match &self.output {
-            Some(o) if o.result.view == key.output => (o.depth.view, o.trace.view, o.opaque.view),
+        let (depth_copy, trace, opaque, props) = match &self.output {
+            Some(o) if o.result.view == key.output => (o.depth.view, o.trace.view, o.opaque.view, o.props.view),
             _ => return Err("the descriptor set names images of ours that are gone".into()),
         };
         let none = std::ptr::null();
@@ -2172,7 +2178,7 @@ impl Gpu {
         }
         // 0 the engine's colour, 1 its depth, 2 our depth copy, 3 our result,
         // 4 the trace written, 5 the same read filtered and 6 the opaque
-        // world's colour.
+        // world's colour, 7 and 8 the owner's own objects written and read.
         let images = [
             DescriptorImageInfo { sampler: self.sampler_linear, view: self.views[&key.color], layout: key.color_layout as i32 },
             DescriptorImageInfo { sampler: self.sampler_nearest, view: self.views[&key.depth], layout: key.depth_layout as i32 },
@@ -2181,6 +2187,8 @@ impl Gpu {
             DescriptorImageInfo { sampler: 0, view: trace, layout: LAYOUT_GENERAL as i32 },
             DescriptorImageInfo { sampler: self.sampler_linear, view: trace, layout: LAYOUT_GENERAL as i32 },
             DescriptorImageInfo { sampler: self.sampler_linear, view: opaque, layout: LAYOUT_SHADER_READ_ONLY as i32 },
+            DescriptorImageInfo { sampler: 0, view: props, layout: LAYOUT_GENERAL as i32 },
+            DescriptorImageInfo { sampler: self.sampler_nearest, view: props, layout: LAYOUT_GENERAL as i32 },
         ];
         let write = |binding: u32, kind: u32| WriteDescriptorSet {
             s_type: ST_WRITE_DESCRIPTOR_SET,
@@ -2202,6 +2210,8 @@ impl Gpu {
             write(4, DESCRIPTOR_STORAGE_IMAGE),
             write(5, DESCRIPTOR_COMBINED_IMAGE_SAMPLER),
             write(6, DESCRIPTOR_COMBINED_IMAGE_SAMPLER),
+            write(7, DESCRIPTOR_STORAGE_IMAGE),
+            write(8, DESCRIPTOR_COMBINED_IMAGE_SAMPLER),
         ];
         (self.fns.update_descriptor_sets)(self.dev(), writes.len() as u32, writes.as_ptr(), 0, none);
         self.sets.insert(key, set);
@@ -2386,6 +2396,8 @@ fn build(g: &mut Gpu) -> Result<(), String> {
         binding(4, DESCRIPTOR_STORAGE_IMAGE),
         binding(5, DESCRIPTOR_COMBINED_IMAGE_SAMPLER),
         binding(6, DESCRIPTOR_COMBINED_IMAGE_SAMPLER),
+        binding(7, DESCRIPTOR_STORAGE_IMAGE),
+        binding(8, DESCRIPTOR_COMBINED_IMAGE_SAMPLER),
     ];
     let layout = DescriptorSetLayoutCreateInfo {
         s_type: ST_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -2435,8 +2447,8 @@ fn build(g: &mut Gpu) -> Result<(), String> {
         check((f.create_compute_pipelines)(d, 0, 1, &pipeline, none, &mut g.pipelines[i]), "vkCreateComputePipelines")?;
     }
     let sizes = [
-        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: 4 * MAX_SETS },
-        DescriptorPoolSize { kind: DESCRIPTOR_STORAGE_IMAGE, count: 3 * MAX_SETS },
+        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: 5 * MAX_SETS },
+        DescriptorPoolSize { kind: DESCRIPTOR_STORAGE_IMAGE, count: 4 * MAX_SETS },
     ];
     let pool = DescriptorPoolCreateInfo {
         s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
@@ -2557,7 +2569,7 @@ fn record(
     })?;
     let fresh_focus = if dof { post::focus_layout(g) } else { None };
     let o = g.output.as_ref().ok_or("no output image")?;
-    let (out_image, copy_image, trace_image) = (o.result.image, o.depth.image, o.trace.image);
+    let (out_image, copy_image, trace_image, prop_image) = (o.result.image, o.depth.image, o.trace.image, o.props.image);
     let post_images: Vec<u64> = o.post.iter().flat_map(|p| p.images()).collect();
     let fns = &g.fns;
     let none = std::ptr::null();
@@ -2592,6 +2604,7 @@ fn record(
         image_barrier(out_image, LAYOUT_UNDEFINED, LAYOUT_GENERAL, 0, ACCESS_SHADER_WRITE, ASPECT_COLOR),
         image_barrier(copy_image, LAYOUT_UNDEFINED, LAYOUT_GENERAL, 0, ACCESS_SHADER_WRITE, ASPECT_COLOR),
         image_barrier(trace_image, LAYOUT_UNDEFINED, LAYOUT_GENERAL, 0, ACCESS_SHADER_WRITE, ASPECT_COLOR),
+        image_barrier(prop_image, LAYOUT_UNDEFINED, LAYOUT_GENERAL, 0, ACCESS_SHADER_WRITE, ASPECT_COLOR),
     ];
     for &image in &post_images {
         before.push(image_barrier(image, LAYOUT_UNDEFINED, LAYOUT_GENERAL, 0, ACCESS_SHADER_WRITE, ASPECT_COLOR));
@@ -4070,7 +4083,7 @@ mod tests {
                 .collect()
         };
         // The same list as build.rs's `SHADERS`.
-        let shaders: [(&str, &str, &[&str]); 37] = [
+        let shaders: [(&str, &str, &[&str]); 38] = [
             ("depth_capture/resolve.comp", "depth_capture/resolve_ms", &[]),
             ("depth_capture/resolve.comp", "depth_capture/resolve_1x", &["-DSINGLE_SAMPLE"]),
             ("ssr/depth.comp", "ssr/depth_ms", &[]),
@@ -4100,6 +4113,7 @@ mod tests {
             ("ssr/ssr.comp", "ssr/rt_lights", &["-DRT", "-DLIGHTS"]),
             ("ssr/ssr.comp", "ssr/rt_blur", &["-DRT", "-DRBLUR"]),
     ("ssr/ssr.comp", "ssr/rt_sun", &["-DRT", "-DSUN"]),
+    ("ssr/ssr.comp", "ssr/rt_props", &["-DRT", "-DPROPS"]),
             ("rt/build.comp", "rt/build_fit", &["-DFIT"]),
             ("rt/build.comp", "rt/build_insert", &["-DINSERT"]),
             ("rt/build.comp", "rt/build_gather", &["-DGATHER"]),

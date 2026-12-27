@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) mod capture;
+pub(crate) mod props;
 pub(crate) mod spirv;
 pub(crate) mod trace;
 
@@ -574,6 +575,7 @@ pub fn control(args: &[&str]) -> Result<String, String> {
         }
         // Why frames had no shadow map of the sun, counted.
         ["sun"] => Ok(capture::sun_line()),
+        ["prop", rest @ ..] => props::control(rest, trace::camera()),
         ["dump", path] => capture::dump(path),
         ["dump-cache", path] => trace::dump_cache(path),
         ["env", w @ ("on" | "off")] => {

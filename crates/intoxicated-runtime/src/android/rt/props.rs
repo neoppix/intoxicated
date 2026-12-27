@@ -5,6 +5,9 @@
 //! Files come from anywhere, so every count and index in them is checked, and
 //! a model over [`MOST_TRIANGLES`] is refused.
 
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard};
+
 /// The most triangles one model may have.
 pub(crate) const MOST_TRIANGLES: usize = 200_000;
 
@@ -249,6 +252,199 @@ pub(crate) fn fit(model: &mut [Triangle]) {
     }
 }
 
+/// The most triangles and objects a scene may have in all.
+pub(crate) const MOST_IN_ALL: usize = 20_000;
+const MOST_OBJECTS: usize = 64;
+/// The header and a sphere for each object (`ssr.comp` `Props`).
+pub(crate) const BOUNDS_BYTES: u64 = 16 * (1 + MOST_OBJECTS as u64);
+
+#[derive(Clone, Debug)]
+struct Object {
+    name: String,
+    model: Arc<Vec<Triangle>>,
+    at: [f32; 3],
+    size: [f32; 3],
+    /// Degrees around the world's x, y and z, in that order.
+    turn: [f32; 3],
+    colour: [f32; 3],
+    metal: f32,
+    rough: f32,
+}
+
+#[derive(Default)]
+struct Scene {
+    objects: Vec<Object>,
+    /// Up by one with every change; 0 is never used.
+    version: u64,
+}
+
+static SCENE: Mutex<Scene> = Mutex::new(Scene { objects: Vec::new(), version: 1 });
+static COUNT: AtomicUsize = AtomicUsize::new(0);
+
+fn scene() -> MutexGuard<'static, Scene> {
+    SCENE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How many objects there are.
+pub(crate) fn count() -> usize {
+    COUNT.load(Relaxed)
+}
+
+/// What a frame draws of them: how many triangles, at most `room`, and which
+/// version of the scene; `None` when there is nothing.
+pub(crate) struct Own {
+    pub triangles: usize,
+    pub version: u64,
+}
+
+pub(crate) fn frame(room: usize) -> Option<Own> {
+    if count() == 0 {
+        return None;
+    }
+    let s = scene();
+    let all: usize = s.objects.iter().map(|o| o.model.len()).sum();
+    (all > 0 && all <= room).then_some(Own { triangles: all, version: s.version })
+}
+
+/// A direction or a point turned by `o`'s three angles.
+fn turned(o: &Object, v: [f32; 3]) -> [f32; 3] {
+    let mut v = v;
+    for (axis, angle) in o.turn.iter().enumerate() {
+        let (s, c) = angle.to_radians().sin_cos();
+        let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+        (v[a], v[b]) = (v[a] * c - v[b] * s, v[a] * s + v[b] * c);
+    }
+    v
+}
+
+fn placed(o: &Object, v: &Vertex) -> ([f32; 3], [f32; 3]) {
+    let p = turned(o, std::array::from_fn(|i| v.at[i] * o.size[i]));
+    // A normal goes by the inverse of the size.
+    let n = turned(o, std::array::from_fn(|i| v.normal[i] / o.size[i]));
+    (std::array::from_fn(|i| p[i] + o.at[i]), unit(n).unwrap_or([0.0, 1.0, 0.0]))
+}
+
+/// Every object's vertices as the capture writes the engine's: six vec4
+/// each (`rt/build.comp` INSERT): the clip position (none), the colour and the
+/// metal, the way to the camera (none) and the roughness, the place and that
+/// it has a normal and moves, the texture's place, the normal.
+pub(crate) fn vertices() -> Vec<f32> {
+    let s = scene();
+    let mut out = Vec::new();
+    for o in &s.objects {
+        for v in o.model.iter().flatten() {
+            let (p, n) = placed(o, v);
+            out.extend([0.0; 4]);
+            out.extend([o.colour[0], o.colour[1], o.colour[2], o.metal]);
+            out.extend([0.0, 0.0, 0.0, o.rough]);
+            out.extend([p[0], p[1], p[2], 2.0]);
+            out.extend([v.uv[0], v.uv[1], 0.0, 0.0]);
+            out.extend([n[0], n[1], n[2], 0.0]);
+        }
+    }
+    out
+}
+
+/// The first triangle and the number of objects, then a sphere around each.
+pub(crate) fn bounds(first: u32) -> Vec<[u32; 4]> {
+    let s = scene();
+    let mut out = vec![[first, s.objects.len() as u32, 0, 0]];
+    for o in &s.objects {
+        let r = 0.5 * dot(o.size, o.size).sqrt();
+        out.push([o.at[0], o.at[1], o.at[2], r].map(f32::to_bits));
+    }
+    out
+}
+
+pub(crate) const USAGE: &str = "rt prop list|clear|add ball|block|cylinder|FILE [X Y Z|here]|remove N|\
+set N at|size|turn|colour X Y Z|set N metal|rough V";
+
+fn numbers<const N: usize>(words: &[&str]) -> Result<[f32; N], String> {
+    let v: Vec<f32> = words.iter().filter_map(|w| w.parse().ok()).filter(|x: &f32| x.is_finite() && x.abs() <= 1.0e6).collect();
+    if v.len() != words.len() {
+        return Err(USAGE.into());
+    }
+    <[f32; N]>::try_from(v).map_err(|_| USAGE.into())
+}
+
+fn model(what: &str) -> Result<Vec<Triangle>, String> {
+    Ok(match what {
+        "ball" => ball(32, 64),
+        "block" => block(),
+        "cylinder" => cylinder(64),
+        file => {
+            let bytes = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+            let lower = file.to_lowercase();
+            let mut m = if lower.ends_with(".obj") {
+                obj(&String::from_utf8_lossy(&bytes))
+            } else if lower.ends_with(".stl") {
+                stl(&bytes)
+            } else {
+                Err("only .obj and .stl files so far".into())
+            }
+            .map_err(|e| format!("{file}: {e}"))?;
+            fit(&mut m);
+            m
+        }
+    })
+}
+
+/// devctl `rt prop`; `camera`: where it is and which way it looks.
+pub(crate) fn control(args: &[&str], camera: Option<([f32; 3], [f32; 3])>) -> Result<String, String> {
+    match args {
+        ["list"] | [] => {}
+        ["clear"] => scene().objects.clear(),
+        ["add", what, place @ ..] => {
+            let at = match place {
+                [] | ["here"] => {
+                    let (o, d) = camera.ok_or("the camera is not known yet")?;
+                    std::array::from_fn(|i| o[i] + 12.0 * d[i])
+                }
+                p => numbers::<3>(p)?,
+            };
+            let m = model(what)?;
+            let mut s = scene();
+            if s.objects.len() >= MOST_OBJECTS {
+                return Err(format!("at most {MOST_OBJECTS} objects"));
+            }
+            if s.objects.iter().map(|o| o.model.len()).sum::<usize>() + m.len() > MOST_IN_ALL {
+                return Err(format!("more than {MOST_IN_ALL} triangles in all"));
+            }
+            let name = what.rsplit('/').next().unwrap_or(what).to_string();
+            s.objects.push(Object { name, model: Arc::new(m), at, size: [4.0; 3], turn: [0.0; 3], colour: [0.8; 3], metal: 0.0, rough: 0.4 });
+        }
+        ["remove", n] => {
+            let mut s = scene();
+            let i = n.parse::<usize>().ok().filter(|&i| i < s.objects.len()).ok_or("no such object")?;
+            s.objects.remove(i);
+        }
+        ["set", n, what, v @ ..] => {
+            let mut s = scene();
+            let o = n.parse::<usize>().ok().and_then(|i| s.objects.get_mut(i)).ok_or("no such object")?;
+            match *what {
+                "at" => o.at = numbers(v)?,
+                "turn" => o.turn = numbers(v)?,
+                "size" => o.size = numbers::<3>(v)?.map(|x| x.clamp(0.01, 2048.0)),
+                "colour" => o.colour = numbers::<3>(v)?.map(|x| x.clamp(0.0, 1.0)),
+                "metal" => o.metal = numbers::<1>(v)?[0].clamp(0.0, 1.0),
+                "rough" => o.rough = numbers::<1>(v)?[0].clamp(0.0, 1.0),
+                _ => return Err(USAGE.into()),
+            }
+        }
+        _ => return Err(USAGE.into()),
+    }
+    let mut s = scene();
+    s.version += 1;
+    COUNT.store(s.objects.len(), Relaxed);
+    let lines: Vec<String> = s
+        .objects
+        .iter()
+        .enumerate()
+        .map(|(i, o)| format!("{i} {} at {:.1?} size {:.1?} turn {:.0?} colour {:.2?} metal {:.2} rough {:.2} triangles {}", o.name, o.at, o.size, o.turn, o.colour, o.metal, o.rough, o.model.len()))
+        .collect();
+    Ok(if lines.is_empty() { "no objects".into() } else { lines.join("; ") })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +516,36 @@ mod tests {
         assert_eq!(stl(&bin).unwrap(), a);
         fit(&mut a);
         assert_eq!(a[0].map(|v| v.at), [[-0.5, -0.25, 0.0], [0.5, -0.25, 0.0], [-0.5, 0.25, 0.0]]);
+    }
+
+    #[test]
+    fn objects_are_placed_and_their_vertices_laid_out() {
+        // The scene is the client's own: one test alone uses it.
+        control(&["add", "block", "10", "20", "30"], None).unwrap();
+        control(&["set", "0", "size", "2", "4", "6"], None).unwrap();
+        control(&["set", "0", "metal", "1"], None).unwrap();
+        control(&["set", "0", "rough", "0.25"], None).unwrap();
+        let v = vertices();
+        assert_eq!(v.len(), 12 * 3 * 24);
+        for v in v.chunks_exact(24) {
+            assert_eq!((v[7], v[11], v[15]), (1.0, 0.25, 2.0));
+            let off = [v[12] - 10.0, v[13] - 20.0, v[14] - 30.0].map(f32::abs);
+            assert_eq!(off, [1.0, 2.0, 3.0]);
+        }
+        let own = frame(12).unwrap();
+        assert_eq!(own.triangles, 12);
+        assert!(frame(11).is_none(), "no room");
+        let b = bounds(77);
+        assert_eq!(b[0], [77, 1, 0, 0]);
+        assert_eq!(f32::from_bits(b[1][3]), 14.0f32.sqrt());
+        control(&["set", "0", "turn", "0", "90", "0"], None).unwrap();
+        assert!(frame(12).unwrap().version > own.version);
+        let v = vertices();
+        assert!((v[12] - 10.0).abs() > 2.9, "its long side along x now");
+        for bad in [&["add", "ball", "1", "nan", "2"][..], &["add", "here"], &["set", "1", "metal", "1"], &["add", "ball"], &["set", "0", "size", "1"]] {
+            assert!(control(bad, None).is_err(), "{bad:?}");
+        }
+        assert_eq!(control(&["clear"], None).unwrap(), "no objects");
+        assert_eq!(count(), 0);
     }
 }

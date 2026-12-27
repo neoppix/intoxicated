@@ -36,6 +36,7 @@ use super::super::depth_capture::{
 };
 use super::super::frame_capture::{device_fn, Dev, MemoryBarrier};
 use super::capture::{self, check, make_buffer, memory_types, Owned};
+use super::props;
 
 const ST_SHADER_MODULE_CREATE_INFO: i32 = 16;
 const ST_PIPELINE_SHADER_STAGE_CREATE_INFO: i32 = 18;
@@ -79,6 +80,7 @@ const ACCESS_SHADER_READ: u32 = 0x20;
 const ACCESS_SHADER_WRITE: u32 = 0x40;
 const ACCESS_TRANSFER_READ: u32 = 0x800;
 const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
+const USAGE_TRANSFER_SRC: u32 = 0x1;
 const USAGE_TRANSFER_DST: u32 = 0x2;
 const USAGE_STORAGE: u32 = 0x20;
 const QUERY_TYPE_TIMESTAMP: u32 = 2;
@@ -110,6 +112,8 @@ const SPIRV_RESOLVE: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_resolve
 const SPIRV_LIGHTS: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_lights.spv.rs"));
 /// `ssr/ssr.comp` with `RT` and `RBLUR`.
 const SPIRV_SUN: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_sun.spv.rs"));
+/// With `RT` and `PROPS`: the owner's own objects.
+const SPIRV_PROPS: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_props.spv.rs"));
 const SPIRV_BLUR: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_blur.spv.rs"));
 /// `store.comp`.
 const SPIRV_STORE: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_store.spv.rs"));
@@ -134,15 +138,16 @@ const LIGHTS: usize = 16;
 const BLUR: usize = 17;
 const STORE: usize = 18;
 const SUN: usize = 19;
-const PIPELINES: usize = 20;
+const PROPS: usize = 20;
+const PIPELINES: usize = 21;
 /// The bindings of our set: 0 the capture, 2 the sorted keys, 3 the nodes,
 /// 4 the parents, 5 the flags, 6 the globals, 7 the traced blocks, 8 the
 /// triangles to trace, 9 the cache, 10 this frame's draws, 11 its textures
 /// by serial, 12 the environment, 13 and 14 the indirect light, 15 and 16
 /// the filtered indirect light, 17 the triangles that give off light, 18
 /// and 19 the reflections' history, 20 the Neon lights per screen tile, 27
-/// the world's light.
-const BINDINGS: [u32; 29] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
+/// the world's light, 30 the spheres around the owner's own objects.
+const BINDINGS: [u32; 30] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
 /// Captured draws a frame the motion can match (`capture::frame_motion_draws`).
 const MAX_MOTION_DRAWS: usize = 4096;
 /// Screen tiles of the Neon light lists (`LIGHT_TILE` in ssr.comp), and
@@ -330,6 +335,8 @@ pub(crate) struct BuildParams {
     pub slot_count: u32,
     pub size: u32,
     pub draw_count: u32,
+    /// The cache's reach, the draws matched for the motion, and the first
+    /// triangle of the owner's own objects.
     pub pad: [u32; 3],
 }
 
@@ -414,6 +421,8 @@ const FLAG_SUN: u32 = 1 << 26;
 /// The engine's map has no cascades (`capture::SunMap`): one matrix, in the
 /// frame's block.
 const FLAG_SUN_PLAIN: u32 = 1 << 29;
+/// There are objects of the owner's own (`props`).
+const FLAG_PROPS: u32 = 1 << 30;
 static SHADOWS_ON: OnceLock<AtomicBool> = OnceLock::new();
 static SUN_SOFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1f32.to_bits());
 
@@ -712,8 +721,15 @@ pub(crate) fn set_view(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Where the camera is and which way it looks, as last measured.
+pub(crate) fn camera() -> Option<([f32; 3], [f32; 3])> {
+    let w = state().stats.fit?;
+    let at = |i: usize| std::array::from_fn(|k| f32::from_bits(w[i + k]));
+    (w[2] != 0).then(|| (at(16), at(28)))
+}
+
 pub(crate) fn view_flags() -> u32 {
-    VIEW.load(Relaxed) << 6
+    VIEW.load(Relaxed) << 6 | if props::count() > 0 { FLAG_PROPS } else { 0 }
 }
 
 /// How far from the camera cached triangles are traced, in studs
@@ -1000,6 +1016,12 @@ struct Gpu {
     gi_filtered: [Owned; 2],
     /// This frame's triangles that give off light, by index.
     emitters: Owned,
+    /// The owner's own objects: their triangles, one part a frame in flight
+    /// (host-visible; which version each holds), and their bounds.
+    props: Owned,
+    props_ptr: usize,
+    props_held: [u64; RING],
+    prop_bounds: Owned,
     /// The reflections' history, this frame's and the last one's, and the
     /// pixels it has room for.
     refl: [Owned; 2],
@@ -1150,6 +1172,8 @@ impl Gpu {
             self.gi_filtered[0],
             self.gi_filtered[1],
             self.emitters,
+            self.props,
+            self.prop_bounds,
             self.refl[0],
             self.refl[1],
             self.tiles,
@@ -1261,6 +1285,10 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         gi_room: if gi_requested() { GI_BYTES * blocks_of(room) } else { 64 },
         gi_filtered: [Owned::default(); 2],
         emitters: Owned::default(),
+        props: Owned::default(),
+        props_ptr: 0,
+        props_held: [0; RING],
+        prop_bounds: Owned::default(),
         refl: [Owned::default(); 2],
         world: Owned::default(),
         sun: [Owned::default(); 2],
@@ -1605,6 +1633,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         make_buffer(&g.buffers, d, &types, g.gi_room / 4, usage, false)?,
     ];
     g.emitters = make_buffer(&g.buffers, d, &types, EMITTERS_BYTES, usage, false)?;
+    g.prop_bounds = make_buffer(&g.buffers, d, &types, props::BOUNDS_BYTES, usage, false)?;
     g.refl = [
         make_buffer(&g.buffers, d, &types, REFL_BYTES * g.pixel_room, usage, false)?,
         make_buffer(&g.buffers, d, &types, REFL_BYTES * g.pixel_room, usage, false)?,
@@ -1699,6 +1728,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         SPIRV_BLUR,
         SPIRV_STORE,
         SPIRV_SUN,
+        SPIRV_PROPS,
     ];
     for (i, code) in codes.into_iter().enumerate() {
         g.shaders[i] = shader(f, d, code)?;
@@ -1715,7 +1745,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
                 name: c"main".as_ptr(),
                 specialization: none,
             },
-            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN) { g.trace_layout } else { g.build_layout },
+            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN | PROPS) { g.trace_layout } else { g.build_layout },
             base_pipeline: 0,
             base_pipeline_index: -1,
         };
@@ -1762,7 +1792,9 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         DescriptorBufferInfo { buffer: g.world.buffer, offset: 0, range: WORLD_BYTES },
         DescriptorBufferInfo { buffer: g.sun[0].buffer, offset: 0, range: 8 * g.block_room },
         DescriptorBufferInfo { buffer: g.sun[1].buffer, offset: 0, range: 8 * g.block_room },
+        DescriptorBufferInfo { buffer: g.prop_bounds.buffer, offset: 0, range: props::BOUNDS_BYTES },
     ];
+    debug_assert_eq!(infos.len(), BINDINGS.len());
     let writes: Vec<WriteDescriptorSet> = infos
         .iter()
         .zip(BINDINGS)
@@ -1837,7 +1869,9 @@ pub(crate) fn record(
         }
     }
     let (xfb, capacity, bytes) = (cap.xfb, cap.capacity, cap.bytes);
-    let triangles = bytes / capture::TRIANGLE_BYTES;
+    let captured = bytes / capture::TRIANGLE_BYTES;
+    let own = props::frame((capacity / capture::TRIANGLE_BYTES).saturating_sub(captured) as usize);
+    let triangles = captured + own.as_ref().map_or(0, |o| o.triangles as u64);
     let st = &mut *st;
     let g = st.gpus.iter_mut().find(|g| g.device == device).expect("made above");
     if g.xfb != xfb {
@@ -2165,6 +2199,30 @@ pub(crate) fn record(
         (g.buffers.pipeline_barrier)(cmd, STAGE_TRANSFER, STAGE_COMPUTE, 0, 0, std::ptr::null(), 0, std::ptr::null(), 1, (&raw const kept).cast());
     }
     g.barrier(cmd, STAGE_TRANSFER | STAGE_COMPUTE, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE);
+    // The owner's own objects after the captured triangles.
+    if let Some(own) = &own {
+        let part = props::MOST_IN_ALL as u64 * capture::TRIANGLE_BYTES;
+        if g.props.buffer == 0 {
+            let types = memory_types()?;
+            g.props = make_buffer(&g.buffers, g.device as Dev, &types, part * RING as u64, USAGE_TRANSFER_SRC, true)?;
+            let mut mapped = std::ptr::null_mut();
+            check((g.buffers.map_memory)(g.device as Dev, g.props.memory, 0, part * RING as u64, 0, &mut mapped), "vkMapMemory")?;
+            g.props_ptr = mapped as usize;
+        }
+        if g.props_held[slot] != own.version {
+            let floats = props::vertices();
+            let floats = &floats[..floats.len().min(own.triangles * capture::TRIANGLE_BYTES as usize / 4)];
+            // SAFETY: our mapping, this slot's part of it, which the frame
+            // that used it last (RING frames ago) has done with.
+            unsafe { std::ptr::copy_nonoverlapping(floats.as_ptr(), (g.props_ptr + slot * part as usize) as *mut f32, floats.len()) };
+            g.props_held[slot] = own.version;
+        }
+        let region = [slot as u64 * part, bytes, own.triangles as u64 * capture::TRIANGLE_BYTES];
+        (g.buffers.copy_buffer)(cmd, g.props.buffer, g.xfb, 1, region.as_ptr());
+        let bounds = props::bounds(captured as u32);
+        (f.cmd_update_buffer)(cmd, g.prop_bounds.buffer, 0, 16 * bounds.len() as u64, bounds.as_ptr().cast());
+        g.barrier(cmd, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE);
+    }
     let mut bp = BuildParams {
         n,
         cap: listed() as u32,
@@ -2175,7 +2233,7 @@ pub(crate) fn record(
         slot_count: slots(),
         size: extent[0] | (extent[1] << 16),
         draw_count: draws.len() as u32,
-        pad: [reach().to_bits(), matched.len() as u32, 0],
+        pad: [reach().to_bits(), matched.len() as u32, if own.is_some() { captured as u32 } else { 0 }],
     };
     let dispatch = |pipeline: usize, bp: &BuildParams, groups: u32, layout: u64| {
         (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[pipeline]);
@@ -2207,7 +2265,8 @@ pub(crate) fn record(
         g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
     }
     (f.cmd_bind_descriptor_sets)(cmd, BIND_POINT_COMPUTE, g.build_layout, 0, 1, &g.set, 0, std::ptr::null());
-    dispatch(FIT, &bp, 1, g.build_layout);
+    // (The camera by the engine's own triangles alone.)
+    dispatch(FIT, &BuildParams { current: current.min(captured as u32), ..bp }, 1, g.build_layout);
     dispatch(INSERT, &bp, current.div_ceil(256), g.build_layout);
     // GATHER reads the reflections' copy of the depth too.
     (f.cmd_bind_descriptor_sets)(cmd, BIND_POINT_COMPUTE, g.trace_layout, 0, 3, all_sets.as_ptr(), 0, std::ptr::null());
@@ -2298,6 +2357,17 @@ pub(crate) fn record(
         (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[pipeline]);
         (f.cmd_dispatch)(cmd, extent[0].div_ceil(s).div_ceil(8), extent[1].div_ceil(s).div_ceil(8), 1);
     };
+    if own.is_some() {
+        // Before everything else, which takes them for the scene's.
+        let mut pp = tp;
+        if st.stats.sun {
+            pp.flags |= FLAG_SUN | if st.stats.sun_plain { FLAG_SUN_PLAIN } else { 0 };
+        }
+        push(&pp);
+        (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[PROPS]);
+        (f.cmd_dispatch)(cmd, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+        g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
+    }
     push(&tp);
     // The sky the opaque copy shows, into the environment, a quarter of the
     // pixels a frame.

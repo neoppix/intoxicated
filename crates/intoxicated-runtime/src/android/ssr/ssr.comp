@@ -53,7 +53,15 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(binding = 0) uniform sampler2D color_tex;
+#ifdef PROPS
+layout(binding = 2, r32f) uniform image2D depth_copy;
+layout(binding = 7, rgba16f) uniform writeonly image2D prop_img;
+#else
 layout(binding = 2, r32f) uniform readonly image2D depth_copy;
+#endif
+// The owner's own objects as they are drawn (see PROPS), and how much of the
+// pixel they cover; only with flags bit 30.
+layout(binding = 8) uniform sampler2D prop_tex;
 #ifdef GIAPPLY
 layout(binding = 3, r32ui) uniform uimage2D result_img;
 // The upsampled indirect light per pixel, this frame's and the last one's
@@ -111,6 +119,16 @@ layout(push_constant) uniform Params {
     // brightness in the hue of the surface it lies on (water stays blue).
     float keep_colour;
 } pc;
+
+// The scene's colour with the owner's own objects in it.
+vec4 scene_at(ivec2 p) {
+    vec4 c = texelFetch(color_tex, p, 0);
+    if ((pc.flags & 1073741824u) != 0u) {
+        vec4 o = texelFetch(prop_tex, p, 0);
+        c.rgb = mix(c.rgb, o.rgb, clamp(o.a, 0.0, 1.0));
+    }
+    return c;
+}
 
 const int REFINE_STEPS = 6;
 const float UP_SOFTNESS = 0.15;
@@ -300,7 +318,7 @@ void main() {
     if (any(greaterThanEqual(p, imageSize(out_img)))) {
         return;
     }
-    vec4 base = texelFetch(color_tex, p, 0);
+    vec4 base = scene_at(p);
     if (any(greaterThanEqual(uvec2(p), pc.size))) {
         imageStore(out_img, p, uvec4(pack(base), 0u, 0u, 0u));
         return;
@@ -826,7 +844,7 @@ vec4 texel_at(int place, vec2 st, float lod) {
 // picture is see-through, by the engine's own rule (code bit 29 with mode 1,
 // `capture::CODE_CUTOUT`). `t` is the ray's length, for the level of detail:
 // not beyond 4, where a leaf's edge is gone.
-bool solid(uint tri, vec2 uv, float t) {
+bool solid_(uint tri, vec2 uv, float t) {
     uint at = TRI_VEC4 * tri;
     vec4 t2 = tris[at + 4u];
     uint code = floatBitsToUint(t2.z);
@@ -840,6 +858,25 @@ bool solid(uint tri, vec2 uv, float t) {
         return true;
     }
     return texel_at(place, st, clamp(log2(max(t, 1.0)) - 1.0, 0.0, 4.0)).a >= 0.5;
+}
+
+#ifdef PROPS
+// The owner's own objects (`rt/props.rs`): x their first triangle, y how many
+// objects; then a sphere around each.
+layout(std430, set = 1, binding = 30) readonly buffer Props {
+    uvec4 props;
+    vec4 prop_bounds[];
+};
+#endif
+
+bool solid(uint tri, vec2 uv, float t) {
+#ifdef PROPS
+    // Only those are looked for.
+    if (tri < props.x) {
+        return false;
+    }
+#endif
+    return solid_(tri, uv, t);
 }
 
 // The nearest hit along O + t D for t in (t_min, t_max): t, the triangle
@@ -924,6 +961,11 @@ float trace_ray(vec3 O, vec3 D, float t_min, float t_max, out uint tri_hit, out 
 // linear and take the square root at the end), so as it is, it is the
 // part's colour under a light of 1. `t` is the ray's length, in studs, for
 // the texture's level of detail.
+// A triangle's code (see above) for one of the owner's own objects: no
+// texture, its roughness and metal in the low bytes (`rt/build.comp`).
+const uint PROP = 0x20000000u;
+const uint PROP_MASK = 0xe0000000u;
+
 vec3 hit_colour(uint tri, vec2 uv, float t) {
     uint at = TRI_VEC4 * tri;
     vec3 ca = unpackUnorm4x8(floatBitsToUint(tris[at].w)).rgb;
@@ -1424,6 +1466,37 @@ vec3 bare_light(vec3 n, vec3 Hw, vec3 lift, out vec3 ambient) {
     return ambient + at.lamps * far_ + frame_block[15].xyz * sun + frame_block[17].xyz * max(-dot(n, to_sun), 0.0);
 }
 
+#if defined(GIAPPLY) || defined(PROPS)
+// The sun at world point X by the engine's own shadow map, as its lit
+// shaders read it (four cascades by distance, moments of the exponential
+// depth), and by the light grid beyond it; `grid` is the grid's.
+float engine_sun(vec3 X, float grid) {
+    if ((pc.flags & 536870912u) != 0u) {
+        // Without cascades: the grid has the world's shadows, and the map,
+        // by one matrix, only the characters' (its depth, and how dark).
+        vec4 v = vec4(X, 1.0);
+        vec3 at = vec3(dot(frame_block[25], v), dot(frame_block[26], v), dot(frame_block[27], v));
+        vec2 m = textureLod(sun_map, at.xy, 0.0).xy;
+        float dark = step(m.x, at.z) * clamp(frame_block[29].z + frame_block[29].w * abs(at.z - 0.5), 0.0, 1.0) * m.y;
+        return (1.0 - dark) * grid;
+    }
+    int c = 3;
+    for (int i = 2; i >= 0; --i) {
+        vec3 d = X - frame_block[46 + i].xyz;
+        c = dot(d, d) < frame_block[46 + i].w ? i : c;
+    }
+    vec4 at = vec4(X, 1.0) * sun_cascades[c];
+    vec2 m = textureLod(sun_map, at.xy, 0.0).xy;
+    float z = exp(frame_block[52].z * (2.0 * at.z - 1.0));
+    float least = frame_block[52].z * frame_block[53].y * z;
+    float variance = max(m.y - m.x * m.x, least * least);
+    float off = z - m.x;
+    float s = z <= m.x ? 1.0 : clamp((variance / (variance + off * off) - 0.2) * 1.25, 0.0, 1.0);
+    float far_ = clamp((distance(X, frame_block[11].xyz) - frame_block[52].x) * frame_block[52].y, 0.0, 1.0);
+    return frame_block[53].x > 0.0 ? mix(s, grid, far_) : grid;
+}
+#endif
+
 bool learned_light(vec3 X, vec3 n, out vec3 L);
 
 vec3 lit_linear(vec3 c, vec3 n, vec3 Hw, vec3 lift) {
@@ -1714,6 +1787,10 @@ vec2 material_at(uint tri, vec2 uv, float t) {
     uint at = TRI_VEC4 * tri;
     vec4 t2 = tris[at + 4u];
     uint code = floatBitsToUint(t2.z);
+    if ((code & PROP_MASK) == PROP) {
+        // One of the owner's own objects: roughness and metal.
+        return unpackUnorm4x8(code).yx;
+    }
     // (Bits 29 and 31: the studs' picture lies otherwise.)
     if ((code >> 30) == 0u || (code >> 30) == 3u || (code >> 29) == 5u) {
         return vec2(0.0, -1.0);
@@ -2017,7 +2094,7 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         // where the finished scene differs from the opaque copy, on the side
         // the camera sees too, the reflection takes the finished one's.
         vec3 bare = textureLod(opaque_tex, at / vec2(textureSize(opaque_tex, 0)), 0.0).rgb;
-        vec3 shown = textureLod(color_tex, at / vec2(textureSize(color_tex, 0)), 0.0).rgb;
+        vec3 shown = scene_at(ivec2(at)).rgb;
         vec3 painted = abs(shown - bare);
         c = mix(c, shown, on_screen * smoothstep(0.04, 0.12, max(painted.r, max(painted.g, painted.b))));
     }
@@ -3145,6 +3222,87 @@ void main() {
     }
 }
 
+#elif defined(RT) && defined(PROPS)
+
+// The owner's own objects (`-DRT -DPROPS`), where they are nearer than what
+// the engine drew: their colour in the light the engine gives a surface there
+// into `prop_img`, how much of the pixel they cover in its alpha, and their
+// depth into the copy every later pass reads. So those treat them as any
+// other surface: reflections on them, shadows, the indirect light.
+
+// The light the engine would give: its own shadow, not a ray's, as the pass
+// that puts the traced shadows in its place comes later.
+vec3 drawn(vec3 X, vec3 n, uint tri, vec2 uv, float t) {
+    vec3 c = hit_colour(tri, uv, t);
+    float metal = max(material_at(tri, uv, t).x, 0.0);
+    if ((pc.flags & 4096u) == 0u) {
+        return c * 0.8;
+    }
+    bool plain = (pc.flags & 536870912u) != 0u;
+    Placed at = placed_at(X, n);
+    vec3 to_sun = normalize(-frame_block[16].xyz);
+    float facing = dot(n, to_sun);
+    float sun = max(facing, 0.0) * frame_block[14].w;
+    if (sun > 0.0) {
+        sun *= (pc.flags & 67108864u) != 0u
+            ? clamp(engine_sun(plain ? X : X + n * 0.05 + to_sun * (0.25 + 0.004 * t), at.sun), 0.0, 1.0) : at.sun;
+    }
+    float far_ = plain ? 1.0 : clamp((distance(X, frame_block[11].xyz) - frame_block[51].w) * frame_block[52].y, 0.0, 1.0);
+    vec3 light = engine_ambient(n, at.sky) + at.lamps * far_ + frame_block[15].xyz * sun + frame_block[17].xyz * max(-facing, 0.0);
+    // A metal shows what it reflects and little colour of its own.
+    return sqrt(clamp(c * c * light * (1.0 - 0.85 * metal) * frame_block[20].y, 0.0, 1.0));
+}
+
+void main() {
+    camera_from_fit();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(uvec2(p), pc.size))) {
+        return;
+    }
+    vec4 o = vec4(0.0);
+    float d = depth_at(p);
+    vec3 O = cam_pos.xyz;
+    if (g_fit) {
+        // The depth is the near plane's distance over that along the view.
+        float z_scene = d > 0.0 ? g_near / d : 1.0e9;
+        const vec2 points[4] = vec2[4](vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(0.125, 0.375), vec2(-0.375, 0.125));
+        vec3 mid = normalize(to_world(view_pos(vec2(p) + 0.5, 1.0)) - O);
+        float near_ = 1.0e9;
+        bool close_ = false;
+        for (uint i = 0u; i < props.y && !close_; ++i) {
+            vec3 m = prop_bounds[i].xyz - O;
+            float along = dot(m, mid);
+            // A little wider than the object, for the pixel's corners.
+            float r = prop_bounds[i].w * 1.01 + 0.002 * max(along, 0.0);
+            close_ = dot(m, m) - along * along * sign(max(along, 0.0)) < r * r;
+        }
+        if (close_) {
+            vec3 sum = vec3(0.0);
+            float n_hits = 0.0, z_near = 1.0e9;
+            for (int k = 0; k < 4; ++k) {
+                vec3 D = normalize(to_world(view_pos(vec2(p) + 0.5 + points[k], 1.0)) - O);
+                float per_t = dot(D, forward.xyz);
+                uint tri;
+                vec2 uv;
+                float t = trace_ray(O, D, 0.01, min(z_scene / max(per_t, 1e-3), 4096.0), tri, uv);
+                if (t > 0.0) {
+                    vec3 X = O + D * t;
+                    sum += drawn(X, hit_normal(tri, uv, D), tri, uv, t);
+                    n_hits += 1.0;
+                    z_near = min(z_near, t * per_t);
+                }
+            }
+            if (n_hits > 0.0) {
+                o = vec4(sum / n_hits, n_hits * 0.25);
+                if (n_hits >= 2.0) {
+                    imageStore(depth_copy, p, vec4(g_near / z_near));
+                }
+            }
+        }
+    }
+    imageStore(prop_img, p, o);
+}
+
 #elif defined(RT) && defined(SUN)
 
 // The sun's shadows (`-DRT -DSUN`), rays from each block of the reflections'
@@ -3276,35 +3434,6 @@ uint pack_result(vec4 c) {
     return q.r | (q.g << 10) | (q.b << 20) | (q.a << 30);
 }
 
-// The sun at world point X by the engine's own shadow map, as its lit
-// shaders read it (four cascades by distance, moments of the exponential
-// depth), and by the light grid beyond it; `grid` is the grid's.
-float engine_sun(vec3 X, float grid) {
-    if ((pc.flags & 536870912u) != 0u) {
-        // Without cascades: the grid has the world's shadows, and the map,
-        // by one matrix, only the characters' (its depth, and how dark).
-        vec4 v = vec4(X, 1.0);
-        vec3 at = vec3(dot(frame_block[25], v), dot(frame_block[26], v), dot(frame_block[27], v));
-        vec2 m = textureLod(sun_map, at.xy, 0.0).xy;
-        float dark = step(m.x, at.z) * clamp(frame_block[29].z + frame_block[29].w * abs(at.z - 0.5), 0.0, 1.0) * m.y;
-        return (1.0 - dark) * grid;
-    }
-    int c = 3;
-    for (int i = 2; i >= 0; --i) {
-        vec3 d = X - frame_block[46 + i].xyz;
-        c = dot(d, d) < frame_block[46 + i].w ? i : c;
-    }
-    vec4 at = vec4(X, 1.0) * sun_cascades[c];
-    vec2 m = textureLod(sun_map, at.xy, 0.0).xy;
-    float z = exp(frame_block[52].z * (2.0 * at.z - 1.0));
-    float least = frame_block[52].z * frame_block[53].y * z;
-    float variance = max(m.y - m.x * m.x, least * least);
-    float off = z - m.x;
-    float s = z <= m.x ? 1.0 : clamp((variance / (variance + off * off) - 0.2) * 1.25, 0.0, 1.0);
-    float far_ = clamp((distance(X, frame_block[11].xyz) - frame_block[52].x) * frame_block[52].y, 0.0, 1.0);
-    return frame_block[53].x > 0.0 ? mix(s, grid, far_) : grid;
-}
-
 // The traced sun at pixel `p` (view space P, normal N): the blocks around it
 // that lie on its plane. Below 0 where there is none. `g_open`: how open the
 // place is close by (see CONTACT_REACH), 1 where not known.
@@ -3362,7 +3491,7 @@ void apply_contact(ivec2 p, vec3 P, vec3 N, vec4 r) {
     vec3 rest = engine_ambient(n, at.sky) + at.lamps;
     vec3 held = rest * (1.0 - CONTACT * (1.0 - clamp(g_open, 0.0, 1.0)));
     vec3 change = sqrt((held + sun) / max(rest + sun, vec3(1e-3)));
-    vec3 base = texelFetch(color_tex, p, 0).rgb;
+    vec3 base = scene_at(p).rgb;
     change = mix(change, vec3(1.0), smoothstep(0.75, 0.95, max(base.r, max(base.g, base.b))));
     base *= 1.0 - clamp(r.a, 0.0, 1.0);
     vec4 c = unpack(imageLoad(result_img, p).r);
@@ -3418,7 +3547,7 @@ void apply_sun(ivec2 p, vec3 P, vec3 N, vec4 r) {
     float far_ = plain ? 1.0 : clamp((distance(X, frame_block[11].xyz) - frame_block[51].w) * frame_block[52].y, 0.0, 1.0);
     vec3 rest = engine_ambient(n, at.sky) + at.lamps * far_ + frame_block[17].xyz * max(-facing, 0.0);
     vec3 change = sqrt((rest + sun * now) / max(rest + sun * was, vec3(1e-3)));
-    vec3 base = texelFetch(color_tex, p, 0).rgb * (1.0 - clamp(r.a, 0.0, 1.0));
+    vec3 base = scene_at(p).rgb * (1.0 - clamp(r.a, 0.0, 1.0));
     vec4 c = unpack(imageLoad(result_img, p).r);
     c.rgb = clamp(c.rgb + base * (change - 1.0), 0.0, 1.0);
     imageStore(result_img, p, uvec4(pack_result(c), 0u, 0u, 0u));
@@ -3454,7 +3583,7 @@ void main() {
     vec4 r = imageLoad(glow_img, p);
     vec3 glow = vec3(0.0);
     if (!any(isnan(r)) && !any(isinf(r)) && r.a > 1.0 / 1024.0) {
-        vec3 base = texelFetch(color_tex, p, 0).rgb;
+        vec3 base = scene_at(p).rgb;
         glow = max(base * (1.0 - clamp(r.a, 0.0, 1.0)) + r.rgb - 1.0, vec3(0.0));
     }
     imageStore(glow_img, p, vec4(glow, 1.0));

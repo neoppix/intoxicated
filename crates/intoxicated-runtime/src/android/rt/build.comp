@@ -195,7 +195,9 @@ layout(push_constant) uniform Params {
     uint reach_bits;
     // Entries in `motion_draws`.
     uint motion_draw_count;
-    uint pad2;
+    // The first of the owner's own objects' triangles (`rt/props.rs`), after
+    // the captured ones; 0 when there are none.
+    uint prop_first;
 } pc;
 
 const float JUMP = 64.0;
@@ -564,6 +566,8 @@ void main() {
     vec2 uv[3];
     uint nrm[3];
     bool fixed_ = true, normals = true;
+    // One of the owner's own objects: never cached, as it moves at will.
+    bool prop = pc.prop_first != 0u && i >= pc.prop_first;
     for (uint k = 0u; k < 3u; ++k) {
         uint v = VERTEX_VEC4 * (3u * i + k);
         W[k] = xfb[v + 3u];
@@ -573,7 +577,7 @@ void main() {
         normals = normals && mod(W[k].w, 4.0) >= 1.5 && dot(n, n) > 1e-8 && !any(isnan(n));
         // The fourth byte: moved by bones, a character's (`ssr.comp`
         // g_own_character).
-        nrm[k] = normals ? packSnorm4x8(vec4(normalize(n), mod(W[k].w, 2.0) < 0.5 ? 1.0 : 0.0)) : 0u;
+        nrm[k] = prop ? packSnorm4x8(vec4(normalize(n), 0.0)) : normals ? packSnorm4x8(vec4(normalize(n), mod(W[k].w, 2.0) < 0.5 ? 1.0 : 0.0)) : 0u;
         // Wherever its corners are: a ceiling as large as the room has one
         // behind the camera from nearly everywhere in it. Asked to have all
         // in front, one of its two triangles was never remembered, and the
@@ -582,6 +586,11 @@ void main() {
         tris[TRI_VEC4 * i + k] = vec4(W[k].xyz, uintBitsToFloat(col[k]));
     }
     uvec4 d = draw_of(i);
+    if (prop) {
+        // Its metal and roughness in place of a texture (ssr.comp `PROP`).
+        uint v = VERTEX_VEC4 * 3u * i;
+        d = uvec4(0u, (1u << 29) | (packUnorm4x8(vec4(xfb[v + 2u].w, xfb[v + 1u].w, 0.0, 0.0)) & 0xffffu), 0u, 0u);
+    }
     if ((d.y >> 30) == 2u && (d.y & (1u << 29)) != 0u) {
         // Studs (`capture::CODE_STUDS`): the row of their picture, which
         // the hit takes them from; none of the four, no studs.
@@ -629,6 +638,9 @@ void main() {
                     mv = vec4(c - o.xyz, 1.0);
                 }
             }
+        }
+        if (prop) {
+            mv = vec4(0.0, 0.0, 0.0, 1.0);
         }
         tri_motion[i] = mv;
         if ((i & 15u) == 0u && mv.w > 0.0) {
