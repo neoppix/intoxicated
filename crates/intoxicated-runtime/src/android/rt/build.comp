@@ -574,7 +574,11 @@ void main() {
         // The fourth byte: moved by bones, a character's (`ssr.comp`
         // g_own_character).
         nrm[k] = normals ? packSnorm4x8(vec4(normalize(n), mod(W[k].w, 2.0) < 0.5 ? 1.0 : 0.0)) : 0u;
-        fixed_ = fixed_ && mod(W[k].w, 2.0) > 0.5 && usable(xfb[v]);
+        // Wherever its corners are: a ceiling as large as the room has one
+        // behind the camera from nearly everywhere in it. Asked to have all
+        // in front, one of its two triangles was never remembered, and the
+        // floor reflected a hole with that triangle's edge.
+        fixed_ = fixed_ && mod(W[k].w, 2.0) > 0.5 && !any(isnan(W[k])) && !any(isinf(W[k]));
         tris[TRI_VEC4 * i + k] = vec4(W[k].xyz, uintBitsToFloat(col[k]));
     }
     uvec4 d = draw_of(i);
