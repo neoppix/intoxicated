@@ -3541,6 +3541,10 @@ uint pack_result(vec4 c) {
 // that lie on its plane. Below 0 where there is none. `g_open`: how open the
 // place is close by (see CONTACT_REACH), 1 where not known.
 float g_open = 1.0;
+// How much the blocks around had to say, about 7 on a wide surface, and the
+// answer for this pixel (`steady_sun`).
+float g_sun_weight = 0.0;
+float g_traced = -1.0;
 
 float traced_sun(ivec2 p, vec3 P, vec3 N) {
     bool odd = (frame & 1u) != 0u;
@@ -3549,6 +3553,7 @@ float traced_sun(ivec2 p, vec3 P, vec3 N) {
     vec2 g = (vec2(p) + 0.5) / s - 0.5;
     ivec2 b0 = ivec2(floor(g)) - 1;
     float sum = 0.0, weights = 0.0, opens = 0.0;
+    g_sun_weight = 0.0;
     for (int k = 0; k < 16; ++k) {
         ivec2 b = b0 + ivec2(k & 3, k >> 2);
         if (any(greaterThanEqual(uvec2(b), hs))) {
@@ -3570,6 +3575,7 @@ float traced_sun(ivec2 p, vec3 P, vec3 N) {
         opens += w * more.y;
         weights += w;
     }
+    g_sun_weight = weights;
     g_open = weights > 1e-3 ? opens / weights : 1.0;
     return weights > 1e-3 ? sum / weights : -1.0;
 }
@@ -3582,8 +3588,50 @@ float traced_sun(ivec2 p, vec3 P, vec3 N) {
 // by, and nothing that is bright itself.
 const float CONTACT = 0.75;
 
+// What the pixel kept of its light the frame before (`apply_all` writes it):
+// its indirect light and that light's frames, its sun and openness (`w`).
+// All 0 where its place was not on the screen or showed something else.
+uvec4 kept_light(vec3 X) {
+    vec3 rp = X - prev_pos.xyz;
+    vec3 vp = vec3(dot(rp, prev_right.xyz), dot(rp, prev_up.xyz), dot(rp, prev_forward.xyz));
+    if (prev_camera.w <= 0.0 || vp.z <= 0.0) {
+        return uvec4(0u);
+    }
+    vec2 q = (vec2(vp.x / (vp.z * prev_camera.x), -vp.y / (vp.z * prev_camera.y)) * 0.5 + 0.5) * vec2(pc.size);
+    if (any(lessThan(q, vec2(0.0))) || any(greaterThanEqual(q, vec2(pc.size)))) {
+        return uvec4(0u);
+    }
+    uint pa = uint(q.y) * pc.size.x + uint(q.x);
+    if (pa >= uint(gi_px_a.length()) || pa >= uint(gi_px_b.length())) {
+        return uvec4(0u);
+    }
+    uvec4 e = (frame & 1u) != 0u ? gi_px_a[pa] : gi_px_b[pa];
+    float zp = uintBitsToFloat(e.z);
+    return unpackHalf2x16(e.y).y > 0.0 && abs(zp - vp.z) < 0.02 * vp.z + 0.05 ? e : uvec4(0u);
+}
+
+// The traced sun and the openness for this pixel, into g_traced and g_open.
+// On a thin edge one or two blocks lie on its plane, others every frame, and
+// the edge shimmered: there it is evened out over frames instead.
+void steady_sun(ivec2 p, vec3 P, vec3 N, uvec4 kept) {
+    g_traced = traced_sun(p, P, N);
+    float few = 1.0 - smoothstep(0.7, 2.5, g_sun_weight);
+    vec2 was = unpackHalf2x16(kept.w);
+    // (Kept one up, so that 0 is none.)
+    if (few <= 0.0 || was.x < 1.0 || any(isnan(was))) {
+        return;
+    }
+    if (g_traced < 0.0) {
+        g_traced = was.x - 1.0;
+        g_open = was.y;
+        return;
+    }
+    g_traced = mix(g_traced, was.x - 1.0, 0.9 * few);
+    g_open = mix(g_open, was.y, 0.9 * few);
+}
+
 void apply_contact(ivec2 p, vec3 P, vec3 N, vec4 r) {
-    float traced = traced_sun(p, P, N);
+    float traced = g_traced;
     if (traced < 0.0 || g_open > 0.995 || isnan(g_open)) {
         return;
     }
@@ -3620,7 +3668,7 @@ void apply_sun(ivec2 p, vec3 P, vec3 N, vec4 r) {
     // that map that the step would lose the shadow.
     bool plain = (pc.flags & 536870912u) != 0u;
     float was = clamp(engine_sun(plain ? X : X + n * 0.05 + to_sun * lift, at.sun), 0.0, 1.0);
-    float traced = traced_sun(p, P, N);
+    float traced = g_traced;
     // How much sun may come back. Without cascades the engine's map has only
     // characters, whose own shadows the rays draw: by the grid alone, or its
     // soft blob would stay under the traced one.
@@ -3702,7 +3750,9 @@ void apply_all() {
     if (N == vec3(0.0)) {
         return;
     }
+    uvec4 kept = kept_light(to_world(P));
     if ((pc.flags & 67108864u) != 0u) {
+        steady_sun(p, P, N, kept);
         if (!own_object(p)) {
             apply_sun(p, P, N, r);
         }
@@ -3732,6 +3782,7 @@ void apply_all() {
     float weights = 0.0;
     vec3 fallback = vec3(0.0);
     float fallback_w = 0.0;
+    vec3 all_lo = vec3(1e9), all_hi = vec3(-1e9);
     float pix = dist * 2.0 * g_tan.y / float(pc.size.y);
     for (int j = 0; j < 4; ++j) {
         for (int i = 0; i < 4; ++i) {
@@ -3771,6 +3822,10 @@ void apply_all() {
             float wf = exp(-r * r) * (0.05 + w_normal);
             fallback += wf * L;
             fallback_w += wf;
+            if (wf > 1e-3) {
+                all_lo = min(all_lo, L);
+                all_hi = max(all_hi, L);
+            }
             if (w > 1e-6) {
                 sum += w * L;
                 weights += w;
@@ -3787,6 +3842,13 @@ void apply_all() {
         weights = fallback_w;
         lo = hi = fallback / fallback_w;
     }
+    // On a thin edge one or two blocks count, others every frame. Held to
+    // those, what the pixel kept was thrown away each time and the edge
+    // shimmered: there it is held to all the blocks around instead.
+    if (weights < 0.15 && all(lessThanEqual(all_lo, all_hi))) {
+        lo = min(lo, all_lo);
+        hi = max(hi, all_hi);
+    }
     vec3 now_gi = sum / weights;
     // Each pixel keeps the upsampled light over frames (the blocks' points
     // move over their block from frame to frame), found where the pixel's
@@ -3795,23 +3857,9 @@ void apply_all() {
     uint at_px = uint(p.y) * pc.size.x + uint(p.x);
     bool room = at_px < uint(gi_px_a.length()) && at_px < uint(gi_px_b.length());
     if (room) {
-        vec3 rp = X - prev_pos.xyz;
-        vec3 vp = vec3(dot(rp, prev_right.xyz), dot(rp, prev_up.xyz), dot(rp, prev_forward.xyz));
-        float frames_px = 0.0;
-        vec3 hist = vec3(0.0);
-        if (prev_camera.w > 0.0 && vp.z > 0.0) {
-            vec2 q = (vec2(vp.x / (vp.z * prev_camera.x), -vp.y / (vp.z * prev_camera.y)) * 0.5 + 0.5) * vec2(pc.size);
-            if (all(greaterThanEqual(q, vec2(0.0))) && all(lessThan(q, vec2(pc.size)))) {
-                uint pa = uint(q.y) * pc.size.x + uint(q.x);
-                uvec4 e = odd ? gi_px_a[pa] : gi_px_b[pa];
-                vec2 bf = unpackHalf2x16(e.y);
-                float zp = uintBitsToFloat(e.z);
-                if (bf.y > 0.0 && abs(zp - vp.z) < 0.02 * vp.z + 0.05) {
-                    hist = vec3(unpackHalf2x16(e.x), bf.x);
-                    frames_px = bf.y;
-                }
-            }
-        }
+        vec2 bf = unpackHalf2x16(kept.y);
+        vec3 hist = vec3(unpackHalf2x16(kept.x), bf.x);
+        float frames_px = bf.y;
         if (frames_px > 0.0 && !any(isnan(hist)) && !any(isinf(hist))) {
             vec3 pad = 0.15 * (hi - lo) + 0.02 * hi + vec3(0.002);
             hist = clamp(hist, lo - pad, hi + pad);
@@ -3820,7 +3868,8 @@ void apply_all() {
         } else {
             frames_px = 1.0;
         }
-        uvec4 o = uvec4(packHalf2x16(now_gi.rg), packHalf2x16(vec2(now_gi.b, frames_px)), floatBitsToUint(P.z * g_near), 0u);
+        uvec4 o = uvec4(packHalf2x16(now_gi.rg), packHalf2x16(vec2(now_gi.b, frames_px)), floatBitsToUint(P.z * g_near),
+            g_traced >= 0.0 && !isnan(g_traced) && !isnan(g_open) ? packHalf2x16(vec2(1.0 + g_traced, g_open)) : 0u);
         if (odd) { gi_px_b[at_px] = o; } else { gi_px_a[at_px] = o; }
     }
     sum = now_gi;
