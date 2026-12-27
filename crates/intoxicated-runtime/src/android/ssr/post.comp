@@ -453,8 +453,12 @@ vec3 spectrum(float h) {
     return clamp(vec3(abs(x - 3.0) - 1.0, 2.0 - abs(x - 2.0), 2.0 - abs(x - 4.0)), 0.0, 1.0);
 }
 
-// How bright the fringe gets for a given difference of the two glows.
+// How soon the fringe shows for a given difference of the two glows, the
+// most it ever covers (beside a window the glows differ so much that it was
+// a solid yellow line), and how much of its colour is the light's own.
 const float HALO_GAIN = 20.0;
+const float HALO_MOST = 0.16;
+const float HALO_OWN = 0.6;
 
 // in_tex: the bloom chain's second level (a quarter of the size), aux_tex
 // its fourth (a sixteenth), both merged with every coarser one; read only
@@ -485,10 +489,13 @@ void main() {
         // red at the inner edge of the fringe, violet at the outer.
         vec2 uv = pos / vec2(pc.size);
         float tight = luma(textureLod(in_tex, uv, 0.0).rgb);
-        float wide = luma(textureLod(aux_tex, uv, 0.0).rgb);
+        vec3 light = textureLod(aux_tex, uv, 0.0).rgb;
+        float wide = luma(light);
         float ring = max(wide - tight, 0.0);
         float h = clamp(2.0 * wide / (tight + wide + 1e-4) - 1.0, 0.0, 1.0);
-        vec3 fringe = clamp(spectrum(h) * ring * pc.halo * HALO_GAIN, 0.0, 1.0);
+        vec3 own = light / max(max(light.r, max(light.g, light.b)), 1e-4);
+        float much = HALO_MOST * min(pc.halo, 2.0) * (1.0 - exp(-ring * HALO_GAIN / HALO_MOST));
+        vec3 fringe = clamp(mix(spectrum(h), own, HALO_OWN) * much, 0.0, 1.0);
         c = 1.0 - (1.0 - c) * (1.0 - fringe);
     }
     if (pc.vignette > 0.0) {

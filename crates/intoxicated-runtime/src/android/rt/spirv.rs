@@ -1022,6 +1022,17 @@ pub(crate) fn reads_sun_map(words: &[u32]) -> bool {
     reads_light_grid(words) && reads_texture(words, SUN_MAP, DIM_2D)
 }
 
+/// Whether such a shader finds its place in the map by the matrices of the
+/// four cascades. In places with the engine's older light it does not: one
+/// matrix in the frame's block, and only characters are in the map.
+pub(crate) fn reads_sun_cascades(words: &[u32]) -> bool {
+    let Ok(list) = instructions(words) else { return false };
+    let at = |what: u32, value: u32| {
+        list.iter().filter(move |i| i.op == OP_DECORATE && i.len >= 4 && words[i.at + 2] == what && words[i.at + 3] == value).map(|i| words[i.at + 1])
+    };
+    at(DECORATION_BINDING, SUN_CASCADES).any(|id| at(DECORATION_DESCRIPTOR_SET, MATERIAL_SET).any(|other| other == id))
+}
+
 /// Whether a fragment shader reads the engine's light grid: float 3D
 /// textures at both of its places (379 of the 381 shaders with 3D textures
 /// looked at do; the other two have theirs elsewhere).
@@ -1554,6 +1565,17 @@ mod tests {
             }
             println!("SPV {} {:?} {:?}", path.display(), fragment_albedo(&words), vertex_info(&words));
         }
+    }
+
+    #[test]
+    fn the_suns_cascades_are_found_by_their_place() {
+        let with = |set: u32, binding: u32| {
+            let decorate = 4 << 16 | OP_DECORATE as u32;
+            [0x0723_0203, 0x1_0000, 0, 10, 0, decorate, 7, DECORATION_BINDING, binding, decorate, 7, DECORATION_DESCRIPTOR_SET, set]
+        };
+        assert!(reads_sun_cascades(&with(MATERIAL_SET, SUN_CASCADES)));
+        assert!(!reads_sun_cascades(&with(MATERIAL_SET, 2)));
+        assert!(!reads_sun_cascades(&with(GRID_SET, SUN_CASCADES)));
     }
 
     #[test]

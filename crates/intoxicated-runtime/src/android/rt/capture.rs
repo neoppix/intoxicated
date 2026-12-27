@@ -243,6 +243,8 @@ struct Module {
     grid: bool,
     /// One that reads its shadow map of the sun too.
     sun: bool,
+    /// And its cascades (see `spirv::reads_sun_cascades`).
+    cascades: bool,
     /// It has a picture of its bumps (`spirv::reads_bump_map`).
     bumps: bool,
     /// Where its roughness comes from (`spirv::roughness_map`).
@@ -287,6 +289,8 @@ pub(crate) struct Pipeline {
     pub grid: bool,
     /// It reads its shadow map of the sun too.
     pub sun: bool,
+    /// And its cascades (see `spirv::reads_sun_cascades`).
+    pub cascades: bool,
     /// It has a picture of its bumps.
     pub bumps: bool,
     /// Its roughness picture's binding and channel.
@@ -369,7 +373,10 @@ struct Gpu {
     light_grid: Option<[(u64, u32); 2]>,
     /// Its shadow map of the sun (view, layout) and the matrices into it
     /// (buffer, offset), as such a draw read them.
-    sun_map: Option<((u64, u32), (u64, u64))>,
+    sun_map: Option<SunMap>,
+    /// Every map and matrices this frame's draws read, and by how many: a
+    /// few read others than the scene's.
+    sun_maps: Vec<(SunMap, u32)>,
     /// Its cube map of the whole sky, as such a draw read it.
     sky: Option<(u64, u32)>,
     /// A draw to capture found no room this frame.
@@ -593,10 +600,11 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
         let emission = if !vertex && xfb { spirv::fragment_emission(words) } else { None };
         let grid = !vertex && xfb && spirv::reads_light_grid(words);
         let sun = grid && spirv::reads_sun_map(words);
+        let cascades = sun && spirv::reads_sun_cascades(words);
         let bumps = grid && spirv::reads_bump_map(words);
         let rough = if grid { spirv::roughness_map(words) } else { None };
         let sky = !vertex && xfb && spirv::reads_sky(words);
-        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sun, bumps, rough, sky });
+        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sun, cascades, bumps, rough, sky });
     }
     rc
 }
@@ -646,7 +654,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, bumps: false, rough: None, sky: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, cascades: false, bumps: false, rough: None, sky: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -677,6 +685,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
                 p.emission = m.and_then(|m| m.emission).map_or(0, spirv::Emission::packed);
                 p.grid = m.is_some_and(|m| m.grid);
                 p.sun = m.is_some_and(|m| m.sun);
+                p.cascades = m.is_some_and(|m| m.cascades);
                 p.rough = m.and_then(|m| m.rough);
                 p.bumps = m.is_some_and(|m| m.bumps);
                 p.sky = m.is_some_and(|m| m.sky);
@@ -1164,6 +1173,7 @@ extern "C" fn destroy_view(device: *mut c_void, view: u64, alloc: *const c_void)
             if g.sky.is_some_and(|v| v.0 == view) {
                 g.sky = None;
             }
+            g.sun_maps.retain(|s| s.0 .0 .0 != view);
             if g.sun_map.is_some_and(|s| s.0 .0 == view) {
                 g.sun_map = None;
             }
@@ -1359,6 +1369,7 @@ pub(crate) fn pass_beginning(pass: &Pass) {
         g.sky = None;
         g.light_grid = None;
         g.sun_map = None;
+        g.sun_maps.clear();
         g.frame = presents;
         st.stats.frames += 1;
         st.frame_log.clear();
@@ -1646,14 +1657,20 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                     let view = |b| bound_view(&st, c, spirv::GRID_SET, b).filter(|v| v.0 != 0);
                     Some([view(spirv::GRID_LAMPS)?, view(spirv::GRID_SKY)?])
                 });
-                let sun_map = p.as_ref().filter(|p| p.sun).and_then(|_| {
+                let sun_map = p.as_ref().filter(|p| p.sun).and_then(|p| {
                     let c = st.cmds.get(&(cmd as usize))?;
-                    let view = bound_view(&st, c, spirv::GRID_SET, spirv::SUN_MAP).filter(|v| v.0 != 0)?;
-                    Some((view, material_block(&st, c, spirv::SUN_CASCADES)?))
+                    let view = bound_view(&st, c, spirv::GRID_SET, spirv::SUN_MAP).filter(|v| v.0 != 0);
+                    // Without cascades: no buffer (0).
+                    let block = if p.cascades { material_block(&st, c, spirv::SUN_CASCADES) } else { Some((0, 0)) };
+                    sun_draw(view.is_some(), block.is_some());
+                    Some((view?, block?))
                 });
                 let g = st.gpus.iter_mut().find(|g| g.device == device).expect("found above");
                 if sun_map.is_some() {
-                    g.sun_map = sun_map;
+                    if g.sun_map.is_some_and(|s| Some(s) != sun_map) {
+                        SUN_SEEN[3].fetch_add(1, Relaxed);
+                    }
+                    g.sun_map = most_read(&mut g.sun_maps, sun_map);
                 }
                 if light_grid.is_some() {
                     g.light_grid = light_grid;
@@ -1826,8 +1843,82 @@ pub(crate) fn light_grid(device: usize) -> Option<[(u64, u32); 2]> {
     state().gpus.iter().find(|g| g.device == device).and_then(|g| g.light_grid)
 }
 
+/// A shadow map of the sun (its view and layout) and its matrices (the
+/// buffer and the place in it; buffer 0: one without cascades).
+type SunMap = ((u64, u32), (u64, u64));
+
+/// Counts a draw that reads `one`, and gives the one most draws have read so
+/// far, the first of equals. The last draw's was taken before: every other
+/// frame that was another than the scene's, and the shadows jumped.
+fn most_read(seen: &mut Vec<(SunMap, u32)>, one: Option<SunMap>) -> Option<SunMap> {
+    if let Some(one) = one {
+        match seen.iter().position(|s| s.0 == one) {
+            Some(i) => seen[i].1 += 1,
+            None if seen.len() < 16 => seen.push((one, 1)),
+            None => {}
+        }
+    }
+    let most = seen.iter().map(|s| s.1).max()?;
+    seen.iter().find(|s| s.1 == most).map(|s| s.0)
+}
+
+/// This frame's draws that read the sun's shadow map: all, those without the
+/// map bound, those without its matrices, and changes of either among them.
+static SUN_SEEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Traced frames that had a sun map, and those that had none for want of a
+/// draw that reads one, of the map, of its matrices, or because it was
+/// destroyed since; frames in which it changed; changes between having one
+/// and not.
+static SUN_FRAMES: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+static SUN_HAD: AtomicBool = AtomicBool::new(false);
+
+fn sun_draw(map: bool, block: bool) {
+    SUN_SEEN[0].fetch_add(1, Relaxed);
+    if !map {
+        SUN_SEEN[1].fetch_add(1, Relaxed);
+    }
+    if !block {
+        SUN_SEEN[2].fetch_add(1, Relaxed);
+    }
+}
+
+/// Counts a traced frame by why it has no sun map, if it has none.
+pub(crate) fn count_sun(had: bool) {
+    let [draws, no_map, no_block, changes] = SUN_SEEN.each_ref().map(|n| n.swap(0, Relaxed));
+    let why = match had {
+        true => 0,
+        false if draws == 0 => 1,
+        false if no_map == draws => 2,
+        false if no_block == draws => 3,
+        false => 4,
+    };
+    SUN_FRAMES[why].fetch_add(1, Relaxed);
+    if changes > 0 {
+        SUN_FRAMES[5].fetch_add(1, Relaxed);
+    }
+    if SUN_HAD.swap(had, Relaxed) != had {
+        SUN_FRAMES[6].fetch_add(1, Relaxed);
+    }
+}
+
+pub(crate) fn sun_line() -> String {
+    // The last frame's maps: which view and matrices, how many draws.
+    let maps: Vec<String> = {
+        let st = state();
+        st.gpus.first().map_or(Vec::new(), |g| {
+            let views: Vec<u64> = g.sun_maps.iter().map(|s| s.0 .0 .0).collect();
+            g.sun_maps
+                .iter()
+                .map(|&(((view, _), (_, offset)), n)| format!("map{}@{offset}:{n}", views.iter().position(|v| *v == view).unwrap_or(0)))
+                .collect()
+        })
+    };
+    let n = SUN_FRAMES.each_ref().map(|n| n.load(Relaxed));
+    format!("sun_frames={} sun_no_draw={} sun_no_map={} sun_no_matrices={} sun_lost={} sun_changed={} sun_flips={} read={}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], maps.join(","))
+}
+
 /// The engine's shadow map of the sun this frame (see `Gpu::sun_map`).
-pub(crate) fn sun_map(device: usize) -> Option<((u64, u32), (u64, u64))> {
+pub(crate) fn sun_map(device: usize) -> Option<SunMap> {
     state().gpus.iter().find(|g| g.device == device).and_then(|g| g.sun_map)
 }
 
@@ -2122,6 +2213,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         frame_block: None,
         light_grid: None,
         sun_map: None,
+        sun_maps: Vec::new(),
         sky: None,
     };
     let made = (|| {
@@ -2200,5 +2292,19 @@ mod tests {
         // A vertex is a position, a colour, a camera vector, a world
         // position, texture coordinates and a normal.
         assert_eq!(TRIANGLE_BYTES, 288);
+    }
+
+    #[test]
+    fn the_sun_map_most_draws_read_is_taken() {
+        let (scene, other) = (((1, 5), (2, 0)), ((3, 5), (2, 256)));
+        let mut seen = Vec::new();
+        assert_eq!(most_read(&mut seen, None), None);
+        assert_eq!(most_read(&mut seen, Some(other)), Some(other));
+        most_read(&mut seen, Some(scene));
+        assert_eq!(most_read(&mut seen, Some(scene)), Some(scene));
+        most_read(&mut seen, Some(scene));
+        // The last draw's is another than the scene's.
+        assert_eq!(most_read(&mut seen, Some(other)), Some(scene));
+        assert_eq!(seen, [(other, 2), (scene, 3)]);
     }
 }

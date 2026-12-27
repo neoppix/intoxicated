@@ -572,6 +572,8 @@ pub fn control(args: &[&str]) -> Result<String, String> {
             trace::set_on(*w == "on");
             Ok(trace::stats_line())
         }
+        // Why frames had no shadow map of the sun, counted.
+        ["sun"] => Ok(capture::sun_line()),
         ["dump", path] => capture::dump(path),
         ["dump-cache", path] => trace::dump_cache(path),
         ["env", w @ ("on" | "off")] => {

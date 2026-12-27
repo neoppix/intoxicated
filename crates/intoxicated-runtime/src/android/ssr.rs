@@ -4146,10 +4146,9 @@ mod tests {
     // The all off of the effects hotkey, on switches and an effect of the
     // test's own, so the client's are never touched.
 
-    static T_ON: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
-
     fn test_switches() -> Vec<Switched> {
-        ["a", "b", "c"].iter().zip(&T_ON).map(|(&name, on)| Switched { name, on }).collect()
+        // New ones for each test: they run at the same time.
+        ["a", "b", "c"].map(|name| Switched { name, on: Box::leak(Box::new(AtomicBool::new(false))) }).into()
     }
 
     fn now(switches: &[Switched]) -> Vec<bool> {

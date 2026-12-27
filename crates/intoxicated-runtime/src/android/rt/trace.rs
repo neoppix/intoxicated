@@ -411,6 +411,9 @@ const SUN_SIZE: f32 = 0.0093;
 /// on|off`, and `rt shadow-soft 0..8` for how soft they are.
 pub const SHADOWS_ENV: &str = "INTOXICATED_RT_SHADOWS";
 const FLAG_SUN: u32 = 1 << 26;
+/// The engine's map has no cascades (`capture::SunMap`): one matrix, in the
+/// frame's block.
+const FLAG_SUN_PLAIN: u32 = 1 << 29;
 static SHADOWS_ON: OnceLock<AtomicBool> = OnceLock::new();
 static SUN_SOFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1f32.to_bits());
 
@@ -961,6 +964,8 @@ pub(crate) struct Stats {
     pub bump_maps: usize,
     /// The engine's shadow map of the sun was bound.
     pub sun: bool,
+    /// That map has no cascades.
+    pub sun_plain: bool,
 }
 
 struct Gpu {
@@ -1046,6 +1051,9 @@ struct Gpu {
     /// `MAX_COARSER`), the frames since it last looked, and the scales the
     /// buffers' contents were made at.
     coarser: u32,
+    /// When the last frame was traced, and the time between frames.
+    last_trace: Option<std::time::Instant>,
+    frame_us: f32,
     budget_frames: u32,
     /// Looks in a row that wanted the same step (+ coarser, - finer).
     budget_votes: i32,
@@ -1285,6 +1293,8 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         coarser: 0,
         budget_votes: 0,
         gi_base: 0,
+        last_trace: None,
+        frame_us: 16_667.0,
         budget_frames: 0,
         scales: (0, 0),
         readback: Owned::default(),
@@ -2096,7 +2106,8 @@ pub(crate) fn record(
         Some(((view, layout), _)) => DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 },
         None => DescriptorImageInfo { sampler: g.sampler, view: g.dummies[0].2, layout: LAYOUT_SHADER_READ_ONLY },
     };
-    let (buffer, offset) = sun.map_or((g.no_frame_block.buffer, 0), |s| s.1);
+    let (buffer, offset) = sun.map(|s| s.1).filter(|b| b.0 != 0).unwrap_or((g.no_frame_block.buffer, 0));
+    st.stats.sun_plain = sun.is_some_and(|s| s.1 .0 == 0);
     let cascades = DescriptorBufferInfo { buffer, offset, range: CASCADES_BYTES };
     let writes = [
         WriteDescriptorSet { binding: 6, count: 1, image: &map_info, ..write },
@@ -2104,6 +2115,7 @@ pub(crate) fn record(
     ];
     (f.update_descriptor_sets)(g.device as Dev, 2, writes.as_ptr(), 0, std::ptr::null());
     st.stats.sun = sun.is_some();
+    capture::count_sun(sun.is_some());
     if !draws.is_empty() {
         (f.cmd_update_buffer)(cmd, g.draws.buffer, 0, 16 * draws.len() as u64, draws.as_ptr().cast());
     }
@@ -2337,12 +2349,18 @@ pub(crate) fn record(
     stamp(6);
     if temporal {
         // Each pixel's history (by the frame's parity), then that into the
-        // trace image the compose reads.
+        // trace image the compose reads. How long it keeps goes by the time
+        // between frames (`steps`, in microseconds), evened out.
+        let now = std::time::Instant::now();
+        let us = g.last_trace.replace(now).map_or(16_667.0, |t| (now - t).as_micros() as f32).clamp(1000.0, 200_000.0);
+        g.frame_us += 0.1 * (us - g.frame_us);
+        push(&super::super::ssr::Params { steps: g.frame_us as u32, ..tp });
         for pipeline in [TEMPORAL, RESOLVE] {
             g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
             (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[pipeline]);
             (f.cmd_dispatch)(cmd, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
         }
+        push(&tp);
         if soft_on() {
             // The soft look's blur, across then down (`steps`).
             (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[BLUR]);
@@ -2393,6 +2411,9 @@ pub(crate) fn record_gi_apply(cmd: *mut c_void, device: usize, ssr_set: u64, par
     }
     if shadows_on() && st.stats.sun {
         tp.flags |= FLAG_SUN;
+        if st.stats.sun_plain {
+            tp.flags |= FLAG_SUN_PLAIN;
+        }
     }
     (f.cmd_push_constants)(
         cmd,
@@ -2537,7 +2558,11 @@ pub(crate) fn stats_line() -> String {
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         if shadows_on() { "on" } else { "off" },
-        if s.sun { "bound" } else { "none" },
+        match (s.sun, s.sun_plain) {
+            (true, false) => "bound",
+            (true, true) => "plain",
+            _ => "none",
+        },
         s.rough_maps,
         s.bump_maps,
         SHADES[shade().load(Relaxed)],
