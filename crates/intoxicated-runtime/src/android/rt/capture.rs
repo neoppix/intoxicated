@@ -121,6 +121,8 @@ pub(crate) const MODE_DETAIL: u32 = 2 << 30;
 pub(crate) const MODE_TERRAIN: u32 = 3 << 30;
 /// Base colour textures a frame can use.
 pub(crate) const MAX_TEXTURES: usize = 256;
+/// The material blocks a frame's draws can name.
+pub(crate) const MAX_MATERIALS: usize = 512;
 
 /// Bytes per captured triangle.
 pub(crate) const TRIANGLE_BYTES: u64 = 3 * spirv::STRIDE as u64;
@@ -247,6 +249,8 @@ pub(crate) struct Pipeline {
     /// passes on and multiplies it with the colour it passes on, both of
     /// which are captured.
     pub albedo: Option<(u32, u32, bool)>,
+    /// Its texture coordinates are scaled by the material's block.
+    pub scaled: bool,
     /// It blends: its triangles count only where their colour's alpha says
     /// they are opaque (see `build.comp` INSERT).
     pub blends: bool,
@@ -287,7 +291,9 @@ struct Cmd {
     /// The engine's per-frame uniform block (set 0, binding 0): pushed
     /// (buffer, offset, range), and the first dynamic offset bound with set 0.
     pushed_frame: Option<(u64, u64, u64)>,
-    set0_dynamic: u32,
+    set0_dynamic: [u32; 8],
+    /// The other uniform buffers pushed to set 0, by binding.
+    pushed_blocks: HashMap<u32, (u64, u64)>,
 }
 
 /// Our objects on one device.
@@ -310,6 +316,9 @@ struct Gpu {
     /// whether the pipeline blends) each time either changes, and the views
     /// (serial, view, layout).
     draws: Vec<[u32; 4]>,
+    /// Where the material blocks that scale textures are this frame (buffer,
+    /// offset); a draw names its own by place + 1 above its blend bit.
+    materials: Vec<(u64, u64)>,
     textures: Vec<(u32, u64, u32)>,
     /// Every captured draw this frame: (first triangle, triangles, a key
     /// from its pipeline, index count and instances), for matching draws
@@ -386,6 +395,9 @@ struct State {
     /// Binding 0 of each descriptor set the engine wrote as a uniform
     /// buffer: (buffer, offset, range, dynamic).
     set_frames: HashMap<u64, (u64, u64, u64, bool)>,
+    /// Every uniform buffer (and dynamic storage buffer, which takes an
+    /// offset too) of each set, by binding: (buffer, offset, dynamic).
+    set_blocks: HashMap<u64, std::collections::BTreeMap<u32, (u64, u64, bool)>>,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -426,6 +438,7 @@ static UPDATE_WITH_TEMPLATE: AtomicUsize = AtomicUsize::new(0);
 static CMD_BIND_SETS: AtomicUsize = AtomicUsize::new(0);
 static CMD_PUSH: AtomicUsize = AtomicUsize::new(0);
 static CMD_PUSH_TEMPLATE: AtomicUsize = AtomicUsize::new(0);
+static CREATE_BUFFER: AtomicUsize = AtomicUsize::new(0);
 static DESTROY_VIEW: AtomicUsize = AtomicUsize::new(0);
 
 fn next<F: Copy>(slot: &AtomicUsize) -> Option<F> {
@@ -446,6 +459,7 @@ pub(crate) fn hook(name: &[u8], next: *mut c_void) -> *mut c_void {
         b"vkCreateShaderModule" => (&CREATE_SHADER_MODULE, create_shader_module as *const ()),
         b"vkDestroyShaderModule" => (&DESTROY_SHADER_MODULE, destroy_shader_module as *const ()),
         b"vkCreateGraphicsPipelines" => (&CREATE_GRAPHICS_PIPELINES, create_graphics_pipelines as *const ()),
+        b"vkCreateBuffer" => (&CREATE_BUFFER, create_buffer as *const ()),
         b"vkDestroyPipeline" => (&DESTROY_PIPELINE, destroy_pipeline as *const ()),
         b"vkCmdSetScissor" => (&CMD_SET_SCISSOR, cmd_set_scissor as *const ()),
         b"vkUpdateDescriptorSets" => (&UPDATE_SETS, update_sets as *const ()),
@@ -541,6 +555,27 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
     rc
 }
 
+/// `vkCreateBuffer`: the engine's uniform buffers may be copied from as well,
+/// so the trace can read a material's texture scale on the GPU.
+extern "C" fn create_buffer(device: *mut c_void, info: *const c_void, alloc: *const c_void, out: *mut u64) -> i32 {
+    let Some(f) = next::<CreateFn>(&CREATE_BUFFER) else { return VK_ERROR_INITIALIZATION_FAILED };
+    if info.is_null() {
+        return f(device, info, alloc, out);
+    }
+    // SAFETY: `VkBufferCreateInfo` (56 bytes, usage at 32), read during the
+    // engine's own call; the copy outlives ours.
+    let mut copy: [u64; 7] = unsafe { get(info, 0) };
+    let usage = copy[4] as u32;
+    if usage & BUFFER_USAGE_UNIFORM == 0 || usage & BUFFER_USAGE_TRANSFER_SRC != 0 {
+        return f(device, info, alloc, out);
+    }
+    copy[4] |= BUFFER_USAGE_TRANSFER_SRC as u64;
+    f(device, copy.as_ptr().cast(), alloc, out)
+}
+
+const BUFFER_USAGE_TRANSFER_SRC: u32 = 1;
+const BUFFER_USAGE_UNIFORM: u32 = 16;
+
 extern "C" fn destroy_shader_module(device: *mut c_void, module: u64, alloc: *const c_void) {
     state().modules.remove(&(device as usize, module));
     if let Some(f) = next::<DestroyFn>(&DESTROY_SHADER_MODULE) {
@@ -565,7 +600,7 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, blends: false, emission: 0, terrain: false, grid: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, blends: false, emission: 0, terrain: false, grid: false };
     let mut fragment = None;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
@@ -604,6 +639,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
         if let Some(o) = v.outputs {
             if o.colour == a.colour && o.uv == Some(a.uv) {
                 p.albedo = Some((a.set, a.binding, a.scalar));
+                p.scaled = a.scaled;
             }
         }
     }
@@ -774,8 +810,26 @@ unsafe fn image_writes(count: u32, writes: *const u8) -> Vec<(u64, u32, u64, u32
     out
 }
 
-/// A template entry that is the per-frame uniform block (bit 0: dynamic).
+/// A template entry that is a uniform buffer (bit 0: dynamic; the bits above
+/// it its binding, 0 for the per-frame block).
 const FRAME_BLOCK_ENTRY: u32 = 1 << 31;
+
+/// The uniform buffers a template writes: (binding, buffer, offset, dynamic).
+///
+/// # Safety
+/// `data` must be what the engine passes with this template.
+unsafe fn template_blocks(entries: &[(u32, usize)], data: *const u8) -> Vec<(u32, u64, u64, bool)> {
+    if data.is_null() {
+        return Vec::new();
+    }
+    let blocks = entries.iter().filter(|e| e.0 & FRAME_BLOCK_ENTRY != 0);
+    blocks
+        .map(|&(tag, offset)| {
+            let b = data.add(offset) as *const c_void;
+            ((tag & !FRAME_BLOCK_ENTRY) >> 1, get(b, 0), get(b, 8), tag & 1 != 0)
+        })
+        .collect()
+}
 
 /// The per-frame uniform block a template writes: (buffer, offset, range,
 /// dynamic).
@@ -786,7 +840,7 @@ unsafe fn template_frame_block(entries: &[(u32, usize)], data: *const u8) -> Opt
     if data.is_null() {
         return None;
     }
-    let &(tag, offset) = entries.iter().find(|e| e.0 & FRAME_BLOCK_ENTRY != 0)?;
+    let &(tag, offset) = entries.iter().find(|e| e.0 & !1 == FRAME_BLOCK_ENTRY)?;
     let b = data.add(offset) as *const c_void;
     Some((get(b, 0), get(b, 8), get(b, 16), tag & 1 != 0))
 }
@@ -811,6 +865,30 @@ unsafe fn template_images(entries: &[(u32, usize)], data: *const u8) -> Vec<(u32
 
 const DESCRIPTOR_UNIFORM_BUFFER: u32 = 6;
 const DESCRIPTOR_UNIFORM_BUFFER_DYNAMIC: u32 = 8;
+const DESCRIPTOR_STORAGE_BUFFER_DYNAMIC: u32 = 9;
+
+/// A uniform buffer, or a storage buffer that takes a dynamic offset.
+fn is_block(kind: u32) -> bool {
+    matches!(kind, DESCRIPTOR_UNIFORM_BUFFER | DESCRIPTOR_UNIFORM_BUFFER_DYNAMIC | DESCRIPTOR_STORAGE_BUFFER_DYNAMIC)
+}
+
+/// Every such buffer among `count` `VkWriteDescriptorSet`: (set, binding,
+/// buffer, offset, dynamic).
+///
+/// # Safety
+/// `writes` must be `count` valid `VkWriteDescriptorSet`.
+unsafe fn block_writes(count: u32, writes: *const u8) -> Vec<(u64, u32, u64, u64, bool)> {
+    let mut out = Vec::new();
+    for i in 0..if writes.is_null() { 0 } else { count as usize } {
+        let w = writes.add(i * 72) as *const c_void;
+        let (set, binding, element, n, kind, buffers): (u64, u32, u32, u32, u32, *const c_void) =
+            (get(w, 16), get(w, 24), get(w, 28), get(w, 32), get(w, 36), get(w, 48));
+        if element == 0 && n > 0 && !buffers.is_null() && is_block(kind) {
+            out.push((set, binding, get(buffers, 0), get(buffers, 8), kind != DESCRIPTOR_UNIFORM_BUFFER));
+        }
+    }
+    out
+}
 
 /// The uniform buffer at binding 0, element 0, among `count`
 /// `VkWriteDescriptorSet`: (set, buffer, offset, range, dynamic).
@@ -845,13 +923,18 @@ extern "C" fn update_sets(device: *mut c_void, count: u32, writes: *const u8, co
     let found = unsafe { image_writes(count, writes) };
     // SAFETY: as above.
     let blocks = unsafe { frame_block_writes(count, writes) };
-    if !found.is_empty() || !blocks.is_empty() {
+    // SAFETY: as above.
+    let all = unsafe { block_writes(count, writes) };
+    if !found.is_empty() || !all.is_empty() {
         let mut st = state();
         for (set, binding, view, layout) in found {
             st.set_views.entry(set).or_default().insert(binding, (view, layout));
         }
         for (set, buffer, offset, range, dynamic) in blocks {
             st.set_frames.insert(set, (buffer, offset, range, dynamic));
+        }
+        for (set, binding, buffer, offset, dynamic) in all {
+            st.set_blocks.entry(set).or_default().insert(binding, (buffer, offset, dynamic));
         }
     }
     drop(timed);
@@ -877,10 +960,10 @@ extern "C" fn create_template(device: *mut c_void, info: *const c_void, alloc: *
                 if element == 0 && count > 0 && matches!(kind, DESCRIPTOR_COMBINED_IMAGE_SAMPLER | DESCRIPTOR_SAMPLED_IMAGE) {
                     e.push((binding, offset));
                 }
-                // The per-frame uniform block, by an impossible binding
-                // number so the image readers pass it by.
-                if binding == 0 && element == 0 && count > 0 && matches!(kind, DESCRIPTOR_UNIFORM_BUFFER | DESCRIPTOR_UNIFORM_BUFFER_DYNAMIC) {
-                    e.push((FRAME_BLOCK_ENTRY | u32::from(kind == DESCRIPTOR_UNIFORM_BUFFER_DYNAMIC), offset));
+                // The uniform buffers, by impossible binding numbers so the
+                // image readers pass them by.
+                if element == 0 && count > 0 && is_block(kind) {
+                    e.push((FRAME_BLOCK_ENTRY | binding << 1 | u32::from(kind != DESCRIPTOR_UNIFORM_BUFFER), offset));
                 }
             }
             (e, set)
@@ -901,12 +984,17 @@ extern "C" fn update_with_template(device: *mut c_void, set: u64, template: u64,
             let found = unsafe { template_images(entries, data) };
             // SAFETY: as above.
             let block = unsafe { template_frame_block(entries, data) };
+            // SAFETY: as above.
+            let all = unsafe { template_blocks(entries, data) };
             let views = st.set_views.entry(set).or_default();
             for (binding, view, layout) in found {
                 views.insert(binding, (view, layout));
             }
             if let Some(b) = block {
                 st.set_frames.insert(set, b);
+            }
+            if !all.is_empty() {
+                st.set_blocks.entry(set).or_default().extend(all.into_iter().map(|(b, buffer, offset, dynamic)| (b, (buffer, offset, dynamic))));
             }
         }
     }
@@ -937,10 +1025,12 @@ extern "C" fn cmd_bind_sets(
                 }
             }
             // Dynamic offsets go in set and binding order: set 0's first,
-            // binding 0 its first when it is dynamic.
+            // each set's by binding.
             if first == 0 && dynamic_count > 0 && !dynamic.is_null() {
                 // SAFETY: the engine's array of `dynamic_count` offsets.
-                c.set0_dynamic = unsafe { *dynamic };
+                for (i, d) in c.set0_dynamic.iter_mut().enumerate().take(dynamic_count as usize) {
+                    *d = unsafe { *dynamic.add(i) };
+                }
             }
         }
     }
@@ -956,12 +1046,15 @@ extern "C" fn cmd_push(cmd: *mut c_void, bind_point: u32, layout: u64, set: u32,
         let found = unsafe { image_writes(count, writes) };
         // SAFETY: as above.
         let blocks = unsafe { frame_block_writes(count, writes) };
+        // SAFETY: as above.
+        let all = unsafe { block_writes(count, writes) };
         let mut st = state();
         if let Some(c) = st.cmds.get_mut(&(cmd as usize)) {
             for (_, binding, view, layout) in found {
                 c.pushed.insert((set, binding), (view, layout));
             }
             if set == 0 {
+                c.pushed_blocks.extend(all.iter().map(|b| (b.1, (b.2, b.3))));
                 if let Some(&(_, buffer, offset, range, _)) = blocks.first() {
                     c.pushed_frame = Some((buffer, offset, range));
                 }
@@ -982,7 +1075,12 @@ extern "C" fn cmd_push_template(cmd: *mut c_void, template: u64, layout: u64, se
             let found = unsafe { template_images(entries, data) };
             // SAFETY: as above.
             let block = unsafe { template_frame_block(entries, data) };
+            // SAFETY: as above.
+            let all = unsafe { template_blocks(entries, data) };
             if let Some(c) = st.cmds.get_mut(&(cmd as usize)) {
+                if set == 0 {
+                    c.pushed_blocks.extend(all.iter().map(|b| (b.0, (b.1, b.2))));
+                }
                 for (binding, view, layout) in found {
                     c.pushed.insert((set, binding), (view, layout));
                 }
@@ -1025,6 +1123,19 @@ fn bound_view(st: &State, c: &Cmd, set: u32, binding: u32) -> Option<(u64, u32)>
         Some(&v) => Some(v),
         None => st.set_views.get(c.sets.get(set as usize)?)?.get(&binding).copied(),
     }
+}
+
+/// Where the material's uniform block bound in `c` is: (buffer, offset).
+fn material_block(st: &State, c: &Cmd) -> Option<(u64, u64)> {
+    if let Some(&b) = c.pushed_blocks.get(&spirv::MATERIAL_BINDING) {
+        return Some(b);
+    }
+    let blocks = st.set_blocks.get(&c.sets[spirv::MATERIAL_SET as usize])?;
+    let &(buffer, offset, dynamic) = blocks.get(&spirv::MATERIAL_BINDING)?;
+    // Its dynamic offset comes after those of the lower bindings.
+    let place = blocks.range(..spirv::MATERIAL_BINDING).filter(|(_, b)| b.2).count();
+    let moved = if dynamic { *c.set0_dynamic.get(place)? as u64 } else { 0 };
+    (buffer != 0).then_some((buffer, offset + moved))
 }
 
 /// The base colour texture a draw in `c` with pipeline `p` samples:
@@ -1178,6 +1289,7 @@ pub(crate) fn pass_beginning(pass: &Pass) {
         g.bytes = 0;
         g.overflowed = false;
         g.draws.clear();
+        g.materials.clear();
         g.textures.clear();
         g.motion_draws.clear();
         g.frame_block = None;
@@ -1385,7 +1497,26 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                 }
                 // The draw's base colour texture, numbered, from its first
                 // triangle on.
-                let texture = st.cmds.get(&(cmd as usize)).zip(p.as_ref()).and_then(|(c, p)| draw_texture(&st, c, p));
+                let mut texture = st.cmds.get(&(cmd as usize)).zip(p.as_ref()).and_then(|(c, p)| draw_texture(&st, c, p));
+                // Its material's place in the list; without one the scale
+                // is not known and the texture is left out.
+                let mut material = 0;
+                if texture.is_some() && p.as_ref().is_some_and(|p| p.scaled) {
+                    let block = st.cmds.get(&(cmd as usize)).and_then(|c| material_block(&st, c));
+                    let g = st.gpus.iter_mut().find(|g| g.device == device).expect("found above");
+                    let place = block.and_then(|b| {
+                        g.materials.iter().rposition(|m| *m == b).or_else(|| {
+                            (g.materials.len() < MAX_MATERIALS).then(|| {
+                                g.materials.push(b);
+                                g.materials.len() - 1
+                            })
+                        })
+                    });
+                    match place {
+                        Some(i) => material = i as u32 + 1,
+                        None => texture = None,
+                    }
+                }
                 let terrain = p.as_ref().is_some_and(|p| p.terrain);
                 let code = match texture {
                     _ if terrain => MODE_TERRAIN,
@@ -1410,7 +1541,7 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                 let frame_block = st.cmds.get(&(cmd as usize)).and_then(|c| {
                     c.pushed_frame.or_else(|| {
                         st.set_frames.get(&c.sets[0]).map(|&(buffer, offset, range, dynamic)| {
-                            (buffer, offset + if dynamic { c.set0_dynamic as u64 } else { 0 }, range)
+                            (buffer, offset + if dynamic { c.set0_dynamic[0] as u64 } else { 0 }, range)
                         })
                     })
                 });
@@ -1426,7 +1557,7 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                 if frame_block.is_some() {
                     g.frame_block = frame_block;
                 }
-                let blended = u32::from(p.as_ref().is_some_and(|p| p.blends));
+                let blended = u32::from(p.as_ref().is_some_and(|p| p.blends)) | material << 1;
                 let emission = p.as_ref().map_or(0, |p| p.emission);
                 if g.draws.last().map_or((0, 0, 0), |d| (d[1], d[2], d[3])) != (code, blended, emission) {
                     g.draws.push([(g.bytes / TRIANGLE_BYTES) as u32, code, blended, emission]);
@@ -1564,6 +1695,11 @@ pub(crate) fn frame_motion_draws(device: usize) -> Vec<[u32; 3]> {
 /// (buffer, offset, range).
 pub(crate) fn frame_block(device: usize) -> Option<(u64, u64, u64)> {
     state().gpus.iter().find(|g| g.device == device).and_then(|g| g.frame_block)
+}
+
+/// Where this frame's material blocks are (see `Gpu::materials`).
+pub(crate) fn frame_materials(device: usize) -> Vec<(u64, u64)> {
+    state().gpus.iter().find(|g| g.device == device).map(|g| g.materials.clone()).unwrap_or_default()
 }
 
 /// The engine's light grid this frame (see `Gpu::light_grid`).
@@ -1854,6 +1990,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         bytes: 0,
         overflowed: false,
         draws: Vec::new(),
+        materials: Vec::new(),
         textures: Vec::new(),
         motion_draws: Vec::new(),
         frame_block: None,

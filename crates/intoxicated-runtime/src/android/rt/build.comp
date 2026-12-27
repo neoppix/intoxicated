@@ -159,8 +159,11 @@ void add_emitter(uint i) {
 layout(std430, set = BUFSET, binding = 8) buffer Tris { vec4 tris[]; };
 // The cache: `SLOT_WORDS` words a slot, at the `S_*` offsets.
 layout(std430, set = BUFSET, binding = 9) buffer Slots { uint slots[]; };
-// This frame's draws: first triangle, texture code, source, 1 when the
-// pipeline blends; by first triangle.
+// This frame's draws: first triangle, texture code, source, bit 0 when the
+// pipeline blends and above it the place (+1) of the material that scales
+// its texture coordinates; by first triangle. From MATERIALS on, by place,
+// each material's scale (x).
+const uint MATERIALS = 4096u;
 layout(std430, set = BUFSET, binding = 10) readonly buffer Draws { uvec4 draws[]; };
 // The motion (`trace.rs` match_draws): this frame's captured draws, (first
 // triangle, triangles, the same draw's first triangle the frame before or
@@ -532,6 +535,14 @@ void main() {
         tris[TRI_VEC4 * i + k] = vec4(W[k].xyz, uintBitsToFloat(col[k]));
     }
     uvec4 d = draw_of(i);
+    if (d.w > 1u) {
+        float scale = uintBitsToFloat(draws[MATERIALS + (d.w >> 1) - 1u].x);
+        if (scale != 0.0 && !isnan(scale) && !isinf(scale)) {
+            for (uint k = 0u; k < 3u; ++k) {
+                uv[k] *= scale;
+            }
+        }
+    }
     // Its move since the last frame: the same triangle of the same draw
     // then (its middle), where it kept its size and moved less than 16
     // studs; a cached one that was drawn in the same place the frame
@@ -576,7 +587,7 @@ void main() {
     // gives off light, d.z) counts unless it is nearly invisible.
     float alpha = min(xfb[VERTEX_VEC4 * 3u * i + 1u].a, min(xfb[VERTEX_VEC4 * (3u * i + 1u) + 1u].a, xfb[VERTEX_VEC4 * (3u * i + 2u) + 1u].a));
     bool emits = d.z != 0u;
-    if (d.w != 0u && !(alpha >= (emits ? 0.05 : 0.95))) {
+    if ((d.w & 1u) != 0u && !(alpha >= (emits ? 0.05 : 0.95))) {
         emits = false;
         for (uint k = 0u; k < 3u; ++k) {
             tris[TRI_VEC4 * i + k] = vec4(W[0].xyz, uintBitsToFloat(col[k]));

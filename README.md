@@ -535,7 +535,10 @@ What to know before turning it on:
 - While on it replaces the screen-space reflections entirely.
 - A hit takes its own colour, as the engine's shader makes it: the part's
   colour times its texture where the shader samples the texture at the
-  coordinates it is given (clothing and faces), else the part's flat colour;
+  coordinates it is given (clothing, faces and textured meshes) or at those
+  times the material's scale (copied from the engine's material block, `rt
+  stats` `materials`), else the part's flat colour, as studs and the
+  materials laid over a part from three sides still are;
   lit as the engine lights it, with its sun (a ray to the sun for the
   shadow), its ambient and its exposure, read from the engine's per-frame
   uniform block, which the trace binds as the engine does.

@@ -157,6 +157,8 @@ const TRI_BYTES: u64 = 96;
 /// Draws a frame can tell the build about (16 bytes each), and the entries
 /// of the serial-to-texture table (8 bytes each).
 const MAX_DRAWS: usize = 4096;
+/// The draws, then the materials' texture scales (`build.comp` MATERIALS).
+const DRAWS_BYTES: u64 = 16 * (MAX_DRAWS + capture::MAX_MATERIALS) as u64;
 const TEX_MAP: usize = 1024;
 /// Textures in the trace's set 2.
 const TEXTURES: u32 = capture::MAX_TEXTURES as u32;
@@ -634,6 +636,8 @@ pub(crate) struct Stats {
     pub light: bool,
     /// The engine's light grid was bound.
     pub grid: bool,
+    /// The material blocks the frame's textures are scaled by.
+    pub materials: usize,
 }
 
 struct Gpu {
@@ -1114,7 +1118,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
     g.blocks = make_buffer(&g.buffers, d, &types, BLOCK_BYTES * g.block_room, usage, false)?;
     g.tris = make_buffer(&g.buffers, d, &types, TRI_BYTES * listed(), usage, false)?;
     g.slots = make_buffer(&g.buffers, d, &types, SLOT_BYTES * slots() as u64, usage, false)?;
-    g.draws = make_buffer(&g.buffers, d, &types, 16 * MAX_DRAWS as u64, usage, false)?;
+    g.draws = make_buffer(&g.buffers, d, &types, DRAWS_BYTES, usage, false)?;
     g.tex_map = make_buffer(&g.buffers, d, &types, 8 * TEX_MAP as u64, usage, false)?;
     g.env = make_buffer(&g.buffers, d, &types, ENV_BYTES, usage, false)?;
     g.gi = [
@@ -1256,7 +1260,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         DescriptorBufferInfo { buffer: g.blocks.buffer, offset: 0, range: BLOCK_BYTES * g.block_room },
         DescriptorBufferInfo { buffer: g.tris.buffer, offset: 0, range: TRI_BYTES * listed() },
         DescriptorBufferInfo { buffer: g.slots.buffer, offset: 0, range: SLOT_BYTES * slots() as u64 },
-        DescriptorBufferInfo { buffer: g.draws.buffer, offset: 0, range: 16 * MAX_DRAWS as u64 },
+        DescriptorBufferInfo { buffer: g.draws.buffer, offset: 0, range: DRAWS_BYTES },
         DescriptorBufferInfo { buffer: g.tex_map.buffer, offset: 0, range: 8 * TEX_MAP as u64 },
         DescriptorBufferInfo { buffer: g.env.buffer, offset: 0, range: ENV_BYTES },
         DescriptorBufferInfo { buffer: g.gi[0].buffer, offset: 0, range: g.gi_room },
@@ -1584,6 +1588,13 @@ pub(crate) fn record(
     if !draws.is_empty() {
         (f.cmd_update_buffer)(cmd, g.draws.buffer, 0, 16 * draws.len() as u64, draws.as_ptr().cast());
     }
+    // Each material's texture scale, the first value of its block.
+    let materials = capture::frame_materials(device);
+    for (i, &(buffer, offset)) in materials.iter().enumerate().take(capture::MAX_MATERIALS) {
+        let region = [offset, 16 * (MAX_DRAWS + i) as u64, 4];
+        (g.buffers.copy_buffer)(cmd, buffer, g.draws.buffer, 1, region.as_ptr());
+    }
+    st.stats.materials = materials.len();
     // The draws matched to the last frame's (same key, same occurrence of
     // it), for the motion of what moves.
     let matched = match_draws(&capture::frame_motion_draws(device), &mut g.last_draws);
@@ -1943,12 +1954,13 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} light_grid={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         SHADES[shade().load(Relaxed)],
         if s.light { "bound" } else { "none" },
         if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
+        s.materials,
         if env_on() { "on" } else { "off" },
         if gi_on() { "on" } else { "off" },
         gi_gain(),

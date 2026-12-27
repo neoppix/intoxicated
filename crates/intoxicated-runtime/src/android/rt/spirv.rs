@@ -664,7 +664,14 @@ pub(crate) struct Albedo {
     pub uv: u32,
     pub colour: u32,
     pub scalar: bool,
+    /// Its coordinates are the vertex shader's times the first value of the
+    /// engine's material block (`MATERIAL_SET`, `MATERIAL_BINDING`).
+    pub scaled: bool,
 }
+
+/// Where the engine's fragment shaders have their material's uniform block.
+pub(crate) const MATERIAL_SET: u32 = 0;
+pub(crate) const MATERIAL_BINDING: u32 = 2;
 
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
@@ -688,6 +695,30 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
         list.iter()
             .find(|i| i.op == OP_DECORATE && i.len >= 4 && words[i.at + 1] == id && words[i.at + 2] == what)
             .map(|i| words[i.at + 3])
+    };
+    let is_one = |id: u32| {
+        let mut id = id;
+        for _ in 0..2 {
+            let Some(i) = list.iter().find(|i| matches!(i.op, OP_CONSTANT | OP_CONSTANT_COMPOSITE) && i.len >= 4 && words[i.at + 2] == id) else {
+                return false;
+            };
+            if i.op == OP_CONSTANT {
+                return words[i.at + 3] == 1f32.to_bits();
+            }
+            id = words[i.at + 3];
+        }
+        false
+    };
+    // The first value of the engine's material block (its texture scale).
+    let is_material_scale = |id: u32| {
+        let Some((OP_LOAD, x)) = flow.defs.get(&id) else { return false };
+        // (`Flow` keeps no access chains among its definitions.)
+        let chain = list.iter().find(|i| matches!(i.op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN) && i.len >= 5 && Some(&words[i.at + 2]) == x.first());
+        let Some(chain) = chain.map(|i| &words[i.at + 3..i.at + i.len]) else { return false };
+        chain.len() >= 2
+            && decoration(chain[0], DECORATION_DESCRIPTOR_SET) == Some(MATERIAL_SET)
+            && decoration(chain[0], DECORATION_BINDING) == Some(MATERIAL_BINDING)
+            && chain[1..].iter().all(|&k| list.iter().any(|i| i.op == OP_CONSTANT && i.len >= 4 && words[i.at + 2] == k && words[i.at + 3] == 0))
     };
     let type_of = |id: u32| list.iter().find(|i| i.len >= 3 && words[i.at + 2] == id).map(|i| (i.op, words[i.at + 1]));
     let float = list.iter().find(|i| i.op == OP_TYPE_FLOAT && i.len >= 3 && words[i.at + 2] == 32).map(|i| words[i.at + 1])?;
@@ -714,6 +745,42 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
             }
         }
         None
+    };
+    // The input texture coordinates come from, and whether they are scaled
+    // by the material: as they come, times the scale, or moved by the sine
+    // of a random number (which hides a texture's repeats; the move is left
+    // out, the texture is the same).
+    let coordinates_of = |id: u32| -> Option<(u32, bool)> {
+        if let Some(at) = input_of(id) {
+            return Some((at, false));
+        }
+        let (op, x) = flow.defs.get(&id)?;
+        if x.len() < 2 {
+            return None;
+        }
+        [(x[0], x[1]), (x[1], x[0])].into_iter().find_map(|(uv, by)| {
+            let at = input_of(uv)?;
+            match *op {
+                OP_VECTOR_TIMES_SCALAR if is_material_scale(by) => Some((at, true)),
+                OP_F_MUL => match flow.defs.get(&by) {
+                    Some((OP_COMPOSITE_CONSTRUCT, s)) if !s.is_empty() && s.iter().all(|&s| is_material_scale(s)) => Some((at, true)),
+                    _ => None,
+                },
+                OP_F_ADD => match flow.defs.get(&by) {
+                    Some((OP_EXT_INST, s)) if s.len() >= 2 && s[1] == GLSL_SIN => Some((at, false)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        })
+    };
+    // The input a colour comes from: as it comes, or mixed from white by
+    // the texture's alpha (`mix(1, colour, a)`), taken as the colour.
+    let colour_of = |id: u32| {
+        input_of(id).or_else(|| match flow.defs.get(&id) {
+            Some((OP_EXT_INST, x)) if x.len() == 5 && x[1] == GLSL_MIX && is_one(x[2]) => input_of(x[3]),
+            _ => None,
+        })
     };
     // The texture variable a sampled image comes from.
     let texture_of = |id: u32| {
@@ -747,23 +814,23 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
         }
         false
     };
-    let samples: Vec<(u32, u32, u32)> = list
+    let samples: Vec<(u32, u32, (u32, bool))> = list
         .iter()
         .filter(|i| matches!(i.op, OP_IMAGE_SAMPLE_IMPLICIT_LOD | OP_IMAGE_SAMPLE_EXPLICIT_LOD) && i.len >= 5)
         .filter_map(|i| {
             let (result, image, coord) = (words[i.at + 2], words[i.at + 3], words[i.at + 4]);
-            Some((result, texture_of(image)?, input_of(coord)?))
+            Some((result, texture_of(image)?, coordinates_of(coord)?))
         })
         .collect();
     for i in list.iter().filter(|i| matches!(i.op, OP_F_MUL | OP_VECTOR_TIMES_SCALAR) && i.len >= 5) {
         let (a, b) = (words[i.at + 3], words[i.at + 4]);
-        for &(sample, texture, uv) in &samples {
+        for &(sample, texture, (uv, scaled)) in &samples {
             for (tex_side, other) in [(a, b), (b, a)] {
                 if !reaches(tex_side, sample) {
                     continue;
                 }
                 // The other side: an input's colour, as it comes.
-                let Some(colour) = input_of(other) else { continue };
+                let Some(colour) = colour_of(other) else { continue };
                 let scalar = type_of(tex_side).is_some_and(|(_, t)| t == float);
                 return Some(Albedo {
                     set: decoration(texture, DECORATION_DESCRIPTOR_SET).unwrap_or(0),
@@ -771,6 +838,7 @@ pub(crate) fn fragment_albedo(words: &[u32]) -> Option<Albedo> {
                     uv,
                     colour,
                     scalar,
+                    scaled,
                 });
             }
         }
@@ -843,6 +911,9 @@ impl Emission {
 
 const OP_CONSTANT_COMPOSITE: u16 = 44;
 const GLSL_POW: u32 = 26;
+const GLSL_SIN: u32 = 13;
+const GLSL_MIX: u32 = 46;
+const OP_F_ADD: u16 = 129;
 
 pub(crate) fn fragment_emission(words: &[u32]) -> Option<Emission> {
     let list = instructions(words).ok()?;
@@ -1182,8 +1253,8 @@ mod tests {
         const FS: &[u32] = include!("test_fs.spv.rs");
         const DETAIL: &[u32] = include!("test_fs_detail.spv.rs");
         const SCALED: &[u32] = include!("test_fs_scaled.spv.rs");
-        assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false }));
-        assert_eq!(fragment_albedo(DETAIL), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: true }));
+        assert_eq!(fragment_albedo(FS), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: false, scaled: false }));
+        assert_eq!(fragment_albedo(DETAIL), Some(Albedo { set: 0, binding: 3, uv: 0, colour: 1, scalar: true, scaled: false }));
         assert_eq!(fragment_albedo(SCALED), None, "scaled coordinates are not followed");
         assert_eq!(fragment_albedo(VS), None, "a vertex shader has none");
         // The test vertex shader passes its colour at 1 and has no texture
@@ -1215,6 +1286,22 @@ mod tests {
         let list = instructions(VS).unwrap();
         let flow = Flow::new(VS, &list);
         assert!(!is_terrain(VS, &list, &flow));
+    }
+
+    /// Prints what is found in the shaders of `INTOXICATED_SPV_DIR` (from
+    /// `INTOXICATED_RT_DUMP`), one a line.
+    #[test]
+    #[ignore = "needs a directory of dumped shaders"]
+    fn list_the_textures_of_dumped_shaders() {
+        let dir = std::env::var("INTOXICATED_SPV_DIR").expect("INTOXICATED_SPV_DIR");
+        for f in std::fs::read_dir(dir).expect("the directory").flatten() {
+            let path = f.path();
+            if path.extension().is_none_or(|e| e != "spv") {
+                continue;
+            }
+            let words: Vec<u32> = std::fs::read(&path).expect("a shader").chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            println!("SPV {} {:?} {:?}", path.display(), fragment_albedo(&words), vertex_info(&words));
+        }
     }
 
     #[test]
