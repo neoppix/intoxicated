@@ -6,13 +6,15 @@
 //   to the client    {"want":"private|friends|public","cursor":C,"ascending":B,"excludeFull":B}
 //                    {"want":"faces","keys":[K...]}
 //                    {"join":ID}  {"joinPrivate":ID}
-//                    {"want":"settings","id":ID}  {"addPeople":ID}
-//                    {"change":ID, and one of "name":TEXT, "active":B, "friends":B, "newLink":true}
+//                    {"want":"settings","id":ID}  {"want":"people","text":T}
+//                    {"change":ID, and one of "name":TEXT, "active":B, "friends":B, "newLink":true,
+//                     "add":[PERSON...]}
 //   from the client  {"list":"private|friends|public","servers":[...],"next":C,"error":TEXT}
 //                    {"face":K,"image":BASE64}
 //                    {"settings":ID,"name","experience","price","active","friends",
 //                     "members":[NAME...],"link","icon":BASE64}, or with "error":TEXT;
 //                     the answer to "want" and to every "change"
+//                    {"people":T,"found":[{"id","name","face"}...],"error":TEXT}
 //                    {"close":true}
 //
 // A server is {"id","playing","max","faces":[K...]}, a private one also has
@@ -27,6 +29,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
@@ -40,6 +43,7 @@
 #include <QStackedWidget>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <functional>
 
@@ -207,6 +211,7 @@ class ServerList : public Page {
         refresh(QStringLiteral("public"));
     }
 
+    QPixmap faceOf(const QString &key) const { return m_faces.value(key); }
     void refreshPrivate() { refresh(QStringLiteral("private")); }
 
     void receive(const QJsonObject &o) {
@@ -550,6 +555,7 @@ class ServerSettings : public Page {
     }
 
     std::function<void()> back;
+    std::function<void(const QString &)> addPeople;
 
     void open(const QString &id) {
         m_id = id;
@@ -717,7 +723,10 @@ class ServerSettings : public Page {
         toggle(p, QRectF(iright - 40, y + 17, 40, 24), friends, [this, friends] { change(QStringLiteral("friends"), !friends); });
         line(p, ix, iright, y + 53);
         text(p, QRectF(ix, y + 74, w - 160, 24), QStringLiteral("Server Members"), font(16, QFont::Bold), m_theme.text);
-        big(p, QRectF(iright - 99, y + 66, 99, 40), QStringLiteral("Add People"), [this] { say({{"addPeople", m_id}}); });
+        big(p, QRectF(iright - 99, y + 66, 99, 40), QStringLiteral("Add People"), [this] {
+            if (addPeople)
+                addPeople(m_id);
+        });
         y += 125;
         if (members.isEmpty())
             text(p, QRectF(ix, y, 200, 24), QStringLiteral("None"), font(16), m_theme.muted);
@@ -766,6 +775,208 @@ class ServerSettings : public Page {
     QPixmap m_icon;
     bool m_busy = false;
     bool m_copied = false;
+};
+
+// "Add People", over the dimmed page. Several people can be picked; they are
+// added together, and the dialog stays open with the reason when Roblox refuses.
+class AddPeople : public Page {
+  public:
+    AddPeople(const Theme &theme, const QString &family, QWidget *window) : Page(theme, family), m_edit(new QLineEdit(this)) {
+        setParent(window);
+        window->installEventFilter(this);
+        m_edit->setFont(font(16));
+        m_edit->setFrame(false);
+        m_edit->setPlaceholderText(QStringLiteral("Search for Users"));
+        QPalette look = m_edit->palette();
+        look.setColor(QPalette::Base, theme.panel);
+        look.setColor(QPalette::Text, theme.text);
+        look.setColor(QPalette::PlaceholderText, theme.muted);
+        m_edit->setPalette(look);
+        m_wait.setSingleShot(true);
+        m_wait.setInterval(400);
+        connect(&m_wait, &QTimer::timeout, this, [this] { say({{"want", "people"}, {"text", m_edit->text().trimmed()}}); });
+        connect(m_edit, &QLineEdit::textChanged, this, [this] {
+            m_found.clear();
+            m_picked.clear();
+            m_error.clear();
+            m_scroll = 0;
+            if (m_edit->text().trimmed().isEmpty())
+                m_wait.stop();
+            else
+                m_wait.start();
+            relayout();
+        });
+        connect(m_edit, &QLineEdit::returnPressed, this, [this] { add(); });
+        hide();
+    }
+
+    void open(const QString &server) {
+        m_server = server;
+        m_busy = false;
+        m_edit->clear();
+        m_error.clear();
+        setGeometry(parentWidget()->rect());
+        show();
+        raise();
+        m_edit->setFocus();
+        relayout();
+    }
+
+    void found(const QJsonObject &o) {
+        // An answer to an older search is not what is typed now.
+        if (o.value(QLatin1String("people")).toString() != m_edit->text().trimmed())
+            return;
+        m_found.clear();
+        m_error = o.value(QLatin1String("error")).toString();
+        QStringList faces;
+        for (const QJsonValue &v : o.value(QLatin1String("found")).toArray()) {
+            const QJsonObject who = v.toObject();
+            m_found.append({who.value(QLatin1String("id")).toString(), who.value(QLatin1String("name")).toString(),
+                            who.value(QLatin1String("face")).toString()});
+            if (!m_faces.contains(m_found.last().face))
+                faces.append(m_found.last().face);
+        }
+        if (!faces.isEmpty())
+            say({{"want", "faces"}, {"keys", QJsonArray::fromStringList(faces)}});
+        relayout();
+    }
+
+    void face(const QString &key, const QPixmap &image) {
+        m_faces.insert(key, image);
+        update();
+    }
+
+    /// The answer to a change. True when it belonged to this dialog and was refused.
+    bool refused(const QJsonObject &o) {
+        if (!isVisible() || !m_busy)
+            return false;
+        m_busy = false;
+        m_error = o.value(QLatin1String("error")).toString();
+        if (m_error.isEmpty())
+            hide();
+        relayout();
+        return !m_error.isEmpty();
+    }
+
+  protected:
+    bool eventFilter(QObject *o, QEvent *e) override {
+        if (o == parent() && e->type() == QEvent::Resize)
+            setGeometry(parentWidget()->rect());
+        return Page::eventFilter(o, e);
+    }
+    void keyPressEvent(QKeyEvent *e) override {
+        if (e->key() == Qt::Key_Escape)
+            hide();
+    }
+    void wheelEvent(QWheelEvent *e) override {
+        m_scroll = qBound(0.0, m_scroll - e->angleDelta().y() / 120.0 * 40, qMax(0.0, m_found.size() * 56.0 - 178));
+        update();
+        e->accept();
+    }
+
+  private:
+    struct Person {
+        QString id, name, face;
+    };
+
+    void add() {
+        if (m_busy)
+            return;
+        if (m_picked.isEmpty()) {
+            m_error = QStringLiteral("Please select at least one user to add");
+        } else {
+            m_busy = true;
+            m_error.clear();
+            say({{"change", m_server}, {"add", QJsonArray::fromStringList(m_picked)}});
+        }
+        relayout();
+    }
+
+    double draw(QPainter *p) override {
+        const double shown = m_found.isEmpty() ? 0 : qMin(m_found.size() * 56.0 + 2, 180.0);
+        const double list = shown > 0 ? shown + 12 : 0, wrong = m_error.isEmpty() ? 0 : 32;
+        const double w = qMin(480.0, width() - 24.0), h = 196 + list + wrong;
+        const double left = (width() - w) / 2, top = qMax(8.0, (height() - h) / 2);
+        const double x = left + 21, right = left + w - 21;
+        const QRectF field(x, top + 67, right - x, 48);
+        m_edit->setGeometry(field.adjusted(11, 4, -11, -4).toRect());
+        const QColor red("#d92d20");
+        if (p) {
+            p->fillRect(rect(), QColor(0, 0, 0, 120));
+            p->setPen(Qt::NoPen);
+            for (int i = 12; i > 0; i -= 2) {
+                p->setBrush(QColor(0, 0, 0, 8));
+                p->drawRoundedRect(QRectF(left - i, top - i + 8, w + 2 * i, h + 2 * i), 16 + i, 16 + i);
+            }
+            p->setBrush(m_theme.panel);
+            p->drawRoundedRect(QRectF(left, top, w, h), 16, 16);
+            p->setBrush(Qt::NoBrush);
+            p->setPen(QPen(m_error.isEmpty() ? QColor("#335fff") : red, m_error.isEmpty() ? 2 : 1));
+            p->drawRoundedRect(field.adjusted(1, 1, -1, -1), 8, 8);
+        }
+        text(p, QRectF(x, top + 25, right - x, 26), QStringLiteral("Add People"), font(20, QFont::Bold), m_theme.text);
+        double y = top + 115;
+        if (shown > 0) {
+            const QRectF box(x, y + 12, right - x, shown);
+            if (p) {
+                p->setPen(QPen(m_theme.button, 1));
+                p->drawRoundedRect(box.adjusted(.5, .5, -.5, -.5), 8, 8);
+                p->save();
+                p->setClipRect(box.adjusted(1, 1, -1, -1));
+            }
+            for (int i = 0; i < m_found.size(); ++i) {
+                const Person &who = m_found[i];
+                const QRectF row(box.left() + 1, box.top() + 1 + i * 56 - m_scroll, box.width() - 2, 56);
+                const QRectF seen = row.intersected(box);
+                if (seen.isEmpty())
+                    continue;
+                const bool picked = m_picked.contains(who.id);
+                if (p) {
+                    if (picked || seen.contains(m_mouse))
+                        p->fillRect(row, picked ? m_theme.button : m_theme.circle);
+                    const QPixmap image = m_faces.value(who.face);
+                    if (!image.isNull())
+                        p->drawPixmap(QRectF(row.left() + 11, row.top() + 16, 24, 24), image, image.rect());
+                    p->fillRect(QRectF(row.left() + 48, row.bottom() - 1, row.width() - 60, 1), m_theme.button);
+                    if (picked) {
+                        p->setPen(QPen(m_theme.text, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                        const QPointF c(row.right() - 24, row.center().y());
+                        p->drawPolyline(QPolygonF({c + QPointF(-5, 0), c + QPointF(-1, 4), c + QPointF(6, -4)}));
+                    }
+                }
+                text(p, QRectF(row.left() + 48, row.top(), row.width() - 96, 56), who.name, font(14, QFont::Bold), m_theme.text);
+                if (!m_busy)
+                    m_hits.append({seen, [this, id = who.id] {
+                                       if (!m_picked.removeOne(id))
+                                           m_picked.append(id);
+                                       m_error.clear();
+                                       relayout();
+                                   }});
+            }
+            if (p)
+                p->restore();
+            y += list;
+        }
+        if (wrong > 0) {
+            text(p, QRectF(x, y + 11, right - x, 24), m_error, font(16), red);
+            y += wrong;
+        }
+        const double half = (right - x - 8) / 2;
+        button(p, QRectF(x, y + 20, half, 40), QStringLiteral("Add"), QColor("#335fff"), Qt::white, 8, !m_busy, [this] { add(); }, 14);
+        button(p, QRectF(x + half + 8, y + 20, half, 40), QStringLiteral("Cancel"), m_theme.button, m_theme.buttonText, 8, true,
+               [this] { hide(); }, 14);
+        // It covers the window and never asks it to grow.
+        return 0;
+    }
+
+    QLineEdit *m_edit;
+    QTimer m_wait;
+    QString m_server, m_error;
+    QList<Person> m_found;
+    QStringList m_picked;
+    QHash<QString, QPixmap> m_faces;
+    double m_scroll = 0;
+    bool m_busy = false;
 };
 
 // The bar over the list, as in the app: a back arrow and the title.
@@ -863,6 +1074,8 @@ int runServers(int argc, char **argv) {
         stack->setCurrentIndex(1);
     };
     settings->back = showList;
+    auto *people = new AddPeople(theme, family, &window);
+    settings->addPeople = [people](const QString &id) { people->open(id); };
     bar->back = [&window, stack, showList] {
         if (stack->currentIndex() == 1)
             showList();
@@ -870,7 +1083,7 @@ int runServers(int argc, char **argv) {
             window.close();
     };
 
-    list->send = settings->send = [](const QJsonObject &o) {
+    list->send = settings->send = people->send = [](const QJsonObject &o) {
         const QByteArray line = QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n';
         for (qsizetype at = 0; at < line.size();) {
             const ssize_t n = ::write(STDOUT_FILENO, line.constData() + at, size_t(line.size() - at));
@@ -897,10 +1110,16 @@ int runServers(int argc, char **argv) {
             const QJsonObject o = QJsonDocument::fromJson(pending.left(end)).object();
             if (o.value(QLatin1String("close")).toBool())
                 window.close();
-            else if (o.contains(QLatin1String("settings")))
-                settings->receive(o);
-            else
+            else if (o.contains(QLatin1String("settings"))) {
+                if (!people->refused(o))
+                    settings->receive(o);
+            } else if (o.contains(QLatin1String("people")))
+                people->found(o);
+            else {
                 list->receive(o);
+                if (o.contains(QLatin1String("face")))
+                    people->face(o.value(QLatin1String("face")).toString(), list->faceOf(o.value(QLatin1String("face")).toString()));
+            }
         }
     });
 
