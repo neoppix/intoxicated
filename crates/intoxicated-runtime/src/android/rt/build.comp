@@ -549,7 +549,9 @@ void main() {
         uv[k] = xfb[v + 4u].xy;
         vec3 n = xfb[v + 5u].xyz;
         normals = normals && mod(W[k].w, 4.0) >= 1.5 && dot(n, n) > 1e-8 && !any(isnan(n));
-        nrm[k] = normals ? packSnorm4x8(vec4(normalize(n), 0.0)) : 0u;
+        // The fourth byte: moved by bones, a character's (`ssr.comp`
+        // g_own_character).
+        nrm[k] = normals ? packSnorm4x8(vec4(normalize(n), mod(W[k].w, 2.0) < 0.5 ? 1.0 : 0.0)) : 0u;
         fixed_ = fixed_ && mod(W[k].w, 2.0) > 0.5 && usable(xfb[v]);
         tris[TRI_VEC4 * i + k] = vec4(W[k].xyz, uintBitsToFloat(col[k]));
     }

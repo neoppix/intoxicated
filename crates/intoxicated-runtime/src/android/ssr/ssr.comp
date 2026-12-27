@@ -919,10 +919,14 @@ vec4 g_own_motion = vec4(0.0);
 // for would be (world space, studs), set by `rt_normal`: a ray that leaves
 // from there does not run into the mesh's own next triangles.
 vec3 g_lift = vec3(0.0);
+// Whether the surface is a character's: skin and clothes do not reflect
+// (they still show in what does).
+bool g_own_character = false;
 
 vec3 rt_normal(vec3 P, vec3 N) {
     g_own_mode = 0u;
     g_lift = vec3(0.0);
+    g_own_character = false;
     g_own_found = true;
     g_own_motion = vec4(0.0);
     float dist = length(P) * g_near;
@@ -966,6 +970,7 @@ vec3 rt_normal(vec3 P, vec3 N) {
     if ((packed.w & 1u) == 0u) {
         return N;
     }
+    g_own_character = unpackSnorm4x8(packed.x).w > 0.5;
     vec3 n = unpackSnorm4x8(packed.x).xyz * (1.0 - uv.x - uv.y) + unpackSnorm4x8(packed.y).xyz * uv.x
         + unpackSnorm4x8(packed.z).xyz * uv.y;
     if (dot(n, n) < 1e-6) {
@@ -2741,8 +2746,9 @@ void main() {
             }
             if (debug_) {
                 r = debug_view(n);
-            } else if (wet > 0.0 && (g_own_mode != 3u || view_ == 3u)) {
-                // (Not on terrain: grass, sand and rock are rough.)
+            } else if (wet > 0.0 && ((g_own_mode != 3u && !g_own_character) || view_ == 3u)) {
+                // (Not on terrain: grass, sand and rock are rough; nor on
+                // characters.)
                 r = reflection_rt(p, P, n, N, wet);
             }
         }
@@ -2824,7 +2830,7 @@ void main() {
                     vec3 n = surface_normal(p, P, N);
                     uint view_ = (pc.flags >> 6) & 3u;
                     // Terrain is rough (grass, sand, rock): no reflection.
-                    bool rough_ = g_own_mode == 3u && view_ != 3u;
+                    bool rough_ = (g_own_mode == 3u || g_own_character) && view_ != 3u;
                     imageStore(trace_img, p, view_ == 1u || view_ == 2u ? debug_view(n)
                         : rough_ ? vec4(0.0) : reflection_rt(p, P, n, N, view_ == 3u ? 1.0 : wetness(n)));
                     return;
