@@ -309,8 +309,8 @@ pub(crate) const LOOKS: [Look; 7] = [
     },
     Look {
         name: "polished",
-        description: "Every surface polished, walls too: faint from straight on, clear at a low angle.",
-        values: &[("intensity", [0.6; 3]), ("roughness", [0.05; 3]), ("fresnel", [0.8; 3]), ("up_only", [0.0; 3]), ("keep_colour", [0.2; 3])],
+        description: "Every surface polished, walls too: barely there from straight on, clearer at a low angle.",
+        values: &[("intensity", [0.4; 3]), ("roughness", [0.1; 3]), ("fresnel", [0.9; 3]), ("up_only", [0.0; 3]), ("keep_colour", [0.3; 3])],
     },
     Look {
         name: "puddles",

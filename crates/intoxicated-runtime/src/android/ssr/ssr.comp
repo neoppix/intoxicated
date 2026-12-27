@@ -965,7 +965,7 @@ bool of_character(uint tri) {
 // camera moves the hit of a ray from the camera a long way along it.
 bool into_surface(vec3 P, vec3 N, float dist, out uint tri, out vec2 uv, out vec3 X) {
     vec3 n = normalize(world_dir(N));
-    float reach = 0.01 * dist;
+    float reach = max(0.02 * dist, 0.25);
     X = to_world(P) + n * reach;
     float t = trace_ray(X, -n, 0.0, 2.0 * reach, tri, uv);
     X -= n * max(t, 0.0);
@@ -1517,7 +1517,9 @@ vec4 sky_from(vec3 X, vec3 n, vec3 d) {
         // Where the screen has not shown the sky yet, the engine's own
         // picture of it, as far as the light grid says sky gets here
         // (else a roof the game never drew is in between).
-        float open = clamp(2.0 * placed_at(X, n).sky, 0.0, 1.0);
+        // Any sky at all counts: beside a wall the grid says half and less,
+        // in blocks, and those showed as dark steps.
+        float open = smoothstep(0.02, 0.12, placed_at(X, n).sky);
         env = vec4(mix(engine_sky(d), env.rgb, env.a), max(env.a, open));
     }
     return env;
@@ -3036,9 +3038,9 @@ void main() {
             }
             if (debug_) {
                 r = debug_view(n);
-            } else if (wet > 0.0 && ((g_own_mode != 3u && !g_own_character) || view_ == 3u)) {
+            } else if (wet > 0.0 && ((g_own_mode != 3u && !g_own_character && g_own_found) || view_ == 3u)) {
                 // (Not on terrain: grass, sand and rock are rough; nor on
-                // characters.)
+                // characters, nor where it is not known what it is.)
                 r = reflection_rt(p, P, n, N, wet);
             }
         }
@@ -3120,7 +3122,7 @@ void main() {
                     vec3 n = surface_normal(p, P, N);
                     uint view_ = (pc.flags >> 6) & 3u;
                     // Terrain is rough (grass, sand, rock): no reflection.
-                    bool rough_ = (g_own_mode == 3u || g_own_character) && view_ != 3u;
+                    bool rough_ = (g_own_mode == 3u || g_own_character || !g_own_found) && view_ != 3u;
                     imageStore(trace_img, p, view_ == 1u || view_ == 2u ? debug_view(n)
                         : rough_ ? vec4(0.0) : reflection_rt(p, P, n, N, view_ == 3u ? 1.0 : wetness(n)));
                     return;
