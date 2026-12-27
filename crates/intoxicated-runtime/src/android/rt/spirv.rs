@@ -1012,6 +1012,15 @@ pub(crate) const GRID_LAMPS: u32 = 6;
 pub(crate) const GRID_SKY: u32 = 7;
 pub(crate) const SKY_CUBE: u32 = 15;
 const DIM_CUBE: u32 = 3;
+/// The engine's shadow map of the sun, and in set 0 the matrices into it.
+pub(crate) const SUN_MAP: u32 = 1;
+pub(crate) const SUN_CASCADES: u32 = 8;
+const DIM_2D: u32 = 1;
+
+/// Whether a lit fragment shader reads the engine's shadow map of the sun.
+pub(crate) fn reads_sun_map(words: &[u32]) -> bool {
+    reads_light_grid(words) && reads_texture(words, SUN_MAP, DIM_2D)
+}
 
 /// Whether a fragment shader reads the engine's light grid: float 3D
 /// textures at both of its places (379 of the 381 shaders with 3D textures

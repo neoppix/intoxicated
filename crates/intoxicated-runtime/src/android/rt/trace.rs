@@ -65,6 +65,8 @@ const USAGE_UNIFORM: u32 = 0x10;
 /// The engine's per-frame uniform block, as far as the trace reads it
 /// (61 vec4s; see ssr.comp).
 const FRAME_BLOCK_BYTES: u64 = 61 * 16;
+/// The four matrices into the engine's shadow map.
+const CASCADES_BYTES: u64 = 4 * 64;
 const LAYOUT_SHADER_READ_ONLY: i32 = 5;
 
 const SHADER_STAGE_COMPUTE: u32 = 0x20;
@@ -107,6 +109,7 @@ const SPIRV_RESOLVE: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_resolve
 /// `ssr/ssr.comp` with `RT` and `LIGHTS`.
 const SPIRV_LIGHTS: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_lights.spv.rs"));
 /// `ssr/ssr.comp` with `RT` and `RBLUR`.
+const SPIRV_SUN: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_sun.spv.rs"));
 const SPIRV_BLUR: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_blur.spv.rs"));
 /// `store.comp`.
 const SPIRV_STORE: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_store.spv.rs"));
@@ -130,7 +133,8 @@ const RESOLVE: usize = 15;
 const LIGHTS: usize = 16;
 const BLUR: usize = 17;
 const STORE: usize = 18;
-const PIPELINES: usize = 19;
+const SUN: usize = 19;
+const PIPELINES: usize = 20;
 /// The bindings of our set: 0 the capture, 2 the sorted keys, 3 the nodes,
 /// 4 the parents, 5 the flags, 6 the globals, 7 the traced blocks, 8 the
 /// triangles to trace, 9 the cache, 10 this frame's draws, 11 its textures
@@ -138,7 +142,7 @@ const PIPELINES: usize = 19;
 /// the filtered indirect light, 17 the triangles that give off light, 18
 /// and 19 the reflections' history, 20 the Neon lights per screen tile, 27
 /// the world's light.
-const BINDINGS: [u32; 27] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27];
+const BINDINGS: [u32; 29] = [0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
 /// Captured draws a frame the motion can match (`capture::frame_motion_draws`).
 const MAX_MOTION_DRAWS: usize = 4096;
 /// Screen tiles of the Neon light lists (`LIGHT_TILE` in ssr.comp), and
@@ -385,6 +389,42 @@ const EMITTERS_BYTES: u64 = 4 * 16384;
 const GLOBALS_EMITTERS: u64 = 304;
 /// `emitter_floor` in the shaders' block.
 const GLOBALS_EMITTER_FLOOR: u64 = 340;
+/// `sun_size`, after it.
+const GLOBALS_SUN_SIZE: u64 = 344;
+/// The sun's radius seen from the ground, as a tangent, twice the real one:
+/// the engine's own shadows are softer than the real sun's.
+const SUN_SIZE: f32 = 0.0093;
+/// The sun's shadows are traced (`ssr.comp` SUN) in place of the engine's
+/// shadow map: on unless `INTOXICATED_RT_SHADOWS=0`; devctl `rt shadows
+/// on|off`, and `rt shadow-soft 0..8` for how soft they are.
+pub const SHADOWS_ENV: &str = "INTOXICATED_RT_SHADOWS";
+const FLAG_SUN: u32 = 1 << 26;
+static SHADOWS_ON: OnceLock<AtomicBool> = OnceLock::new();
+static SUN_SOFT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1f32.to_bits());
+
+fn shadows_switch() -> &'static AtomicBool {
+    SHADOWS_ON.get_or_init(|| AtomicBool::new(std::env::var(SHADOWS_ENV).map_or(true, |v| v.trim() != "0")))
+}
+
+pub(crate) fn shadows_on() -> bool {
+    shadows_switch().load(Relaxed)
+}
+
+pub(crate) fn set_shadows(on: bool) {
+    shadows_switch().store(on, Relaxed);
+}
+
+pub(crate) fn sun_soft() -> f32 {
+    f32::from_bits(SUN_SOFT.load(Relaxed))
+}
+
+pub(crate) fn set_sun_soft(v: f32) -> Result<(), String> {
+    if !(0.0..=8.0).contains(&v) {
+        return Err("rt shadow-soft 0 to 8".into());
+    }
+    SUN_SOFT.store(v.to_bits(), Relaxed);
+    Ok(())
+}
 
 /// The next `emitter_floor`, from how many Neon triangles passed the last
 /// one: about as many as every tile looks at each frame (`LIGHT_CANDIDATES`,
@@ -839,6 +879,8 @@ pub(crate) struct Stats {
     pub kept: usize,
     /// The material blocks the frame's textures are scaled by.
     pub materials: usize,
+    /// The engine's shadow map of the sun was bound.
+    pub sun: bool,
 }
 
 struct Gpu {
@@ -878,6 +920,8 @@ struct Gpu {
     refl: [Owned; 2],
     /// The indirect light at places in the world, on the screen or not.
     world: Owned,
+    /// The traced sun per block, by the frame's parity.
+    sun: [Owned; 2],
     pixel_room: u64,
     /// The Neon lights per screen tile, and the tiles it has room for.
     tiles: Owned,
@@ -1028,6 +1072,8 @@ impl Gpu {
             self.gi_px[0],
             self.gi_px[1],
             self.no_frame_block,
+            self.sun[0],
+            self.sun[1],
             self.readback,
             self.cache_copy,
         ] {
@@ -1129,6 +1175,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         emitters: Owned::default(),
         refl: [Owned::default(); 2],
         world: Owned::default(),
+        sun: [Owned::default(); 2],
         // Room for 3440x1440 at least, so a window made fullscreen there
         // keeps its reflections' history.
         pixel_room: extent[0].max(3440) as u64 * extent[1].max(1440) as u64,
@@ -1189,7 +1236,8 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     let f = &g.fns;
     // 0 the textures, 1 the engine's per-frame uniform block (its light), 2
     // its light grid (the lamps, then the sky and sun), 3
-    // its cube map of the sky.
+    // its cube map of the sky, 6 and 7 its shadow map of the sun and the
+    // matrices into it.
     let bindings = [
         DescriptorSetLayoutBinding {
             binding: 0,
@@ -1227,6 +1275,20 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
             immutable_samplers: none.cast(),
         },
         DescriptorSetLayoutBinding {
+            binding: 6,
+            kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER,
+            count: 1,
+            stages: SHADER_STAGE_COMPUTE,
+            immutable_samplers: none.cast(),
+        },
+        DescriptorSetLayoutBinding {
+            binding: 7,
+            kind: DESCRIPTOR_UNIFORM_BUFFER,
+            count: 1,
+            stages: SHADER_STAGE_COMPUTE,
+            immutable_samplers: none.cast(),
+        },
+        DescriptorSetLayoutBinding {
             binding: 5,
             kind: DESCRIPTOR_STORAGE_IMAGE,
             count: KEPT_LEVELS as u32,
@@ -1243,9 +1305,9 @@ fn make_textures(g: &mut Gpu, types: &[u32]) -> Result<(), String> {
     };
     check((f.create_set_layout)(d, &layout, none, &mut g.tex_layout), "vkCreateDescriptorSetLayout")?;
     let sizes = [
-        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: (TEXTURES + 4) * RING as u32 },
+        DescriptorPoolSize { kind: DESCRIPTOR_COMBINED_IMAGE_SAMPLER, count: (TEXTURES + 5) * RING as u32 },
         DescriptorPoolSize { kind: DESCRIPTOR_STORAGE_IMAGE, count: (KEPT_LEVELS * RING) as u32 },
-        DescriptorPoolSize { kind: DESCRIPTOR_UNIFORM_BUFFER, count: RING as u32 },
+        DescriptorPoolSize { kind: DESCRIPTOR_UNIFORM_BUFFER, count: 2 * RING as u32 },
     ];
     let pool = DescriptorPoolCreateInfo {
         s_type: ST_DESCRIPTOR_POOL_CREATE_INFO,
@@ -1456,6 +1518,10 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         make_buffer(&g.buffers, d, &types, REFL_BYTES * g.pixel_room, usage, false)?,
     ];
     g.world = make_buffer(&g.buffers, d, &types, WORLD_BYTES, usage, false)?;
+    g.sun = [
+        make_buffer(&g.buffers, d, &types, 8 * g.block_room, usage, false)?,
+        make_buffer(&g.buffers, d, &types, 8 * g.block_room, usage, false)?,
+    ];
     g.tiles = make_buffer(&g.buffers, d, &types, 2 * TILE_BYTES * g.tile_room, usage, false)?;
     g.motion_draws = make_buffer(&g.buffers, d, &types, 16 * MAX_MOTION_DRAWS as u64, usage, false)?;
     g.tri_marks = make_buffer(&g.buffers, d, &types, 2 * 16 * listed(), usage, false)?;
@@ -1540,6 +1606,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         SPIRV_LIGHTS,
         SPIRV_BLUR,
         SPIRV_STORE,
+        SPIRV_SUN,
     ];
     for (i, code) in codes.into_iter().enumerate() {
         g.shaders[i] = shader(f, d, code)?;
@@ -1556,7 +1623,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
                 name: c"main".as_ptr(),
                 specialization: none,
             },
-            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE) { g.trace_layout } else { g.build_layout },
+            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN) { g.trace_layout } else { g.build_layout },
             base_pipeline: 0,
             base_pipeline_index: -1,
         };
@@ -1601,6 +1668,8 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         DescriptorBufferInfo { buffer: g.gi_px[0].buffer, offset: 0, range: g.gi_px_room },
         DescriptorBufferInfo { buffer: g.gi_px[1].buffer, offset: 0, range: g.gi_px_room },
         DescriptorBufferInfo { buffer: g.world.buffer, offset: 0, range: WORLD_BYTES },
+        DescriptorBufferInfo { buffer: g.sun[0].buffer, offset: 0, range: 8 * g.block_room },
+        DescriptorBufferInfo { buffer: g.sun[1].buffer, offset: 0, range: 8 * g.block_room },
     ];
     let writes: Vec<WriteDescriptorSet> = infos
         .iter()
@@ -1818,6 +1887,8 @@ pub(crate) fn record(
         (f.cmd_fill_buffer)(cmd, g.slots.buffer, 0, SLOT_BYTES * slots() as u64, 0);
         (f.cmd_fill_buffer)(cmd, g.env.buffer, 0, ENV_BYTES, 0);
         (f.cmd_fill_buffer)(cmd, g.world.buffer, 0, WORLD_BYTES, 0);
+        (f.cmd_fill_buffer)(cmd, g.sun[0].buffer, 0, 8 * g.block_room, 0);
+        (f.cmd_fill_buffer)(cmd, g.sun[1].buffer, 0, 8 * g.block_room, 0);
         (f.cmd_fill_buffer)(cmd, g.no_frame_block.buffer, 0, FRAME_BLOCK_BYTES, 0);
     }
     // The per-block buffers, when the blocks' size changed (their
@@ -1840,6 +1911,7 @@ pub(crate) fn record(
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 12, 4, gi_gain().to_bits());
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_MOTION + 8, 4, neon_gain().to_bits());
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_EMITTER_FLOOR, 4, g.emitter_floor.to_bits());
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SUN_SIZE, 4, (SUN_SIZE * sun_soft()).to_bits());
     // The grid the indirect light's history was made on (0 before any).
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 8, 4, if first_clear { scales.1 } else { previous.1.max(1) });
     g.barrier(cmd, STAGE_TRANSFER | STAGE_COMPUTE, ACCESS_TRANSFER_WRITE | ACCESS_SHADER_WRITE);
@@ -1922,6 +1994,20 @@ pub(crate) fn record(
     let write = WriteDescriptorSet { binding: 3, count: 1, image: &sky_info, ..write };
     (f.update_descriptor_sets)(g.device as Dev, 1, &write, 0, std::ptr::null());
     st.stats.sky = sky.is_some();
+    // Its shadow map of the sun, the same way.
+    let sun = capture::sun_map(device).filter(|_| block.is_some());
+    let map_info = match sun {
+        Some(((view, layout), _)) => DescriptorImageInfo { sampler: g.sampler, view, layout: layout as i32 },
+        None => DescriptorImageInfo { sampler: g.sampler, view: g.dummies[0].2, layout: LAYOUT_SHADER_READ_ONLY },
+    };
+    let (buffer, offset) = sun.map_or((g.no_frame_block.buffer, 0), |s| s.1);
+    let cascades = DescriptorBufferInfo { buffer, offset, range: CASCADES_BYTES };
+    let writes = [
+        WriteDescriptorSet { binding: 6, count: 1, image: &map_info, ..write },
+        WriteDescriptorSet { binding: 7, count: 1, kind: DESCRIPTOR_UNIFORM_BUFFER, image: std::ptr::null(), buffer: &cascades, ..write },
+    ];
+    (f.update_descriptor_sets)(g.device as Dev, 2, writes.as_ptr(), 0, std::ptr::null());
+    st.stats.sun = sun.is_some();
     if !draws.is_empty() {
         (f.cmd_update_buffer)(cmd, g.draws.buffer, 0, 16 * draws.len() as u64, draws.as_ptr().cast());
     }
@@ -2100,6 +2186,10 @@ pub(crate) fn record(
     // pixels a frame.
     half(ENV);
     g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
+    if shadows_on() && st.stats.sun {
+        half(SUN);
+        g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
+    }
     if gi_run {
         // The indirect light first, so the reflections can show it (flags
         // bit 14): one ray a block, accumulated over frames, then filtered
@@ -2195,6 +2285,9 @@ pub(crate) fn record_gi_apply(cmd: *mut c_void, device: usize, ssr_set: u64, par
     }
     if gi {
         tp.flags |= FLAG_GI;
+    }
+    if shadows_on() && st.stats.sun {
+        tp.flags |= FLAG_SUN;
     }
     (f.cmd_push_constants)(
         cmd,
@@ -2327,9 +2420,11 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shadows={} sun_map={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
+        if shadows_on() { "on" } else { "off" },
+        if s.sun { "bound" } else { "none" },
         SHADES[shade().load(Relaxed)],
         if s.light { "bound" } else { "none" },
         if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
