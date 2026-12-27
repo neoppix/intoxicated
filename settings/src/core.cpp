@@ -451,7 +451,7 @@ QList<QualityPreset> qualityPresets() {
           kv("FIntRenderLocalLightUpdatesMax", "1"),
           kv("FIntRenderLocalLightUpdatesMin", "1"),
           kv("FIntRenderLocalLightFadeInMs", "0"),
-          kv("FIntSSAOMipLevels", "0"),
+          kv("FIntSSAOMipLevels", "1"),
           kv("FIntRobloxGuiBlurIntensity", "0"),
           kv("FIntTerrainArraySliceSize", "4"),
           kv("DFIntDebugRestrictGCDistance", "1"),

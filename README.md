@@ -274,8 +274,10 @@ the shadows of lights to as little as 114 pixels and keeps rebuilding them,
 and the Vulkan allocator settings that pool only small allocations and free
 every empty page at once (`FFlagVulkanAllocatorPoolSmallOnly`,
 `FIntVulkanAllocatorKeepEmptyPages`, `FFlagVulkanAllocatorEmptyPageBudget`).
-The allocator ones cost a few hundred MB more VRAM. A value for any of these
-keys in `flags.json` overrides the client's.
+The allocator ones cost a few hundred MB more VRAM. It also sends Roblox's own
+default for `FIntSSAOMipLevels`. A value for any of these keys in `flags.json`
+overrides the client's, except `FIntSSAOMipLevels` below 1, which crashes the
+game and becomes 1.
 
 `target/release/intoxicated-run --help` lists the client's options and
 environment switches. Among them, `INTOXICATED_RESOLUTION=<w>x<h>` sets the
@@ -858,11 +860,6 @@ What clients on different profiles share, and how it is kept safe:
 - A pause of about 3.3 s can occur even while idle in a lobby with all
   effects disabled. In Timebomb Duels this happened about 42 s after startup
   on Hyprland with XWayland. The cause is still under investigation.
-- While `DFIntDebugFRMQualityLevelOverride` is set, as in most graphics
-  presets, the client also saves that level as the in-game graphics quality,
-  because a large jump at Roblox's two-minute settings reload crashed the
-  game. Your own level returns on the first start without the flag. On a new
-  profile this only works once Roblox has written its settings file.
 - Microphone support is experimental. Two-way voice remains unverified.
 - Game controllers are not supported yet: the old
   support read Linux-only joystick paths and never found a device on FreeBSD,

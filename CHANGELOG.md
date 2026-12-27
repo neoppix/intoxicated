@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- Fix a crash two minutes into a game with a forced low graphics quality, as
-  the Potato and Lowest presets set it.
+- Fix a crash with the Potato preset: `FIntSSAOMipLevels` at 0 crashed the
+  game when the graphics quality rose, by hand or at Roblox's settings reload
+  every two minutes. The client now never sends less than 1.
 
 ## v0.1.0-alpha.1
 
