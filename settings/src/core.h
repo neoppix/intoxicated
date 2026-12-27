@@ -152,6 +152,7 @@ QStringList qualityPresetKeys();
 int matchingQualityPreset(const FlagMap &flags);
 void applyQualityPreset(const QualityPreset &preset, FlagMap &flags);
 
+inline const QString kFrameRate = QStringLiteral("IntoxicatedFrameRate");
 inline const QString kFpsFlag = QStringLiteral("DFIntTaskSchedulerTargetFps");
 inline const QString kVideoMemoryFlag = QStringLiteral("FIntRenderForceVideoMemorySize");
 inline const QString kFpsSetting = QStringLiteral("INTOXICATED_FPS");

@@ -226,11 +226,95 @@ pub fn with_overrides(doc: String, resolved: &BTreeMap<String, Resolved>) -> Str
 
 /// The document to hand the engine, and where Roblox's part of it came from.
 pub fn document_and_origin() -> (String, Origin) {
+    launch_document(None)
+}
+
+/// Only a game launch holding the profile lock may update preferences.
+pub fn launch_document(files: Option<&Path>) -> (String, Origin) {
     let (raw, origin) = load_raw(&Cache::standard(), SystemTime::now(), || {
         crate::net::get_text(SETTINGS_URL).map_err(|e| e.to_string())
     });
-    let resolved = flag_layers::resolve(flag_layers::collect());
+    let mut resolved = flag_layers::resolve(flag_layers::collect());
+    if let Some(files) = files {
+        if let Err(e) = apply_frame_rate(files, &mut resolved) {
+            eprintln!("  frame rate: {e}, keeping scheduler settings");
+        }
+    }
     (with_overrides(raw, &resolved), origin)
+}
+
+// The Android scheduler clamps explicit targets to 240. The application
+// policy reads the user's FramerateCap instead. Zero and -1 both select 60.
+fn apply_frame_rate(files: &Path, flags: &mut BTreeMap<String, Resolved>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(choice) = flags.get("IntoxicatedFrameRate") else {
+        return Ok(());
+    };
+    let fps = match choice.value.as_str() {
+        "uncapped" => i32::MAX,
+        n => n
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid FPS target"))?,
+    };
+    let path = files.join("appData/GlobalBasicSettings_13.xml");
+    let xml = match std::fs::read_to_string(&path) {
+        Ok(xml) => xml,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            std::fs::create_dir_all(files.join("appData"))?;
+            // INFERRED: a new profile needs only this property. Roblox fills in the rest.
+            r#"<roblox version="4"><Item class="UserGameSettings"><Properties><int name="FramerateCap">0</int></Properties></Item></roblox>"#.to_owned()
+        }
+        Err(e) => return Err(e),
+    };
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidData,
+            "unrecognized FramerateCap in Roblox preferences",
+        )
+    };
+    let tag = r#"<int name="FramerateCap">"#;
+    let (before, rest) = xml.split_once(tag).ok_or_else(invalid)?;
+    let (old, after) = rest.split_once("</int>").ok_or_else(invalid)?;
+    if old.parse::<i32>().is_err() || after.contains(tag) {
+        return Err(invalid());
+    }
+    if old != fps.to_string() {
+        let temp = path.with_extension(format!("xml.{}.tmp", std::process::id()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        if let Err(e) = write!(file, "{before}{tag}{fps}</int>{after}")
+            .and_then(|_| std::fs::rename(&temp, &path))
+        {
+            let _ = std::fs::remove_file(temp);
+            return Err(e);
+        }
+    }
+    flags.remove("DFIntTaskSchedulerTargetFps");
+    for (key, value) in [
+        ("FFlagApplicationFrameRatePolicy", "True"),
+        ("FFlagApplicationFrameRatePolicy2", "True"),
+        ("FFlagApplicationFrameRatePolicy3", "True"),
+        ("FFlagGameBasicSettingsFramerateCap", "True"),
+        ("FFlagGameBasicSettingsFramerateCap5", "True"),
+        ("FFlagApplicationFrameRateClampToDisplay", "False"),
+    ] {
+        flags.insert(
+            key.into(),
+            Resolved {
+                value: value.into(),
+                source: flag_layers::Source::User,
+                overridden: Vec::new(),
+            },
+        );
+    }
+    println!("  frame rate: Roblox FramerateCap={fps}");
+    Ok(())
 }
 
 /// The document to hand the engine.
@@ -520,6 +604,38 @@ mod tests {
             values: user.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
         });
         flag_layers::resolve(layers)
+    }
+
+    #[test]
+    fn application_frame_rate_replaces_scheduler_only_when_requested() {
+        let dir = scratch("fps");
+        let path = dir.join("appData/GlobalBasicSettings_13.xml");
+        let mut flags = resolved(&[("DFIntTaskSchedulerTargetFps", "9999")]);
+        apply_frame_rate(&dir, &mut flags).unwrap();
+        assert!(!path.exists());
+        assert!(flags.contains_key("DFIntTaskSchedulerTargetFps"));
+        for (choice, target) in [("uncapped", "2147483647"), ("30000", "30000"), ("90", "90")] {
+            let mut flags = resolved(&[
+                ("IntoxicatedFrameRate", choice),
+                ("DFIntTaskSchedulerTargetFps", "9999"),
+            ]);
+            apply_frame_rate(&dir, &mut flags).unwrap();
+            let xml = std::fs::read_to_string(&path).unwrap();
+            assert!(xml.contains(&format!(">{target}</int>")));
+            assert_eq!(flags["FFlagGameBasicSettingsFramerateCap5"].value, "True");
+            let doc = merge(DOC, &flags).unwrap();
+            assert!(!doc.contains("DFIntTaskSchedulerTargetFps"));
+            assert!(!doc.contains("IntoxicatedFrameRate"));
+        }
+        let mut flags = resolved(&[
+            ("IntoxicatedFrameRate", "120"),
+            ("DFIntTaskSchedulerTargetFps", "60"),
+        ]);
+        std::fs::write(&path, "broken").unwrap();
+        assert!(apply_frame_rate(&dir, &mut flags).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken");
+        assert!(flags.contains_key("DFIntTaskSchedulerTargetFps"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

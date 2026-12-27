@@ -154,8 +154,8 @@ fn address(native: Option<*mut c_void>) -> usize {
 
 /// The ClientSettings document and its origin, read once for the whole
 /// launch: the early delivery and the delivery proper send the same text.
-pub fn document() -> (String, Origin) {
-    intoxicated_runtime::roblox_settings::document_and_origin()
+pub fn document(files: &Path) -> (String, Origin) {
+    intoxicated_runtime::roblox_settings::launch_document(Some(files))
 }
 
 /// The early delivery, made when the settings native resolves.

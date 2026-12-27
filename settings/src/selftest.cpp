@@ -327,6 +327,10 @@ void testPresets() {
     same(effectiveFps({}, defaults, conf), QString("144"), "INTOXICATED_FPS");
     same(effectiveFps({{kFpsFlag, "240"}}, defaults, conf), QString("240"), "flags.json wins");
     same(effectiveFps({{kFpsFlag, "30000"}}, defaults, conf), QString("30000"), "high custom FPS is preserved");
+    same(effectiveFps({{kFrameRate, "uncapped"}, {kFpsFlag, "9999"}}, defaults, conf),
+         QString("uncapped"), "application policy wins over the launcher seed");
+    same(effectiveFps({{kFrameRate, "30000"}}, defaults, conf), QString("30000"), "custom application target");
+    same(effectiveFps({{kFrameRate, "0"}}, defaults, conf), QString("144"), "invalid target falls back");
     same(effectiveVideoMemory({}, defaults, SettingsConf()), QString("1610612736"), "1.5 GB by default");
     conf.set(kVideoMemorySetting, "off");
     same(effectiveVideoMemory({}, defaults, conf), QString(), "off is Roblox's default");

@@ -102,7 +102,7 @@ pub fn run(lib: linker::Library, opt: &Options, asset_root: &str, data_root: &Pa
 
     // The early settings, always: without them a fresh profile aborts
     // before its flags are loaded.
-    let (settings, origin) = bootstrap::document();
+    let (settings, origin) = bootstrap::document(&dirs.files);
     bootstrap::deliver_early(lib, &settings);
 
     early_directories(lib, &dirs);

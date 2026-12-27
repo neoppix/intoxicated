@@ -258,15 +258,25 @@ answers from `~/.cache/intoxicated/system`, a tree of links to the fonts in
 The launcher also keeps two flags in your profile's `flags.json`, adding each
 only if it is missing so a value you set by hand wins:
 
-- `DFIntTaskSchedulerTargetFps` sets a requested frame rate. In Intoxicated
-  Settings, open FastFlags and choose **Frame rate target** or **Custom**.
-  Custom targets accept positive signed 32-bit integers. The launcher seeds
-  9999 by default. `INTOXICATED_FPS=<n>` changes that initial value and
-  `INTOXICATED_FPS=off` skips it. In Timebomb Duels a target of 90 produced
-  90 FPS. A target of 30000 still ran at roughly 240 FPS. No tested value
-  disabled the engine limit.
+- `DFIntTaskSchedulerTargetFps` is the legacy scheduler target. The launcher
+  seeds 9999 by default. `INTOXICATED_FPS=<n>` changes that initial value and
+  `INTOXICATED_FPS=off` skips it. This path topped out at 240 FPS in testing.
 - `FIntRenderForceVideoMemorySize` raises the Android build's fixed 64 MB video
   memory budget to 1.5 GiB. `INTOXICATED_VIDEO_MEMORY=<bytes>` or `=off`.
+
+For higher rates, open **Intoxicated Settings > FastFlags > Frame rate target**.
+Choose **Uncapped (best effort)**, a preset, or **Custom** for a positive
+integer up to 2,147,483,647. Restart the game. If the previous limit persists,
+relaunch once more. Existing profiles keep their current behavior until you
+choose a target.
+
+The selection is saved as `IntoxicatedFrameRate` in the profile. At launch it
+takes precedence over the scheduler target and sets Roblox's `FramerateCap`
+in `GlobalBasicSettings_13.xml`. Uncapped requests the largest signed 32-bit
+value. Zero and -1 both produced 60 FPS. In Timebomb Duels on Vulkan, the
+best-effort setting averaged 361 FPS and a custom 137 FPS target averaged
+136.5 FPS. Rates depend on hardware and workload. Roblox
+[reports timing bugs above 240 FPS](https://devforum.roblox.com/t/fps-setting-needs-an-uncapped-option/4209457/6).
 
 The client itself turns off memory savers that Roblox's servers hand the
 Android build for phones: `FFlagRenderShadowResolutionScaling`, which shrinks

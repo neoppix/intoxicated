@@ -319,7 +319,7 @@ FlagsPage::FlagsPage(AppState *state) : m_state(state) {
     m_fps = new Combo;
     connect(m_fps, &QComboBox::activated, this, &FlagsPage::fpsChosen);
     pv->addWidget(settingRow(QStringLiteral("Frame rate target"),
-                             QStringLiteral("Roblox may limit the actual rate to 240 FPS. Changes apply at launch."), m_fps));
+                             QStringLiteral("Uncapped requests Roblox's highest integer target. High rates may affect physics. Restart to apply."), m_fps));
     pv->addWidget(separator());
     m_videoMemory = new Combo;
     connect(m_videoMemory, &QComboBox::activated, this, &FlagsPage::videoMemoryChosen);
@@ -466,7 +466,8 @@ void FlagsPage::fillPresets() {
 
     const QString fps = effectiveFps(m_flags, defaults, conf);
     m_fps->clear();
-    for (const char *n : {"30", "60", "90", "120", "144", "165", "180", "240"})
+    m_fps->addItem(QStringLiteral("Uncapped (best effort)"), QStringLiteral("uncapped"));
+    for (const char *n : {"30", "60", "90", "120", "144", "165", "180", "240", "360", "480"})
         m_fps->addItem(QStringLiteral("%1 fps").arg(QLatin1String(n)), QString::fromLatin1(n));
     int at = m_fps->findData(fps);
     if (at < 0) {
@@ -628,7 +629,7 @@ void FlagsPage::fpsChosen(int index) {
         }
         value = QString::number(n);
     }
-    edit([&](FlagMap &flags) { flags.insert(kFpsFlag, value); });
+    edit([&](FlagMap &flags) { flags.insert(kFrameRate, value); });
 }
 
 void FlagsPage::videoMemoryChosen(int index) {

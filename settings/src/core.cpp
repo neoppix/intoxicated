@@ -532,6 +532,9 @@ void applyQualityPreset(const QualityPreset &preset, FlagMap &flags) {
 }
 
 QString effectiveFps(const FlagMap &flags, const FlagMap &defaults, const SettingsConf &conf) {
+    const QString choice = flags.value(kFrameRate);
+    if (choice == QLatin1String("uncapped") || choice.toInt() > 0)
+        return choice;
     if (const auto v = effectiveFlag(flags, defaults, kFpsFlag))
         return *v;
     const auto setting = conf.value(kFpsSetting);
