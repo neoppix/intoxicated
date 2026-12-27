@@ -6,22 +6,30 @@
 //   to the client    {"want":"private|friends|public","cursor":C,"ascending":B,"excludeFull":B}
 //                    {"want":"faces","keys":[K...]}
 //                    {"join":ID}  {"joinPrivate":ID}
+//                    {"want":"settings","id":ID}  {"addPeople":ID}
+//                    {"change":ID, and one of "name":TEXT, "active":B, "friends":B, "newLink":true}
 //   from the client  {"list":"private|friends|public","servers":[...],"next":C,"error":TEXT}
 //                    {"face":K,"image":BASE64}
+//                    {"settings":ID,"name","experience","price","active","friends",
+//                     "members":[NAME...],"link","icon":BASE64}, or with "error":TEXT;
+//                     the answer to "want" and to every "change"
 //                    {"close":true}
 //
 // A server is {"id","playing","max","faces":[K...]}, a private one also has
-// "name" and "canJoin".
+// "name", "canJoin" and "mine".
 
 #include "servers.h"
 
 #include <QApplication>
+#include <QClipboard>
 #include <QFontDatabase>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLineEdit>
 #include <QMenu>
+#include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -29,6 +37,8 @@
 #include <QScrollBar>
 #include <QSet>
 #include <QSocketNotifier>
+#include <QStackedWidget>
+#include <QTimer>
 #include <QVBoxLayout>
 
 #include <functional>
@@ -60,6 +70,7 @@ struct Server {
     int playing = 0;
     int max = 0;
     bool canJoin = true;
+    bool mine = false;
     QStringList faces;
 };
 
@@ -80,56 +91,34 @@ QString shortId(const QString &id) {
     return groups.size() < 3 ? id.left(9) : groups[0].right(4) + QLatin1Char('-') + groups[1];
 }
 
-class ServerList : public QWidget {
+void drawPencil(QPainter *p, QPointF c, double k, const QColor &ink) {
+    p->save();
+    p->translate(c);
+    p->rotate(45);
+    p->scale(k, k);
+    p->setPen(Qt::NoPen);
+    p->setBrush(ink);
+    p->drawRect(QRectF(-3, -10, 6, 3));
+    p->drawPolygon(QPolygonF({QPointF(-3, -6), QPointF(3, -6), QPointF(3, 5), QPointF(0, 10), QPointF(-3, 5)}));
+    p->restore();
+}
+
+// What both pages share: the look, and areas that can be clicked.
+class Page : public QWidget {
   public:
-    ServerList(const Theme &theme, const QString &family) : m_theme(theme), m_family(family) {
-        setMouseTracking(true);
-    }
+    Page(const Theme &theme, const QString &family) : m_theme(theme), m_family(family) { setMouseTracking(true); }
 
     std::function<void(const QJsonObject &)> send;
 
-    void start() {
-        refresh(QStringLiteral("private"));
-        refresh(QStringLiteral("friends"));
-        refresh(QStringLiteral("public"));
-    }
-
-    void receive(const QJsonObject &o) {
-        if (o.contains(QLatin1String("face"))) {
-            QPixmap face;
-            if (face.loadFromData(QByteArray::fromBase64(o.value(QLatin1String("image")).toString().toLatin1())))
-                m_faces.insert(o.value(QLatin1String("face")).toString(), face);
-            update();
-            return;
-        }
-        const QString which = o.value(QLatin1String("list")).toString();
-        if (!m_lists.contains(which))
-            return;
-        List &list = m_lists[which];
-        list.loading = false;
-        list.next = o.value(QLatin1String("next")).toString();
-        list.error = o.value(QLatin1String("error")).toString();
-        for (const QJsonValue &v : o.value(QLatin1String("servers")).toArray()) {
-            const QJsonObject s = v.toObject();
-            Server server;
-            server.id = s.value(QLatin1String("id")).toString();
-            server.name = s.value(QLatin1String("name")).toString();
-            server.playing = s.value(QLatin1String("playing")).toInt();
-            server.max = s.value(QLatin1String("max")).toInt();
-            server.canJoin = s.value(QLatin1String("canJoin")).toBool(true);
-            for (const QJsonValue &f : s.value(QLatin1String("faces")).toArray())
-                server.faces.append(f.toString());
-            if (!server.id.isEmpty())
-                list.servers.append(server);
-        }
-        if (which == QLatin1String("public") && m_wantedPage >= 0) {
-            m_page = qMin(m_wantedPage, pages() - 1);
-            m_wantedPage = -1;
-        }
-        relayout();
-    }
-
   protected:
+    /// Draw everything, or with no painter only measure. Returns the height.
+    virtual double draw(QPainter *p) = 0;
+
+    void relayout() {
+        m_hits.clear();
+        setMinimumHeight(int(draw(nullptr)));
+        update();
+    }
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         p.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
@@ -156,7 +145,6 @@ class ServerList : public QWidget {
         }
     }
 
-  private:
     const Hit *hitAt(const QPointF &at) const {
         for (const Hit &h : m_hits)
             if (h.area.contains(at))
@@ -164,6 +152,100 @@ class ServerList : public QWidget {
         return nullptr;
     }
 
+    QFont font(double px, int weight = QFont::Normal) const {
+        QFont f(m_family);
+        f.setPixelSize(qRound(px));
+        f.setWeight(QFont::Weight(weight));
+        return f;
+    }
+
+    void text(QPainter *p, const QRectF &r, const QString &s, const QFont &f, const QColor &c,
+              int align = Qt::AlignLeft | Qt::AlignVCenter) const {
+        if (!p)
+            return;
+        p->setFont(f);
+        p->setPen(c);
+        p->drawText(r, align | Qt::TextSingleLine, QFontMetricsF(f).elidedText(s, Qt::ElideRight, r.width() + 1));
+    }
+
+    void button(QPainter *p, const QRectF &r, const QString &label, const QColor &fill, const QColor &ink,
+                double radius, bool enabled, std::function<void()> act, double px = 12) {
+        if (p) {
+            const bool over = enabled && r.contains(m_mouse);
+            p->setPen(Qt::NoPen);
+            p->setOpacity(enabled ? 1 : 0.5);
+            p->setBrush(over ? fill.darker(108) : fill);
+            p->drawRoundedRect(r, radius, radius);
+            text(p, r, label, font(px, QFont::DemiBold), ink, Qt::AlignCenter);
+            p->setOpacity(1);
+        }
+        if (enabled)
+            m_hits.append({r, std::move(act)});
+    }
+
+    void say(const QJsonObject &o) const {
+        if (send)
+            send(o);
+    }
+
+    Theme m_theme;
+    QString m_family;
+    QList<Hit> m_hits;
+    QPointF m_mouse{-1, -1};
+};
+
+class ServerList : public Page {
+  public:
+    using Page::Page;
+
+    /// The pencil of a private server was clicked.
+    std::function<void(const QString &)> configure;
+
+    void start() {
+        refresh(QStringLiteral("private"));
+        refresh(QStringLiteral("friends"));
+        refresh(QStringLiteral("public"));
+    }
+
+    void refreshPrivate() { refresh(QStringLiteral("private")); }
+
+    void receive(const QJsonObject &o) {
+        if (o.contains(QLatin1String("face"))) {
+            QPixmap face;
+            if (face.loadFromData(QByteArray::fromBase64(o.value(QLatin1String("image")).toString().toLatin1())))
+                m_faces.insert(o.value(QLatin1String("face")).toString(), face);
+            update();
+            return;
+        }
+        const QString which = o.value(QLatin1String("list")).toString();
+        if (!m_lists.contains(which))
+            return;
+        List &list = m_lists[which];
+        list.loading = false;
+        list.next = o.value(QLatin1String("next")).toString();
+        list.error = o.value(QLatin1String("error")).toString();
+        for (const QJsonValue &v : o.value(QLatin1String("servers")).toArray()) {
+            const QJsonObject s = v.toObject();
+            Server server;
+            server.id = s.value(QLatin1String("id")).toString();
+            server.name = s.value(QLatin1String("name")).toString();
+            server.playing = s.value(QLatin1String("playing")).toInt();
+            server.max = s.value(QLatin1String("max")).toInt();
+            server.canJoin = s.value(QLatin1String("canJoin")).toBool(true);
+            server.mine = s.value(QLatin1String("mine")).toBool();
+            for (const QJsonValue &f : s.value(QLatin1String("faces")).toArray())
+                server.faces.append(f.toString());
+            if (!server.id.isEmpty())
+                list.servers.append(server);
+        }
+        if (which == QLatin1String("public") && m_wantedPage >= 0) {
+            m_page = qMin(m_wantedPage, pages() - 1);
+            m_wantedPage = -1;
+        }
+        relayout();
+    }
+
+  private:
     int columns() const { return qBound(1, (panelWidth() - 2 * kMargin + 42) / 235, 4); }
     int panelWidth() const { return qMin(width(), kPanelWidth); }
     int pages() const { return qMax(1, int((m_lists[QStringLiteral("public")].servers.size() + kPerPage - 1) / kPerPage)); }
@@ -201,43 +283,6 @@ class ServerList : public QWidget {
         relayout();
     }
 
-    void relayout() {
-        m_hits.clear();
-        setMinimumHeight(int(draw(nullptr)));
-        update();
-    }
-
-    QFont font(double px, int weight = QFont::Normal) const {
-        QFont f(m_family);
-        f.setPixelSize(qRound(px));
-        f.setWeight(QFont::Weight(weight));
-        return f;
-    }
-
-    void text(QPainter *p, const QRectF &r, const QString &s, const QFont &f, const QColor &c,
-              int align = Qt::AlignLeft | Qt::AlignVCenter) const {
-        if (!p)
-            return;
-        p->setFont(f);
-        p->setPen(c);
-        p->drawText(r, align | Qt::TextSingleLine, QFontMetricsF(f).elidedText(s, Qt::ElideRight, r.width() + 1));
-    }
-
-    void button(QPainter *p, const QRectF &r, const QString &label, const QColor &fill, const QColor &ink,
-                double radius, bool enabled, std::function<void()> act) {
-        if (p) {
-            const bool over = enabled && r.contains(m_mouse);
-            p->setPen(Qt::NoPen);
-            p->setOpacity(enabled ? 1 : 0.5);
-            p->setBrush(over ? fill.darker(108) : fill);
-            p->drawRoundedRect(r, radius, radius);
-            text(p, r, label, font(12, QFont::DemiBold), ink, Qt::AlignCenter);
-            p->setOpacity(1);
-        }
-        if (enabled)
-            m_hits.append({r, std::move(act)});
-    }
-
     void face(QPainter *p, const QRectF &r, const QString &key) {
         if (!p)
             return;
@@ -256,6 +301,19 @@ class ServerList : public QWidget {
             m_asked.insert(key);
             m_missing.append(key);
         }
+    }
+
+    void pencil(QPainter *p, const QRectF &r, const QString &id) {
+        if (p) {
+            p->setPen(Qt::NoPen);
+            p->setBrush(r.contains(m_mouse) ? m_theme.button.darker(108) : m_theme.button);
+            p->drawRoundedRect(r, 6, 6);
+            drawPencil(p, r.center(), 1.0, m_theme.text);
+        }
+        m_hits.append({r, [this, id] {
+                           if (configure)
+                               configure(id);
+                       }});
     }
 
     void refreshLink(QPainter *p, double right, double y, const QString &which) {
@@ -277,8 +335,7 @@ class ServerList : public QWidget {
         m_hits.append({r, [this, which] { refresh(which); }});
     }
 
-    /// Draw everything, or with no painter only measure. Returns the height.
-    double draw(QPainter *p) {
+    double draw(QPainter *p) override {
         m_missing.clear();
         const double panel = panelWidth();
         const double left = (width() - panel) / 2;
@@ -302,6 +359,8 @@ class ServerList : public QWidget {
             text(p, QRectF(x + 52, y + 28, right - x - 270, 20), count(s), font(14), m_theme.muted);
             button(p, QRectF(right - 200, y + 12, 200, 32), QStringLiteral("Join"), m_theme.primary, m_theme.primaryText, 8,
                    s.canJoin, [this, id = s.id] { join(QStringLiteral("joinPrivate"), id); });
+            if (s.mine)
+                pencil(p, QRectF(right - 240, y + 12, 32, 32), s.id);
             y += 64;
         }
         if (priv.servers.isEmpty())
@@ -461,24 +520,260 @@ class ServerList : public QWidget {
             send(QJsonObject{{how, id}});
     }
 
-    Theme m_theme;
-    QString m_family;
     QHash<QString, List> m_lists{{QStringLiteral("private"), {}}, {QStringLiteral("friends"), {}}, {QStringLiteral("public"), {}}};
     QHash<QString, QPixmap> m_faces;
     QSet<QString> m_asked;
     QStringList m_missing;
-    QList<Hit> m_hits;
-    QPointF m_mouse{-1, -1};
     int m_page = 0;
     int m_wantedPage = -1;
     bool m_ascending = false;
     bool m_excludeFull = false;
 };
 
+// "Configure Private Server". What it shows is what the client last reported:
+// a switch moves when the change was accepted, not when it is clicked.
+class ServerSettings : public Page {
+  public:
+    ServerSettings(const Theme &theme, const QString &family) : Page(theme, family), m_edit(new QLineEdit(this)) {
+        m_edit->setFont(font(16));
+        m_edit->setMaxLength(50);
+        m_edit->setStyleSheet(QStringLiteral("QLineEdit { background: %1; color: %2; border: 1px solid %3; border-radius: 4px; }")
+                                  .arg(theme.page.name(), theme.text.name(), theme.border.name()));
+        m_edit->hide();
+        connect(m_edit, &QLineEdit::returnPressed, this, [this] {
+            const QString name = m_edit->text().trimmed();
+            m_edit->hide();
+            if (!name.isEmpty() && name != m_now.value(QLatin1String("name")).toString())
+                change(QStringLiteral("name"), name);
+        });
+        connect(m_edit, &QLineEdit::editingFinished, m_edit, &QWidget::hide);
+    }
+
+    std::function<void()> back;
+
+    void open(const QString &id) {
+        m_id = id;
+        m_now = QJsonObject();
+        m_icon = QPixmap();
+        m_error.clear();
+        m_edit->hide();
+        m_busy = true;
+        say({{"want", "settings"}, {"id", id}});
+        relayout();
+    }
+
+    void receive(const QJsonObject &o) {
+        if (o.value(QLatin1String("settings")).toString() != m_id)
+            return;
+        m_busy = false;
+        m_error = o.value(QLatin1String("error")).toString();
+        // A refused change leaves what was there.
+        if (m_error.isEmpty()) {
+            m_now = o;
+            if (o.contains(QLatin1String("icon")))
+                m_icon.loadFromData(QByteArray::fromBase64(o.value(QLatin1String("icon")).toString().toLatin1()));
+        }
+        relayout();
+    }
+
+  private:
+    void change(const QString &what, const QJsonValue &to) {
+        m_busy = true;
+        m_error.clear();
+        say({{"change", m_id}, {what, to}});
+        relayout();
+    }
+
+    bool sure(const QString &title, const QString &what) {
+        return QMessageBox::question(this, title, what, QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes;
+    }
+
+    void card(QPainter *p, const QRectF &r) const {
+        if (!p)
+            return;
+        p->setPen(QPen(m_theme.button, 1));
+        p->setBrush(m_theme.panel);
+        p->drawRoundedRect(r.adjusted(.5, .5, -.5, -.5), 8, 8);
+    }
+
+    void line(QPainter *p, double x, double right, double y) const {
+        if (p)
+            p->fillRect(QRectF(x, y, right - x, 1), m_theme.button);
+    }
+
+    void toggle(QPainter *p, const QRectF &r, bool on, std::function<void()> act) {
+        if (p) {
+            p->setOpacity(m_busy ? 0.5 : 1);
+            p->setPen(Qt::NoPen);
+            p->setBrush(on ? m_theme.text : m_theme.border);
+            p->drawRoundedRect(r, r.height() / 2, r.height() / 2);
+            const QRectF knob(on ? r.right() - 22 : r.left() + 2, r.top() + 2, 20, 20);
+            p->setBrush(m_theme.page);
+            p->drawEllipse(knob);
+            if (on) {
+                p->setBrush(Qt::NoBrush);
+                p->setPen(QPen(m_theme.text, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+                const QPointF c = knob.center();
+                p->drawPolyline(QPolygonF({c + QPointF(-4, 0), c + QPointF(-1, 3), c + QPointF(4, -3)}));
+            }
+            p->setOpacity(1);
+        }
+        if (!m_busy)
+            m_hits.append({r, std::move(act)});
+    }
+
+    double draw(QPainter *p) override {
+        if (p)
+            p->fillRect(rect(), m_theme.page);
+        const double w = qMin(width() - 40.0, 970.0), x = (width() - w) / 2, right = x + w;
+        text(p, QRectF(x, 30, w - 180, 26), QStringLiteral("Configure Private Server"), font(20, QFont::Bold), m_theme.text);
+        const QRectF away(right - 170, 31, 170, 24);
+        text(p, away, QStringLiteral("Back to Private Servers \u2192"), font(14), m_theme.muted, Qt::AlignRight | Qt::AlignVCenter);
+        m_hits.append({away, [this] {
+                           if (back)
+                               back();
+                       }});
+        if (m_now.isEmpty()) {
+            text(p, QRectF(x, 90, w, 24), m_error.isEmpty() ? QStringLiteral("Loading...") : m_error, font(16), m_theme.muted,
+                 Qt::AlignCenter);
+            return 140;
+        }
+
+        const QRectF icon(x, 80, 256, 256);
+        if (p) {
+            QPainterPath round;
+            round.addRoundedRect(icon, 8, 8);
+            p->fillPath(round, m_theme.button);
+            if (!m_icon.isNull()) {
+                p->save();
+                p->setClipPath(round);
+                p->drawPixmap(icon, m_icon, m_icon.rect());
+                p->restore();
+            }
+        }
+        const bool wide = w >= 640;
+        const double rx = wide ? x + 272 : x;
+        double y = wide ? 80 : 352;
+        const auto row = [&](const QString &label, const QString &value, bool last) {
+            text(p, QRectF(rx, y, 155, 33), label, font(16), m_theme.muted);
+            text(p, QRectF(rx + 159, y, right - rx - 200, 33), value, font(16), m_theme.text);
+            if (!last)
+                line(p, rx, right, y + 40);
+        };
+        const QString name = m_now.value(QLatin1String("name")).toString();
+        row(QStringLiteral("Server Name"), name, false);
+        const double nameWidth = qMin(QFontMetricsF(font(16)).horizontalAdvance(name), right - rx - 200);
+        const QRectF pen(rx + 159 + nameWidth + 9, y + 4, 24, 24);
+        if (p) {
+            p->setBrush(Qt::NoBrush);
+            p->setPen(QPen(m_theme.text, 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            const QPointF o = pen.topLeft();
+            p->drawPolyline(QPolygonF({o + QPointF(12, 5), o + QPointF(4, 5), o + QPointF(4, 21), o + QPointF(20, 21), o + QPointF(20, 13)}));
+            drawPencil(p, pen.center() + QPointF(2.5, -1.5), 0.8, m_theme.text);
+        }
+        if (!m_busy)
+            m_hits.append({pen, [this, name, at = QRect(int(rx + 155), int(y), int(right - rx - 159), 32)] {
+                               m_edit->setGeometry(at);
+                               m_edit->setText(name);
+                               m_edit->show();
+                               m_edit->setFocus();
+                               m_edit->selectAll();
+                           }});
+        y += 44;
+        row(QStringLiteral("Experience"), m_now.value(QLatin1String("experience")).toString(), false);
+        y += 39;
+        row(QStringLiteral("Subscription Price"), m_now.value(QLatin1String("price")).toString(), true);
+        y = wide ? 348 : y + 48;
+        if (!m_error.isEmpty()) {
+            text(p, QRectF(x, y, w, 24), m_error, font(14), QColor("#d5443c"));
+            y += 32;
+        }
+
+        const QString about = QStringLiteral(
+            "Disabling this makes the private server inaccessible for you and other users that you have invited to this "
+            "private server, and invalidates the current link code. You can reactivate the private server at any time.");
+        const double ix = x + 17, iright = right - 17;
+        const double tall = QFontMetricsF(font(16)).boundingRect(QRectF(0, 0, iright - ix, 1000), Qt::TextWordWrap, about).height();
+        card(p, QRectF(x, y, w, 68 + tall));
+        text(p, QRectF(ix, y + 17, w - 100, 24), QStringLiteral("Allow Joining"), font(16, QFont::Bold), m_theme.text);
+        const bool active = m_now.value(QLatin1String("active")).toBool();
+        toggle(p, QRectF(iright - 40, y + 17, 40, 24), active, [this, active] {
+            if (!active || sure(QStringLiteral("Allow Joining"), QStringLiteral("Turn joining off? The current link stops working for everyone who has it.")))
+                change(QStringLiteral("active"), !active);
+        });
+        if (p) {
+            p->setFont(font(16));
+            p->setPen(m_theme.muted);
+            p->drawText(QRectF(ix, y + 53, iright - ix, tall + 4), Qt::TextWordWrap, about);
+        }
+        y += 68 + tall + 13;
+
+        const QJsonArray members = m_now.value(QLatin1String("members")).toArray();
+        const double people = members.isEmpty() ? 62 : 62 + (members.size() - 1) * 28;
+        const double top = y;
+        card(p, QRectF(x, top, w, 236 + people));
+        text(p, QRectF(ix, y + 17, w - 100, 24), QStringLiteral("Friends Allowed"), font(16, QFont::Bold), m_theme.text);
+        const bool friends = m_now.value(QLatin1String("friends")).toBool();
+        toggle(p, QRectF(iright - 40, y + 17, 40, 24), friends, [this, friends] { change(QStringLiteral("friends"), !friends); });
+        line(p, ix, iright, y + 53);
+        text(p, QRectF(ix, y + 74, w - 160, 24), QStringLiteral("Server Members"), font(16, QFont::Bold), m_theme.text);
+        big(p, QRectF(iright - 99, y + 66, 99, 40), QStringLiteral("Add People"), [this] { say({{"addPeople", m_id}}); });
+        y += 125;
+        if (members.isEmpty())
+            text(p, QRectF(ix, y, 200, 24), QStringLiteral("None"), font(16), m_theme.muted);
+        for (int i = 0; i < members.size(); ++i)
+            text(p, QRectF(ix, y + i * 28, w - 40, 24), members[i].toString(), font(16), m_theme.text);
+        y = top + 106 + people;
+        line(p, ix, iright, y);
+        text(p, QRectF(ix, y + 21, w - 160, 24), QStringLiteral("Private Server Link"), font(16, QFont::Bold), m_theme.text);
+        const QString link = m_now.value(QLatin1String("link")).toString();
+        big(p, QRectF(iright - 85, y + 13, 85, 40), QStringLiteral("Generate"), [this, link] {
+            if (link.isEmpty() || sure(QStringLiteral("Private Server Link"), QStringLiteral("Make a new link? The old one stops working.")))
+                change(QStringLiteral("newLink"), true);
+        });
+        const QRectF box(ix, y + 65, iright - ix, 48);
+        const QRectF copy(box.right() - 42, box.top() + 11, 26, 26);
+        if (p) {
+            p->setBrush(Qt::NoBrush);
+            p->setPen(QPen(m_theme.border, 1));
+            p->drawRoundedRect(box.adjusted(.5, .5, -.5, -.5), 8, 8);
+            const QPointF o = copy.topLeft() + QPointF(5.5, 4);
+            p->setPen(Qt::NoPen);
+            p->setBrush(link.isEmpty() ? m_theme.border : m_theme.text);
+            p->drawPolygon(QPolygonF({o, o + QPointF(9, 0), o + QPointF(15, 6), o + QPointF(15, 18), o + QPointF(0, 18)}));
+        }
+        text(p, box.adjusted(13, 0, -50, 0), m_copied ? QStringLiteral("Copied") : link.isEmpty() ? QStringLiteral("Join Experience Link...") : link,
+             font(16), link.isEmpty() ? m_theme.muted : m_theme.text);
+        if (!link.isEmpty())
+            m_hits.append({copy, [this, link] {
+                               QGuiApplication::clipboard()->setText(link);
+                               m_copied = true;
+                               QTimer::singleShot(1200, this, [this] {
+                                   m_copied = false;
+                                   update();
+                               });
+                           }});
+        return top + 236 + people + 24;
+    }
+
+    void big(QPainter *p, const QRectF &r, const QString &label, std::function<void()> act) {
+        button(p, r, label, m_theme.button, m_theme.buttonText, 8, !m_busy, std::move(act), 14);
+    }
+
+    QLineEdit *m_edit;
+    QString m_id, m_error;
+    QJsonObject m_now;
+    QPixmap m_icon;
+    bool m_busy = false;
+    bool m_copied = false;
+};
+
 // The bar over the list, as in the app: a back arrow and the title.
 class Bar : public QWidget {
   public:
     Bar(const Theme &theme, const QString &family) : m_theme(theme), m_family(family) { setFixedHeight(kHeader); }
+
+    std::function<void()> back;
 
   protected:
     void paintEvent(QPaintEvent *) override {
@@ -494,8 +789,8 @@ class Bar : public QWidget {
         p.drawText(rect(), Qt::AlignCenter, QStringLiteral("Servers"));
     }
     void mouseReleaseEvent(QMouseEvent *e) override {
-        if (e->position().x() < kHeader)
-            window()->close();
+        if (e->position().x() < kHeader && back)
+            back();
     }
 
   private:
@@ -535,23 +830,47 @@ int runServers(int argc, char **argv) {
     auto *v = new QVBoxLayout(&window);
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
-    v->addWidget(new Bar(theme, family));
-    auto *scroll = new QScrollArea;
-    scroll->setFrameShape(QFrame::NoFrame);
-    scroll->setWidgetResizable(true);
-    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->verticalScrollBar()->setStyleSheet(
-        QStringLiteral("QScrollBar:vertical { background: %1; width: 10px; margin: 0; }"
-                       "QScrollBar::handle:vertical { background: %2; border-radius: 5px; min-height: 40px; }"
-                       "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
-                       "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }")
-            .arg(theme.page.name(), theme.border.name()));
+    auto *bar = new Bar(theme, family);
+    v->addWidget(bar);
+    auto *stack = new QStackedWidget;
+    v->addWidget(stack, 1);
+    const auto scrolled = [&](QWidget *page) {
+        auto *scroll = new QScrollArea;
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->verticalScrollBar()->setStyleSheet(
+            QStringLiteral("QScrollBar:vertical { background: %1; width: 10px; margin: 0; }"
+                           "QScrollBar::handle:vertical { background: %2; border-radius: 5px; min-height: 40px; }"
+                           "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+                           "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: none; }")
+                .arg(theme.page.name(), theme.border.name()));
+        scroll->setWidget(page);
+        scroll->verticalScrollBar()->setSingleStep(40);
+        stack->addWidget(scroll);
+    };
     auto *list = new ServerList(theme, family);
-    scroll->setWidget(list);
-    scroll->verticalScrollBar()->setSingleStep(40);
-    v->addWidget(scroll, 1);
+    auto *settings = new ServerSettings(theme, family);
+    scrolled(list);
+    scrolled(settings);
+    const auto showList = [stack, list] {
+        stack->setCurrentIndex(0);
+        // The name or the switch may have changed.
+        list->refreshPrivate();
+    };
+    list->configure = [stack, settings](const QString &id) {
+        settings->open(id);
+        stack->setCurrentIndex(1);
+    };
+    settings->back = showList;
+    bar->back = [&window, stack, showList] {
+        if (stack->currentIndex() == 1)
+            showList();
+        else
+            window.close();
+    };
 
-    list->send = [](const QJsonObject &o) {
+    list->send = settings->send = [](const QJsonObject &o) {
         const QByteArray line = QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n';
         for (qsizetype at = 0; at < line.size();) {
             const ssize_t n = ::write(STDOUT_FILENO, line.constData() + at, size_t(line.size() - at));
@@ -578,6 +897,8 @@ int runServers(int argc, char **argv) {
             const QJsonObject o = QJsonDocument::fromJson(pending.left(end)).object();
             if (o.value(QLatin1String("close")).toBool())
                 window.close();
+            else if (o.contains(QLatin1String("settings")))
+                settings->receive(o);
             else
                 list->receive(o);
         }
