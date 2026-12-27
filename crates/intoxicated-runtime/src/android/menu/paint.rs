@@ -117,6 +117,24 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// A line `wide` points thick with round ends.
+    pub(super) fn stroke(&mut self, a: (f32, f32), b: (f32, f32), wide: f32, colour: Colour) {
+        let r = 0.5 * wide;
+        let (x, y) = (a.0.min(b.0) - r, a.1.min(b.1) - r);
+        let (xs, ys) = self.span(Rect::new(x, y, a.0.max(b.0) + r - x, a.1.max(b.1) + r - y));
+        let s = self.scale;
+        let (dx, dy) = ((b.0 - a.0) * s, (b.1 - a.1) * s);
+        for py in ys {
+            for px in xs.clone() {
+                let (vx, vy) = (px as f32 + 0.5 - a.0 * s, py as f32 + 0.5 - a.1 * s);
+                let t = ((vx * dx + vy * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+                let cover = (r * s + 0.5 - (vx - t * dx).hypot(vy - t * dy)).clamp(0.0, 1.0);
+                let p = &mut self.pixels[py * self.w + px];
+                *p = mix(*p, colour, cover);
+            }
+        }
+    }
+
     pub(super) fn width(&self, text: &str, size: f32, weight: Weight) -> f32 {
         match &self.fonts {
             Some(f) => {

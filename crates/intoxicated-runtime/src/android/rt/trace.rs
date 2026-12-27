@@ -114,6 +114,8 @@ const SPIRV_LIGHTS: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_lights.s
 const SPIRV_SUN: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_sun.spv.rs"));
 /// With `RT` and `PROPS`: the owner's own objects.
 const SPIRV_PROPS: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_props.spv.rs"));
+/// With `RT` and `OWN`: what those objects reflect.
+const SPIRV_OWN: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_own.spv.rs"));
 const SPIRV_BLUR: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_blur.spv.rs"));
 /// `store.comp`.
 const SPIRV_STORE: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_store.spv.rs"));
@@ -139,7 +141,8 @@ const BLUR: usize = 17;
 const STORE: usize = 18;
 const SUN: usize = 19;
 const PROPS: usize = 20;
-const PIPELINES: usize = 21;
+const OWN: usize = 21;
+const PIPELINES: usize = 22;
 /// The bindings of our set: 0 the capture, 2 the sorted keys, 3 the nodes,
 /// 4 the parents, 5 the flags, 6 the globals, 7 the traced blocks, 8 the
 /// triangles to trace, 9 the cache, 10 this frame's draws, 11 its textures
@@ -721,11 +724,15 @@ pub(crate) fn set_view(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Where the camera is and which way it looks, as last measured.
-pub(crate) fn camera() -> Option<([f32; 3], [f32; 3])> {
-    let w = state().stats.fit?;
+/// The camera as last measured.
+pub(crate) fn camera() -> Option<props::edit::Camera> {
+    camera_of(state().stats.fit)
+}
+
+fn camera_of(fit: Option<[u32; GLOBALS_READ]>) -> Option<props::edit::Camera> {
+    let w = fit.filter(|w| w[2] != 0)?;
     let at = |i: usize| std::array::from_fn(|k| f32::from_bits(w[i + k]));
-    (w[2] != 0).then(|| (at(16), at(28)))
+    Some(props::edit::Camera { at: at(16), right: at(20), up: at(24), forward: at(28), tan: [f32::from_bits(w[4]), f32::from_bits(w[5])] })
 }
 
 pub(crate) fn view_flags() -> u32 {
@@ -1729,6 +1736,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         SPIRV_STORE,
         SPIRV_SUN,
         SPIRV_PROPS,
+        SPIRV_OWN,
     ];
     for (i, code) in codes.into_iter().enumerate() {
         g.shaders[i] = shader(f, d, code)?;
@@ -1745,7 +1753,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
                 name: c"main".as_ptr(),
                 specialization: none,
             },
-            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN | PROPS) { g.trace_layout } else { g.build_layout },
+            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN | PROPS | OWN) { g.trace_layout } else { g.build_layout },
             base_pipeline: 0,
             base_pipeline_index: -1,
         };
@@ -2219,7 +2227,7 @@ pub(crate) fn record(
         }
         let region = [slot as u64 * part, bytes, own.triangles as u64 * capture::TRIANGLE_BYTES];
         (g.buffers.copy_buffer)(cmd, g.props.buffer, g.xfb, 1, region.as_ptr());
-        let bounds = props::bounds(captured as u32);
+        let bounds = props::bounds(captured as u32, camera_of(st.stats.fit));
         (f.cmd_update_buffer)(cmd, g.prop_bounds.buffer, 0, 16 * bounds.len() as u64, bounds.as_ptr().cast());
         g.barrier(cmd, STAGE_TRANSFER, ACCESS_TRANSFER_WRITE);
     }
@@ -2440,6 +2448,12 @@ pub(crate) fn record(
                 (f.cmd_dispatch)(cmd, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
             }
         }
+    }
+    if own.is_some() {
+        g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
+        push(&tp);
+        (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[OWN]);
+        (f.cmd_dispatch)(cmd, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
     }
     stamp(7);
     if timed {

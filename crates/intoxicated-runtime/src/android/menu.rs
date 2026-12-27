@@ -26,6 +26,11 @@ use super::rt;
 use super::ssr::{self, Effect, Kind, Knob, EFFECTS, MODES};
 use crate::effects_hotkey::{Matcher, Verdict};
 
+#[cfg(feature = "rt")]
+mod build;
+#[cfg(not(feature = "rt"))]
+#[path = "menu/no_build.rs"]
+mod build;
 mod compare;
 pub(crate) mod overlay;
 mod paint;
@@ -225,6 +230,7 @@ const EFFECTS_N: usize = 5;
 
 fn page_name(p: usize) -> &'static str {
     match p {
+        0 => "",
         1 => "Ray tracing",
         COMPARE => "Compare",
         _ => match EFFECTS[p - 2].name {
@@ -243,6 +249,8 @@ fn page_name(p: usize) -> &'static str {
 enum Act {
     Page(usize),
     Close,
+    /// The build tools' bar in place of the panel.
+    Build,
     Reset,
     Mode(usize),
     /// The next key pressed is the comparison's.
@@ -337,6 +345,10 @@ impl Menu {
         c.text(PAD, HEAD * 0.5, 14.0, Weight::Bold, TEXT, "Shaders");
         if self.fps > 0 {
             c.text(PAD + 62.0, HEAD * 0.5, 13.0, Weight::Medium, DIM, &format!("{} fps", self.fps));
+        }
+        if rt::requested() {
+            c.text_right(W - 72.0, HEAD * 0.5, 13.0, Weight::Medium, self.shade(Act::Build), "Build");
+            self.hits.push((Rect::new(W - 116.0, 0.0, 52.0, HEAD), Act::Build));
         }
         let close = Rect::new(W - 58.0, 0.0, 58.0, HEAD);
         c.text_right(W - PAD, HEAD * 0.5, 13.0, Weight::Medium, self.shade(Act::Close), "Close");
@@ -668,6 +680,10 @@ impl Menu {
                 return;
             }
             Act::Close => return self.shut(),
+            Act::Build => {
+                self.shut();
+                return build::set_on(true);
+            }
             Act::Mode(i) => {
                 if let Some(Err(why)) = ssr::control_verb("shaders", &["mode", MODES[i].name]) {
                     println!("[android] menu: {why}");
@@ -939,6 +955,10 @@ pub(crate) fn active() -> bool {
 
 #[inline]
 pub(crate) fn is_open() -> bool {
+    panel_open() || build::on()
+}
+
+fn panel_open() -> bool {
     OPEN.load(Relaxed)
 }
 
@@ -951,23 +971,24 @@ pub(crate) fn on_frame() -> bool {
 
 static NOTED: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn frame() -> Option<Arc<Frame>> {
-    if is_open() {
-        lock(&FRAME).clone()
-    } else {
-        compare::note()
-    }
+/// What goes on it, the last on top.
+pub(crate) fn frames() -> Vec<Arc<Frame>> {
+    let panel = if panel_open() { lock(&FRAME).clone() } else { compare::note() };
+    build::frame().into_iter().chain(panel).collect()
 }
 
 pub(crate) fn close() {
-    if is_open() {
+    if panel_open() {
         lock(&MENU).shut();
+    }
+    if build::on() {
+        build::set_on(false);
     }
 }
 
 fn toggle() {
     let mut m = lock(&MENU);
-    if is_open() {
+    if panel_open() {
         m.shut();
     } else {
         m.show();
@@ -992,7 +1013,7 @@ pub(crate) fn intercept(down: bool, keysym: u64, x_state: u32, box_focused: bool
         }
     }
     if keysym != XK_DELETE {
-        return false;
+        return build::on() && build::key(down, keysym, x_state, box_focused);
     }
     let verdict = lock(&KEY).key_event(down, KEY_DELETE as u32 + 8, x_state, box_focused);
     if verdict == Verdict::Toggle {
@@ -1007,6 +1028,8 @@ pub(crate) fn focus_changed() {
     compare::focus_changed();
     let mut m = lock(&MENU);
     (m.held, m.buttons) = (None, 0);
+    drop(m);
+    build::let_go();
 }
 
 /// The pointer at `x`, `y` of a window of `window`; `game_holds` while a
@@ -1016,7 +1039,18 @@ pub(crate) fn motion(x: f32, y: f32, window: (i32, i32), game_holds: bool) -> bo
         return false;
     }
     let (x, y) = on_picture(x, y, window);
-    lock(&MENU).motion(x, y, game_holds, super::frame_capture::extent())
+    pointer(x, y, game_holds)
+}
+
+/// The panel lies over the build tools.
+fn pointer(x: f32, y: f32, game_holds: bool) -> bool {
+    let screen = super::frame_capture::extent();
+    (panel_open() && lock(&MENU).motion(x, y, game_holds, screen)) || (build::on() && build::motion(x, y, screen, game_holds))
+}
+
+fn press(button: u32, down: bool, x: f32, y: f32) -> bool {
+    (panel_open() && lock(&MENU).button_event(button, down, x, y))
+        || (build::on() && build::button(button, down, x, y, super::frame_capture::extent()))
 }
 
 pub(crate) fn button(button: u32, down: bool, x: f32, y: f32, window: (i32, i32)) -> bool {
@@ -1024,7 +1058,7 @@ pub(crate) fn button(button: u32, down: bool, x: f32, y: f32, window: (i32, i32)
         return false;
     }
     let (x, y) = on_picture(x, y, window);
-    lock(&MENU).button_event(button, down, x, y)
+    press(button, down, x, y)
 }
 
 pub(crate) fn wheel(x: f32, y: f32, detents: f32, window: (i32, i32)) -> bool {
@@ -1032,12 +1066,12 @@ pub(crate) fn wheel(x: f32, y: f32, detents: f32, window: (i32, i32)) -> bool {
         return false;
     }
     let (x, y) = on_picture(x, y, window);
-    lock(&MENU).wheel(x, y, detents)
+    panel_open() && lock(&MENU).wheel(x, y, detents)
 }
 
 /// Whether the pointer is over the panel, which hides the game's own cursor.
 pub(crate) fn over_panel() -> bool {
-    is_open() && lock(&MENU).inside
+    (panel_open() && lock(&MENU).inside) || build::inside()
 }
 
 /// The picture can be of another size than the window for a moment.
@@ -1055,13 +1089,14 @@ pub(crate) fn tick() {
         compare::tick(next_version);
         NOTED.store(compare::note().is_some(), Relaxed);
     }
-    if is_open() {
+    build::tick(super::frame_capture::extent());
+    if panel_open() {
         let presents = super::glcount::QUEUE_PRESENT.load(Relaxed);
         lock(&MENU).tick(super::frame_capture::extent(), presents as u64);
     }
 }
 
-pub(crate) const USAGE: &str = "menu [get]|open|close|move <x> <y>|press <x> <y>|release|wheel <x> <y> <detents>|compare";
+pub(crate) const USAGE: &str = "menu [get]|open|close|build|key <keysym> <state>|move <x> <y>|press <x> <y>|release|wheel <x> <y> <detents>|compare";
 
 /// devctl `menu`: what the mouse and the key do, in pixels of the picture.
 /// The answer lists what can be clicked, each with its middle.
@@ -1073,12 +1108,14 @@ pub fn control(args: &[&str]) -> Result<String, String> {
     let screen = super::frame_capture::extent();
     match (args.first().copied(), numbers.as_deref()) {
         (None | Some("get"), Some([])) => {}
-        (Some("open"), Some([])) if !is_open() => lock(&MENU).show(),
+        (Some("open"), Some([])) if !panel_open() => lock(&MENU).show(),
         (Some("open"), Some([])) => {}
         (Some("close"), Some([])) => close(),
-        (Some("move"), Some(&[x, y])) => drop(lock(&MENU).motion(x, y, false, screen)),
-        (Some("press"), Some(&[x, y])) if is_open() => drop(lock(&MENU).button_event(1, true, x, y)),
-        (Some("release"), Some([])) => drop(lock(&MENU).button_event(1, false, 0.0, 0.0)),
+        (Some("build"), Some([])) => build::set_on(!build::on()),
+        (Some("key"), Some(&[sym, state])) => drop((build::on() && build::key(true, sym as u64, state as u32, false), build::key(false, sym as u64, 0, false))),
+        (Some("move"), Some(&[x, y])) => drop(pointer(x, y, false)),
+        (Some("press"), Some(&[x, y])) if is_open() => drop(press(1, true, x, y)),
+        (Some("release"), Some([])) => drop(press(1, false, 0.0, 0.0)),
         (Some("compare"), Some([])) => compare::start(),
         (Some("wheel"), Some(&[x, y, n])) => drop(lock(&MENU).wheel(x, y, n)),
         _ => return Err(USAGE.into()),
@@ -1089,10 +1126,11 @@ pub fn control(args: &[&str]) -> Result<String, String> {
     let hits: Vec<String> = m
         .hits
         .iter()
-        .filter(|_| is_open())
+        .filter(|_| panel_open())
         .map(|(r, a)| format!("{a:?}@{:.0},{:.0}", px + (r.x + r.w * 0.5) * m.scale, py + (r.y + r.h * 0.5) * m.scale).replace(' ', ""))
         .collect();
-    Ok(format!("open={} page={:?} scroll={:.0}/{:.0} {}", is_open(), page_name(m.page), m.scroll, m.scroll_most, hits.join(" ")))
+    let bar = if build::on() { build::list(screen) } else { String::new() };
+    Ok(format!("open={} page={:?} scroll={:.0}/{:.0} {} build={} {bar}", panel_open(), page_name(m.page), m.scroll, m.scroll_most, hits.join(" "), build::on()))
 }
 
 #[cfg(test)]

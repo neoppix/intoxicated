@@ -5,6 +5,8 @@
 //! Files come from anywhere, so every count and index in them is checked, and
 //! a model over [`MOST_TRIANGLES`] is refused.
 
+pub(crate) mod edit;
+
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -255,8 +257,8 @@ pub(crate) fn fit(model: &mut [Triangle]) {
 /// The most triangles and objects a scene may have in all.
 pub(crate) const MOST_IN_ALL: usize = 20_000;
 const MOST_OBJECTS: usize = 64;
-/// The header and a sphere for each object (`ssr.comp` `Props`).
-pub(crate) const BOUNDS_BYTES: u64 = 16 * (1 + MOST_OBJECTS as u64);
+/// The header, the handles and a sphere for each object (`ssr.comp` `Props`).
+pub(crate) const BOUNDS_BYTES: u64 = 16 * (9 + MOST_OBJECTS as u64);
 
 #[derive(Clone, Debug)]
 struct Object {
@@ -271,14 +273,14 @@ struct Object {
     rough: f32,
 }
 
-#[derive(Default)]
 struct Scene {
     objects: Vec<Object>,
     /// Up by one with every change; 0 is never used.
     version: u64,
+    edit: edit::Edit,
 }
 
-static SCENE: Mutex<Scene> = Mutex::new(Scene { objects: Vec::new(), version: 1 });
+static SCENE: Mutex<Scene> = Mutex::new(Scene { objects: Vec::new(), version: 1, edit: edit::Edit::NEW });
 static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 fn scene() -> MutexGuard<'static, Scene> {
@@ -345,10 +347,13 @@ pub(crate) fn vertices() -> Vec<f32> {
     out
 }
 
-/// The first triangle and the number of objects, then a sphere around each.
-pub(crate) fn bounds(first: u32) -> Vec<[u32; 4]> {
+/// The first triangle, the number of objects and what is drawn around the
+/// selected one, its handles, then a sphere around each.
+pub(crate) fn bounds(first: u32, camera: Option<edit::Camera>) -> Vec<[u32; 4]> {
     let s = scene();
-    let mut out = vec![[first, s.objects.len() as u32, 0, 0]];
+    let (what, handles) = edit::handles(&s, camera);
+    let mut out = vec![[first, s.objects.len() as u32, what, 0]];
+    out.extend(handles.map(|h| h.map(f32::to_bits)));
     for o in &s.objects {
         let r = 0.5 * dot(o.size, o.size).sqrt();
         out.push([o.at[0], o.at[1], o.at[2], r].map(f32::to_bits));
@@ -390,15 +395,16 @@ fn model(what: &str) -> Result<Vec<Triangle>, String> {
 }
 
 /// devctl `rt prop`; `camera`: where it is and which way it looks.
-pub(crate) fn control(args: &[&str], camera: Option<([f32; 3], [f32; 3])>) -> Result<String, String> {
+pub(crate) fn control(args: &[&str], camera: Option<edit::Camera>) -> Result<String, String> {
+    let before = scene().objects.clone();
     match args {
         ["list"] | [] => {}
         ["clear"] => scene().objects.clear(),
         ["add", what, place @ ..] => {
             let at = match place {
                 [] | ["here"] => {
-                    let (o, d) = camera.ok_or("the camera is not known yet")?;
-                    std::array::from_fn(|i| o[i] + 12.0 * d[i])
+                    let c = camera.ok_or("the camera is not known yet")?;
+                    std::array::from_fn(|i| c.at[i] + 12.0 * c.forward[i])
                 }
                 p => numbers::<3>(p)?,
             };
@@ -434,8 +440,10 @@ pub(crate) fn control(args: &[&str], camera: Option<([f32; 3], [f32; 3])>) -> Re
         _ => return Err(USAGE.into()),
     }
     let mut s = scene();
-    s.version += 1;
-    COUNT.store(s.objects.len(), Relaxed);
+    if !matches!(args, [] | ["list"]) {
+        s.keep(before);
+        s.changed();
+    }
     let lines: Vec<String> = s
         .objects
         .iter()
@@ -535,9 +543,9 @@ mod tests {
         let own = frame(12).unwrap();
         assert_eq!(own.triangles, 12);
         assert!(frame(11).is_none(), "no room");
-        let b = bounds(77);
+        let b = bounds(77, None);
         assert_eq!(b[0], [77, 1, 0, 0]);
-        assert_eq!(f32::from_bits(b[1][3]), 14.0f32.sqrt());
+        assert_eq!(f32::from_bits(b[9][3]), 14.0f32.sqrt());
         control(&["set", "0", "turn", "0", "90", "0"], None).unwrap();
         assert!(frame(12).unwrap().version > own.version);
         let v = vertices();

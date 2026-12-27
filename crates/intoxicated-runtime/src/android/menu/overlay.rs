@@ -9,7 +9,7 @@
 //! acquired again, which is after the present that waited on its semaphore.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::super::frame_capture::{
     self as fc, device_fn, BufferCreateInfo, BufferImageCopy, CommandBufferAllocateInfo, CommandBufferBeginInfo,
@@ -120,8 +120,8 @@ struct Slot {
     memory: u64,
     room: u64,
     mapped: usize,
-    /// The painted frame the buffer holds, 0 for none.
-    version: u64,
+    /// The painted frames the buffer holds.
+    versions: Vec<u64>,
 }
 
 struct Gpu {
@@ -229,7 +229,8 @@ impl Gpu {
     fn free_buffer(&mut self, i: usize) {
         let s = &mut self.slots[i];
         let (buffer, memory) = (std::mem::take(&mut s.buffer), std::mem::take(&mut s.memory));
-        (s.room, s.mapped, s.version) = (0, 0, 0);
+        (s.room, s.mapped) = (0, 0);
+        s.versions.clear();
         if buffer != 0 {
             (self.f.destroy_buffer)(self.dev(), buffer, std::ptr::null());
         }
@@ -280,11 +281,26 @@ impl Gpu {
     }
 
     /// Submit the copy of `frame`; the semaphore the present is to wait on.
-    fn draw(&mut self, queue: *mut c_void, p: &PresentInfo, t: &fc::Shown, frame: &Frame) -> Result<Option<u64>, String> {
+    fn draw(&mut self, queue: *mut c_void, p: &PresentInfo, t: &fc::Shown, frames: &[Arc<Frame>]) -> Result<Option<u64>, String> {
         let pack = packer(t.format).ok_or_else(|| format!("swapchain format {} is not one the menu can write", t.format))?;
-        // The part of the panel that is on the picture.
-        let (w, h) = (frame.w.min(t.width.saturating_sub(frame.x)), frame.h.min(t.height.saturating_sub(frame.y)));
-        if w == 0 || h == 0 {
+        // The part of each panel that is on the picture, all in one buffer.
+        let mut offset = 0;
+        let mut regions = Vec::new();
+        for frame in frames {
+            let (w, h) = (frame.w.min(t.width.saturating_sub(frame.x)), frame.h.min(t.height.saturating_sub(frame.y)));
+            if w > 0 && h > 0 {
+                regions.push(BufferImageCopy {
+                    buffer_offset: offset,
+                    buffer_row_length: frame.w,
+                    buffer_image_height: 0,
+                    image_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    image_offset: [frame.x as i32, frame.y as i32, 0],
+                    image_extent: [w, h, 1],
+                });
+            }
+            offset += frame.pixels.len() as u64 * 4;
+        }
+        if regions.is_empty() {
             return Ok(None);
         }
         let i = self.slot(t.swapchain, t.index)?;
@@ -293,16 +309,16 @@ impl Gpu {
         if (self.f.wait_fences)(dev, 1, &fence, 1, WAIT_NS) != 0 {
             return Ok(None);
         }
-        self.reserve(i, frame.pixels.len() as u64 * 4)?;
+        self.reserve(i, offset)?;
         let s = &mut self.slots[i];
-        if s.version != frame.version {
-            // SAFETY: mapped for `room` bytes, at least the frame's, and the
+        if !s.versions.iter().eq(frames.iter().map(|f| &f.version)) {
+            // SAFETY: mapped for `room` bytes, at least the frames', and the
             // fence says the GPU has finished reading it.
-            let out = unsafe { std::slice::from_raw_parts_mut(s.mapped as *mut u32, frame.pixels.len()) };
-            for (o, &px) in out.iter_mut().zip(&frame.pixels) {
+            let out = unsafe { std::slice::from_raw_parts_mut(s.mapped as *mut u32, offset as usize / 4) };
+            for (o, &px) in out.iter_mut().zip(frames.iter().flat_map(|f| &f.pixels)) {
                 *o = pack(px);
             }
-            s.version = frame.version;
+            s.versions = frames.iter().map(|f| f.version).collect();
         }
         let (cmd, buffer, semaphore) = (s.cmd as *mut c_void, s.buffer, s.semaphore);
         let begin = CommandBufferBeginInfo {
@@ -335,15 +351,7 @@ impl Gpu {
         };
         let to = turn(LAYOUT_PRESENT_SRC, LAYOUT_TRANSFER_DST, src_access, ACCESS_TRANSFER_WRITE);
         (self.f.barrier)(cmd, src_stage, STAGE_TRANSFER, 0, 0, none.cast(), 0, none, 1, &to);
-        let region = BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: frame.w,
-            buffer_image_height: 0,
-            image_subresource: ImageSubresourceLayers { aspect_mask: 1, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-            image_offset: [frame.x as i32, frame.y as i32, 0],
-            image_extent: [w, h, 1],
-        };
-        (self.f.copy)(cmd, buffer, t.image, LAYOUT_TRANSFER_DST, 1, &region);
+        (self.f.copy)(cmd, buffer, t.image, LAYOUT_TRANSFER_DST, regions.len() as u32, regions.as_ptr());
         let back = turn(LAYOUT_TRANSFER_DST, LAYOUT_PRESENT_SRC, ACCESS_TRANSFER_WRITE, 0);
         (self.f.barrier)(cmd, STAGE_TRANSFER, STAGE_BOTTOM_OF_PIPE, 0, 0, none.cast(), 0, none, 1, &back);
         check((self.f.end)(cmd), "vkEndCommandBuffer")?;
@@ -390,9 +398,10 @@ impl Gpu {
 /// `vkQueuePresentKHR` while the menu is open.
 pub(crate) fn present(queue: *mut c_void, info: *const c_void, forward: impl FnOnce(*const c_void) -> i32) -> i32 {
     use std::sync::atomic::Ordering::Relaxed;
-    let Some(frame) = super::frame().filter(|_| !info.is_null() && !BROKEN.load(Relaxed)) else {
+    let frames = super::frames();
+    if frames.is_empty() || info.is_null() || BROKEN.load(Relaxed) {
         return forward(info);
-    };
+    }
     // SAFETY: the engine's own `VkPresentInfoKHR`; its structure is not written.
     let mut copy: PresentInfo = unsafe { std::ptr::read_unaligned(info as *const PresentInfo) };
     let (Some(shown), Some(family)) = (fc::shown(&copy), fc::queue_family(queue as usize)) else {
@@ -407,7 +416,7 @@ pub(crate) fn present(queue: *mut c_void, info: *const c_void, forward: impl FnO
         if g.family != family {
             return Err(format!("the present moved from queue family {} to {family}", g.family));
         }
-        g.draw(queue, &copy, &shown, &frame)
+        g.draw(queue, &copy, &shown, &frames)
     })();
     match drawn {
         Ok(Some(semaphore)) => {
