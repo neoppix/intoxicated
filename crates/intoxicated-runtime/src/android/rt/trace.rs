@@ -284,12 +284,37 @@ const FLAG_FULL_RATE: u32 = 1 << 15;
 /// The reflections keep a history per pixel (`ssr.comp` RTEMPORAL), and
 /// their rays move around their blocks from frame to frame.
 const FLAG_TEMPORAL: u32 = 1 << 16;
-/// Keep checking the receiving material beyond the normal smoothing range.
+/// Keep checking the receiving material beyond the normal smoothing range:
+/// terrain and characters do not reflect at any distance.
 const FLAG_TERRAIN: u32 = 1 << 17;
 /// The engine's light grid is bound (`ssr.comp` `light_at`).
 const FLAG_GRID: u32 = 1 << 18;
 /// The engine's cube map of the sky is bound (`ssr.comp` `engine_sky`).
 const FLAG_SKY: u32 = 1 << 20;
+/// Mirrors in mirrors: how many times more a reflection ray goes on from a
+/// surface that reflects itself, 0 to 3 (2 unless `INTOXICATED_RT_BOUNCES`
+/// says; devctl `rt bounces N`). In the flags' bits 21 and 22.
+pub const BOUNCES_ENV: &str = "INTOXICATED_RT_BOUNCES";
+const BOUNCES_SHIFT: u32 = 21;
+const BOUNCES_DEFAULT: u32 = 2;
+static BOUNCES: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+
+fn bounces() -> &'static std::sync::atomic::AtomicU32 {
+    BOUNCES.get_or_init(|| {
+        let set = std::env::var(BOUNCES_ENV).ok().and_then(|v| parse_bounces(&v));
+        std::sync::atomic::AtomicU32::new(set.unwrap_or(BOUNCES_DEFAULT))
+    })
+}
+
+fn parse_bounces(v: &str) -> Option<u32> {
+    v.trim().parse().ok().filter(|n| *n <= 3)
+}
+
+pub(crate) fn set_bounces(v: &str) -> Result<(), String> {
+    bounces().store(parse_bounces(v).ok_or("rt bounces 0 to 3")?, Relaxed);
+    Ok(())
+}
+
 const IMAGE_CUBE_COMPATIBLE: u32 = 0x10;
 /// The engine's light grid lights what the rays hit (its lamps, and how much
 /// sky and sun reaches each place): on unless `INTOXICATED_RT_GRID=0`;
@@ -1709,9 +1734,7 @@ pub(crate) fn record(
     stamp(1);
     (f.cmd_bind_descriptor_sets)(cmd, BIND_POINT_COMPUTE, g.trace_layout, 0, 3, all_sets.as_ptr(), 0, std::ptr::null());
     let mut tp = *params;
-    if draws.iter().any(|d| d[1] & capture::MODE_TERRAIN == capture::MODE_TERRAIN) {
-        tp.flags |= FLAG_TERRAIN;
-    }
+    tp.flags |= FLAG_TERRAIN;
     if !env_on() {
         tp.flags |= FLAG_NO_ENV;
     }
@@ -1724,6 +1747,7 @@ pub(crate) fn record(
     if st.stats.sky {
         tp.flags |= FLAG_SKY;
     }
+    tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
     let gi_run = gi_on() && g.gi_room >= GI_BYTES * blocks_of(extent);
     if gi_run {
         tp.flags |= FLAG_GI;
@@ -1850,6 +1874,7 @@ pub(crate) fn record_gi_apply(cmd: *mut c_void, device: usize, ssr_set: u64, par
     if st.stats.sky {
         tp.flags |= FLAG_SKY;
     }
+    tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
     if gi {
         tp.flags |= FLAG_GI;
     }
@@ -1984,7 +2009,7 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} sky={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
+        "on={} reflections={} shade={} engine_light={} light_grid={} materials={} sky={} bounces={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         SHADES[shade().load(Relaxed)],
@@ -1992,6 +2017,7 @@ pub(crate) fn stats_line() -> String {
         if !grid_switch().load(Relaxed) { "off" } else if s.grid { "bound" } else { "none" },
         s.materials,
         if s.sky { "bound" } else { "none" },
+        bounces().load(Relaxed),
         if env_on() { "on" } else { "off" },
         if gi_on() { "on" } else { "off" },
         gi_gain(),
