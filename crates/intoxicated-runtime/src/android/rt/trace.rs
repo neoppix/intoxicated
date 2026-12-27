@@ -147,8 +147,8 @@ const LIGHT_TILE: u32 = 16;
 const TILE_BYTES: u64 = 8 * 8;
 /// Bytes of the reflections' history a pixel (`ssr.comp` `refl_a`).
 const REFL_BYTES: u64 = 16;
-/// The world's light (`ssr.comp` `WORLD_CELLS`): 131072 cells, 16 bytes each.
-const WORLD_BYTES: u64 = 16 * 131072;
+/// The world's light (`ssr.comp` `WORLD_CELLS`): 262144 cells, 16 bytes each.
+const WORLD_BYTES: u64 = 16 * 262144;
 /// Bytes of the indirect light a 2 by 2 block.
 const GI_BYTES: u64 = 32;
 /// The environment: 256 by 256 directions, 16 bytes each.

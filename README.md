@@ -571,8 +571,17 @@ What to know before turning it on:
   a room or a street lamp should reflect as lit as it is
   (`INTOXICATED_RT_GRID=0` or devctl `rt grid off` leaves it out; `rt stats`
   says `light_grid=bound`; it was bound in Jailbreak and in the Timebomb Duels
-  lobby, where it made no measurable difference on the four patches compared;
-  INFERRED: that it does near lamps, which is not tested yet).
+  lobby, where it made no measurable difference on the four patches compared).
+  Its lamps count only as far away as the engine itself takes them from it:
+  used everywhere, a furnished room's floor reflected nearly white.
+- Near the camera the engine adds its lamps one by one, with shadows, which the
+  trace cannot see. So the screen teaches it: one block in 16 a frame compares
+  the brightness shown with what the trace makes of the place, and the
+  difference is kept there and used for whatever a ray hits, on screen or
+  not. A place never looked at has no light from near lamps yet. In that room
+  the reflection then came close to the screen's own colours, at no
+  measurable cost (`rt world off` leaves it out too).
+- Lighting switches:
   `INTOXICATED_RT_SHADE=own` leaves the light out (the colour at the
   brightness the screen shows such colours at on average), `mix` blends in
   a quarter of the screen's colour where the screen shows the hit, `screen`
