@@ -82,7 +82,7 @@ enum Shape {
 
 /// The ray tracing's settings: the name `rt::setting` knows, what the menu
 /// calls it, how it is changed and its default.
-const RT: [(&str, &str, Shape, f32); 12] = [
+const RT: [(&str, &str, Shape, f32); 13] = [
     ("on", "Ray traced reflections", Shape::Switch, 1.0),
     ("bounces", "Mirror bounces", Shape::Slider { min: 0.0, max: 15.0, step: 1.0 }, 10.0),
     ("soft", "Soft reflections", Shape::Switch, 0.0),
@@ -91,6 +91,7 @@ const RT: [(&str, &str, Shape, f32); 12] = [
     ("neon_gain", "Neon light strength", Shape::Slider { min: 0.0, max: 4.0, step: 0.05 }, 1.6),
     ("gi_blocks", "Light detail", Shape::Choice(&[("Auto", 0.0), ("Low", 4.0), ("Medium", 3.0), ("High", 2.0)]), 0.0),
     ("world", "Light from off screen", Shape::Switch, 1.0),
+    ("blocks", "Reflection detail", Shape::Choice(&[("Normal", 2.0), ("High", 1.0)]), 2.0),
     ("materials", "Reflect by material", Shape::Switch, 1.0),
     ("bumps", "Bumps in reflections", Shape::Switch, 1.0),
     ("shadows", "Ray traced shadows", Shape::Switch, 1.0),

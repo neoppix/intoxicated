@@ -562,7 +562,7 @@ pub(crate) fn set_grid(on: bool) {
     grid_switch().store(on, Relaxed);
 }
 /// The reflections' blocks, pixels a side: `INTOXICATED_RT_BLOCK` 1 or 2
-/// (2 unless set).
+/// (2 unless set); devctl `rt blocks 1|2`.
 pub const BLOCK_ENV: &str = "INTOXICATED_RT_BLOCK";
 
 /// The soft look (`INTOXICATED_RT_SOFT=1`, devctl `rt soft on|off`): rays
@@ -584,9 +584,19 @@ pub(crate) fn set_soft(on: bool) {
     soft_switch().store(on, Relaxed);
 }
 
-fn block_size() -> u32 {
-    static B: OnceLock<u32> = OnceLock::new();
-    *B.get_or_init(|| if std::env::var(BLOCK_ENV).is_ok_and(|v| v.trim() == "1") { 1 } else { 2 })
+fn block_switch() -> &'static std::sync::atomic::AtomicU32 {
+    static B: OnceLock<std::sync::atomic::AtomicU32> = OnceLock::new();
+    B.get_or_init(|| std::sync::atomic::AtomicU32::new(if std::env::var(BLOCK_ENV).is_ok_and(|v| v.trim() == "1") { 1 } else { 2 }))
+}
+
+pub(crate) fn block_size() -> u32 {
+    block_switch().load(Relaxed)
+}
+
+pub(crate) fn set_block_size(v: &str) -> Result<(), String> {
+    let n = v.trim().parse().ok().filter(|n| matches!(n, 1 | 2)).ok_or("rt blocks 1 or 2 (pixels a side)")?;
+    block_switch().store(n, Relaxed);
+    Ok(())
 }
 /// The GPU time the build and the trace together should stay under (ms),
 /// looked at every `BUDGET_FRAMES` frames; `MAX_COARSER` steps at most.
@@ -1264,7 +1274,9 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         emitter_floor: 1e-7,
         // Soft reflections can be switched off live. Reserve both the
         // reflection and motion grids at the finest selectable scale.
-        block_room: reflection_capacity(extent, block_size()),
+        // One pixel a side can be chosen at any time: room for that at this
+        // size.
+        block_room: reflection_capacity(extent, 2).max(grid_count(extent, 1)),
         keys,
         query_pool: 0,
         pending: [false; RING],
@@ -1803,8 +1815,10 @@ pub(crate) fn record(
     if g.xfb != xfb {
         return Err("the capture buffer changed".into());
     }
-    let rscale = if soft_on() { SOFT_BLOCK } else { block_size() };
-    if grid_count(extent, block_size()) > g.block_room || grid_count(extent, LIGHT_TILE) > g.tile_room {
+    // Grown since then: two pixels a side.
+    let fine = if grid_count(extent, block_size()) > g.block_room { 2 } else { block_size() };
+    let rscale = if soft_on() { SOFT_BLOCK } else { fine };
+    if grid_count(extent, fine) > g.block_room || grid_count(extent, LIGHT_TILE) > g.tile_room {
         return Err(format!("the scene ({}x{}) is larger than the trace has room for", extent[0], extent[1]));
     }
     // This frame's triangles and the cache's from the last report (the

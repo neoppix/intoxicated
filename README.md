@@ -709,6 +709,11 @@ without, on a GPU not at full clocks). Not covered: surfaces without such a
 picture (smooth plastic), which reflect as before, and those the engine
 textures from three sides.
 
+Reflections trace one ray for 2 by 2 pixels; "Reflection detail" High in the
+menu (devctl `rt blocks 1`, `INTOXICATED_RT_BLOCK=1` at start) traces every
+pixel, which draws studs and planks much crisper. It takes up to four times
+the reflection rays; the time it costs at full resolution is not measured yet.
+
 Reflections follow the bumps of what they lie on, from the picture the engine
 has of them: studs, planks and plaster bend them (`INTOXICATED_RT_BUMPS=0`,
 devctl `rt bumps on|off` or the menu; `bump_maps` in `rt stats`). Bumps too

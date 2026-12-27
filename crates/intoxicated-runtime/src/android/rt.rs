@@ -526,6 +526,7 @@ pub(crate) fn setting(name: &str) -> f32 {
         "gi_gain" => trace::gi_gain(),
         "neon_gain" => trace::neon_gain(),
         "gi_blocks" => trace::gi_blocks_now() as f32,
+        "blocks" => trace::block_size() as f32,
         "world" => f32::from(trace::world_on()),
         "shadows" => f32::from(trace::shadows_on()),
         "materials" => f32::from(trace::materials_on()),
@@ -543,6 +544,7 @@ pub(crate) fn set_setting(name: &str, v: f32) -> Result<(), String> {
         "gi" => return trace::set_gi(v != 0.0),
         "gi_gain" => return trace::set_gi_gain(v),
         "neon_gain" => return trace::set_neon_gain(v),
+        "blocks" => return trace::set_block_size(&format!("{v:.0}")),
         "gi_blocks" => return trace::set_gi_blocks(&format!("{v:.0}")),
         "world" => trace::set_world(v != 0.0),
         "shadows" => trace::set_shadows(v != 0.0),
@@ -610,6 +612,10 @@ pub fn control(args: &[&str]) -> Result<String, String> {
         }
         ["gi-gain", v] => {
             trace::set_gi_gain(v.parse::<f32>().map_err(|_| format!("not a number: {v}"))?)?;
+            Ok(trace::stats_line())
+        }
+        ["blocks", v] => {
+            trace::set_block_size(v)?;
             Ok(trace::stats_line())
         }
         ["gi-blocks", v] => {
