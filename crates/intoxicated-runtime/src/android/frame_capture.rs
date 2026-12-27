@@ -113,15 +113,15 @@ const COMMAND_BUFFER_ONE_TIME_SUBMIT: u32 = 0x1;
 /// `VkPresentInfoKHR`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct PresentInfo {
-    s_type: i32,
-    p_next: *const c_void,
-    wait_semaphore_count: u32,
-    p_wait_semaphores: *const u64,
-    swapchain_count: u32,
-    p_swapchains: *const u64,
-    p_image_indices: *const u32,
-    p_results: *mut i32,
+pub(super) struct PresentInfo {
+    pub(super) s_type: i32,
+    pub(super) p_next: *const c_void,
+    pub(super) wait_semaphore_count: u32,
+    pub(super) p_wait_semaphores: *const u64,
+    pub(super) swapchain_count: u32,
+    pub(super) p_swapchains: *const u64,
+    pub(super) p_image_indices: *const u32,
+    pub(super) p_results: *mut i32,
 }
 
 #[repr(C)]
@@ -169,21 +169,21 @@ pub(super) struct MemoryBarrier {
 }
 
 #[repr(C)]
-struct ImageSubresourceLayers {
-    aspect_mask: u32,
-    mip_level: u32,
-    base_array_layer: u32,
-    layer_count: u32,
+pub(super) struct ImageSubresourceLayers {
+    pub(super) aspect_mask: u32,
+    pub(super) mip_level: u32,
+    pub(super) base_array_layer: u32,
+    pub(super) layer_count: u32,
 }
 
 #[repr(C)]
-struct BufferImageCopy {
-    buffer_offset: u64,
-    buffer_row_length: u32,
-    buffer_image_height: u32,
-    image_subresource: ImageSubresourceLayers,
-    image_offset: [i32; 3],
-    image_extent: [u32; 3],
+pub(super) struct BufferImageCopy {
+    pub(super) buffer_offset: u64,
+    pub(super) buffer_row_length: u32,
+    pub(super) buffer_image_height: u32,
+    pub(super) image_subresource: ImageSubresourceLayers,
+    pub(super) image_offset: [i32; 3],
+    pub(super) image_extent: [u32; 3],
 }
 
 #[repr(C)]
@@ -756,6 +756,33 @@ pub(super) fn device_destroying(device: *mut c_void) {
 /// depth capture, which works on the same one.
 pub(super) fn current_device() -> Option<(usize, usize)> {
     lock(&CTX).as_ref().map(|c| (c.device, c.physical))
+}
+
+/// The swapchain image a present shows, for the menu.
+#[cfg(feature = "shaders")]
+pub(super) struct Shown {
+    pub(super) swapchain: u64,
+    pub(super) index: u32,
+    pub(super) image: u64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) format: i32,
+}
+
+/// The first image a present names, or `None` for one not made through the
+/// hooks.
+#[cfg(feature = "shaders")]
+pub(super) fn shown(p: &PresentInfo) -> Option<Shown> {
+    if p.swapchain_count == 0 || p.p_swapchains.is_null() || p.p_image_indices.is_null() {
+        return None;
+    }
+    // SAFETY: a present of at least one swapchain has a handle and an index.
+    let (swapchain, index) =
+        unsafe { (std::ptr::read_unaligned(p.p_swapchains), std::ptr::read_unaligned(p.p_image_indices)) };
+    let list = lock(&SWAPCHAINS);
+    let s = list.iter().find(|s| s.handle == swapchain)?;
+    let image = *s.images.as_ref().ok()?.get(index as usize)?;
+    Some(Shown { swapchain, index, image, width: s.width, height: s.height, format: s.format })
 }
 
 /// The family `queue` was fetched from, when the engine fetched it through

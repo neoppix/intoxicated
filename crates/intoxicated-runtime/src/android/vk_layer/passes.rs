@@ -96,7 +96,7 @@ pub(crate) fn wanted() -> bool {
         if rt {
             WATCH.fetch_or(WATCH_RT, Relaxed);
         }
-        at.is_some() || ssr || rt || crate::devctl::enabled()
+        at.is_some() || ssr || rt || crate::devctl::enabled() || crate::android::menu::forced()
     })
 }
 

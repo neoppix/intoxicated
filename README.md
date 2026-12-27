@@ -455,6 +455,19 @@ set about 1.5 ms, everything included (at 1667x1349 about 0.6 and 0.7
 ms); frame times did not change measurably (p50 4.2 ms either way, as with
 all off).
 
+**The menu in game.** Delete opens and closes a menu over the game with the
+presets, a page for each effect and one for the ray tracing. What you change
+shows in the next frame and is kept in `shaders.json` in the profile. It is
+used again as long as the game is started with the same shader settings;
+started with others, those count. The mouse is the menu's over its panel and
+the game's beside it, the keyboard stays with the game, and Delete in a
+Roblox text box is an ordinary Delete. Ray tracing itself can only be
+switched in the menu when the game was started with it. The menu is there
+when any effect is asked for at start; `INTOXICATED_MENU=1` has it always, `0`
+never. devctl `menu` drives it for tests. INFERRED: the pages were looked at
+as pictures and the mouse is covered by tests, but it was not yet opened in a
+game.
+
 To compare with and without, or to get the frame time back for a round,
 `INTOXICATED_EFFECTS_HOTKEY=1` (the Shaders page's "F8 turns all effects on
 and off in game") makes F8 a hotkey: pressed in game it turns every effect

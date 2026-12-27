@@ -43,6 +43,21 @@ pub(crate) fn requested() -> bool {
     false
 }
 
+#[cfg(feature = "shaders")]
+pub(crate) fn gi_possible() -> bool {
+    false
+}
+
+#[cfg(feature = "shaders")]
+pub(crate) fn setting(_name: &str) -> f32 {
+    0.0
+}
+
+#[cfg(feature = "shaders")]
+pub(crate) fn set_setting(_name: &str, _v: f32) -> Result<(), String> {
+    Err(format!("the ray tracing is not built in this client; {HOW_TO_ADD}"))
+}
+
 /// devctl `rt`: not built.
 pub fn control(_args: &[&str]) -> Result<String, String> {
     Err(format!("the ray tracing is not built in this client; {HOW_TO_ADD}"))

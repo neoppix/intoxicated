@@ -511,6 +511,41 @@ unsafe fn apply(info: *const c_void, extensions: &[&'static CStr], enabled: Enab
     ext
 }
 
+/// Whether this run has room for the indirect light.
+pub(crate) fn gi_possible() -> bool {
+    trace::gi_requested()
+}
+
+/// One of the menu's settings (`menu::RT`), a switch as 0 or 1.
+pub(crate) fn setting(name: &str) -> f32 {
+    match name {
+        "on" => f32::from(ON.load(Relaxed)),
+        "bounces" => trace::bounces_now() as f32,
+        "soft" => f32::from(trace::soft_on()),
+        "gi" => f32::from(trace::gi_on()),
+        "gi_gain" => trace::gi_gain(),
+        "neon_gain" => trace::neon_gain(),
+        "gi_blocks" => trace::gi_blocks_now() as f32,
+        "world" => f32::from(trace::world_on()),
+        _ => 0.0,
+    }
+}
+
+pub(crate) fn set_setting(name: &str, v: f32) -> Result<(), String> {
+    match name {
+        "on" => trace::set_on(v != 0.0),
+        "bounces" => return trace::set_bounces(&format!("{v:.0}")),
+        "soft" => trace::set_soft(v != 0.0),
+        "gi" => return trace::set_gi(v != 0.0),
+        "gi_gain" => return trace::set_gi_gain(v),
+        "neon_gain" => return trace::set_neon_gain(v),
+        "gi_blocks" => return trace::set_gi_blocks(&format!("{v:.0}")),
+        "world" => trace::set_world(v != 0.0),
+        _ => return Err(format!("no ray tracing setting {name:?}")),
+    }
+    Ok(())
+}
+
 /// devctl `rt`: what the devices got.
 pub fn control(args: &[&str]) -> Result<String, String> {
     match args {

@@ -479,6 +479,7 @@ fn capture_hook(name: &[u8], next: *mut c_void) -> *mut c_void {
 }
 
 extern "C" fn vk_destroy_device(device: *mut c_void, allocator: *const c_void) {
+    super::menu::overlay::device_destroying(device);
     super::frame_capture::device_destroying(device);
     super::depth_capture::device_destroying(device);
     super::ssr::device_destroying(device);
@@ -494,6 +495,7 @@ extern "C" fn vk_destroy_device(device: *mut c_void, allocator: *const c_void) {
 }
 
 extern "C" fn vk_destroy_swapchain_khr(device: *mut c_void, swapchain: u64, allocator: *const c_void) {
+    super::menu::overlay::swapchain_destroying(swapchain);
     super::frame_capture::swapchain_destroying(device, swapchain);
     let f = HOST_DESTROY_SWAPCHAIN.load(std::sync::atomic::Ordering::Relaxed);
     if f != 0 {
@@ -1088,7 +1090,9 @@ extern "C" fn vk_create_swapchain_khr(
     // Whether the engine asks for it is not known, so it is added, but only
     // when dev control is on (the only way to ask for a screenshot) and the
     // surface supports it. Every other field is the engine's.
-    let widened = with_transfer_src(create_info);
+    // The shader menu is copied onto the image, which needs
+    // `VK_IMAGE_USAGE_TRANSFER_DST_BIT` the same way, when it can be opened.
+    let widened = with_transfers(create_info);
     let create_info = widened.as_ref().map_or(create_info, |w| w as *const VkSwapchainCreateInfoKHR);
     let rc = create_swapchain(device, create_info, allocator, swapchain_out);
     if rc == VK_SUCCESS && !create_info.is_null() && !swapchain_out.is_null() {
@@ -1165,33 +1169,45 @@ pub fn last_present_mode() -> &'static str {
 /// `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`.
 const IMAGE_USAGE_TRANSFER_SRC: u32 = 0x1;
 
-/// The engine's swapchain create info with `TRANSFER_SRC` added to its image
-/// usage, or `None` to pass the engine's own through. See the caller.
-fn with_transfer_src(create_info: *const VkSwapchainCreateInfoKHR) -> Option<VkSwapchainCreateInfoKHR> {
+/// `VK_IMAGE_USAGE_TRANSFER_DST_BIT`.
+const IMAGE_USAGE_TRANSFER_DST: u32 = 0x2;
+
+/// The engine's swapchain create info with `TRANSFER_SRC` (for screenshots)
+/// and `TRANSFER_DST` (for the menu) added to its image usage, or `None` to
+/// pass the engine's own through. See the caller.
+fn with_transfers(create_info: *const VkSwapchainCreateInfoKHR) -> Option<VkSwapchainCreateInfoKHR> {
     // SAFETY: the caller's own struct; a null one is forwarded untouched.
     let info = unsafe { create_info.as_ref() }?;
-    if info.image_usage & IMAGE_USAGE_TRANSFER_SRC != 0 || !crate::devctl::enabled() {
+    let mut want = 0;
+    if crate::devctl::enabled() {
+        want |= IMAGE_USAGE_TRANSFER_SRC;
+    }
+    if super::menu::active() {
+        want |= IMAGE_USAGE_TRANSFER_DST;
+    }
+    want &= !info.image_usage;
+    if want == 0 {
         return None;
     }
-    match surface_capabilities(info.surface) {
-        Some(caps) if caps.supported_usage_flags & IMAGE_USAGE_TRANSFER_SRC != 0 => {
-            println!(
-                "[android] vulkan: swapchain imageUsage 0x{:x} -> 0x{:x} (TRANSFER_SRC, for devctl screenshot)",
-                info.image_usage,
-                info.image_usage | IMAGE_USAGE_TRANSFER_SRC
-            );
-            Some(VkSwapchainCreateInfoKHR { image_usage: info.image_usage | IMAGE_USAGE_TRANSFER_SRC, ..*info })
-        }
-        Some(_) => {
-            println!(
-                "[android] vulkan: swapchain imageUsage 0x{:x}; the surface does not offer TRANSFER_SRC, so a \
-                 devctl screenshot copies from an image not created for it",
-                info.image_usage
-            );
-            None
-        }
-        None => None,
+    let offered = surface_capabilities(info.surface)?.supported_usage_flags;
+    if want & !offered != 0 {
+        println!(
+            "[android] vulkan: swapchain imageUsage 0x{:x}; the surface does not offer 0x{:x} for the devctl \
+             screenshot (0x1) or the menu (0x2)",
+            info.image_usage,
+            want & !offered
+        );
     }
+    want &= offered;
+    if want == 0 {
+        return None;
+    }
+    println!(
+        "[android] vulkan: swapchain imageUsage 0x{:x} -> 0x{:x} (for the devctl screenshot 0x1, the menu 0x2)",
+        info.image_usage,
+        info.image_usage | want
+    );
+    Some(VkSwapchainCreateInfoKHR { image_usage: info.image_usage | want, ..*info })
 }
 
 // ------------------------------------------------------------- acquire
@@ -1306,11 +1322,16 @@ extern "C" fn vk_queue_present_khr(queue: *mut c_void, info: *const c_void) -> i
     // reading it is a race. `frame_capture::present` submits the copy and
     // forwards the present itself, with its wait list swapped for the copy's
     // semaphore; on every other frame this is one atomic load.
-    let rc = if super::frame_capture::pending() {
-        super::frame_capture::present(queue, info, |i| f(queue, i))
-    } else {
-        f(queue, info)
+    let shoot = |info| {
+        if super::frame_capture::pending() {
+            super::frame_capture::present(queue, info, |i| f(queue, i))
+        } else {
+            f(queue, info)
+        }
     };
+    // The shader menu goes on the picture first, the same way, while it is
+    // open.
+    let rc = if super::menu::is_open() { super::menu::overlay::present(queue, info, shoot) } else { shoot(info) };
     if rc != VK_SUCCESS {
         report_present_result(rc);
     }

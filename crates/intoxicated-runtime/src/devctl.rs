@@ -409,6 +409,15 @@ fn reply(line: &str) -> String {
                 Err(reason) => format!("err {reason}"),
             }
         }
+        // The shader menu, as the mouse and Delete drive it. See
+        // `android::menu`.
+        "menu" => {
+            let args: Vec<&str> = it.collect();
+            match crate::android::menu::control(&args) {
+                Ok(state) => format!("ok {state}"),
+                Err(reason) => format!("err {reason}"),
+            }
+        }
         other => format!("err unknown verb {other:?}"),
     }
 }

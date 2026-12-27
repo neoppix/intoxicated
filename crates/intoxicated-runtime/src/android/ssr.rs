@@ -521,7 +521,7 @@ impl Effect {
         v
     }
 
-    fn set(&self, k: &Knob, v: [f32; 3]) {
+    pub(crate) fn set(&self, k: &Knob, v: [f32; 3]) {
         for (i, value) in v.iter().enumerate().take(k.width()) {
             self.values[k.slot + i].store(value.to_bits(), Relaxed);
         }
@@ -560,7 +560,7 @@ impl Effect {
     }
 
     /// The look whose values every knob has now, if any.
-    fn look_now(&self) -> Option<&'static str> {
+    pub(crate) fn look_now(&self) -> Option<&'static str> {
         let now = self.current();
         // Only a colour's three values count; another knob keeps one.
         let same = |k: &Knob, a: [f32; 3], b: [f32; 3]| a[..k.width()] == b[..k.width()];
@@ -569,6 +569,20 @@ impl Effect {
                 self.knobs.iter().zip(look).zip(&now).all(|((k, want), have)| want.is_none_or(|w| same(k, w, *have)))
             })
         })
+    }
+
+    /// Every knob back to its built-in default.
+    pub(crate) fn reset(&self) {
+        self.knobs.iter().for_each(|k| self.set(k, k.default));
+    }
+
+    /// The knobs as a look of this effect sets them.
+    pub(crate) fn apply_look(&self, name: &str) {
+        for (k, v) in self.knobs.iter().zip(self.look_values(name).unwrap_or_default()) {
+            if let Some(v) = v {
+                self.set(k, v);
+            }
+        }
     }
 
     fn look_names(&self) -> String {
@@ -728,15 +742,8 @@ impl Effect {
             }
             Command::Off => set_on(self, false),
             Command::Set(name, v) => self.set(self.find(name).expect("parsed from the table"), v),
-            Command::Reset => self.knobs.iter().for_each(|k| self.set(k, k.default)),
-            Command::Look(name) => {
-                let look = self.look_values(name).expect("parsed from the table");
-                for (k, v) in self.knobs.iter().zip(look) {
-                    if let Some(v) = v {
-                        self.set(k, v);
-                    }
-                }
-            }
+            Command::Reset => self.reset(),
+            Command::Look(name) => self.apply_look(name),
             Command::Get => return Ok(format!("on={} {}", u8::from(self.is_on()), self.values_line())),
             Command::Stats => {}
         }
@@ -894,7 +901,8 @@ pub(crate) fn requested_at_start() -> bool {
             println!("[android] vulkan: ssr: on ({}=1 traces the reflections): {}", super::rt::ENV, SSR.values_line());
             any = true;
         }
-        any
+        // What the menu saved, over all of it.
+        super::menu::apply_saved() || any
     })
 }
 
@@ -918,7 +926,7 @@ pub(crate) fn reflections_on_for_rt() -> Result<(), String> {
 /// recording hooks watch while any is on. While everything is off by the
 /// hotkey ([`AllOff`]), this is a choice of the user's that the saved
 /// switches follow.
-fn set_on(fx: &Effect, on: bool) {
+pub(crate) fn set_on(fx: &Effect, on: bool) {
     all_off().switch_changed(fx.index, on);
     fx.on.store(on, Relaxed);
     watch_follows();
@@ -1140,6 +1148,18 @@ pub fn control_verb(verb: &str, args: &[&str]) -> Option<Result<String, String>>
     effect(verb).map(|fx| fx.control(args))
 }
 
+/// The mode every effect's switch and knobs are at, by place in [`MODES`].
+pub(crate) fn mode_now() -> Option<usize> {
+    MODES.iter().position(|m| {
+        EFFECTS.iter().zip(m.effects).all(|(fx, (on, look))| fx.is_on() == on && (!on || fx.look_now() == Some(look)))
+    })
+}
+
+/// Whether everything is off by the hotkey, the menu or devctl `effects`.
+pub(crate) fn all_are_off() -> bool {
+    all_off().is_off()
+}
+
 /// devctl `shaders mode <name>`: every effect's switch and look as the mode
 /// sets them; `shaders` or `shaders get`: each effect's switch and the look
 /// its knobs are at (`custom` when they are at none).
@@ -1153,24 +1173,17 @@ fn shaders_control(args: &[&str]) -> Result<String, String> {
                 return Err(format!("the pass hooks are not handed out in this run (set {MODE_ENV} or dev control)"));
             }
             for (fx, (on, look)) in EFFECTS.iter().zip(m.effects) {
-                for (k, v) in fx.knobs.iter().zip(fx.look_values(look).expect("a mode names looks of the table")) {
-                    if let Some(v) = v {
-                        fx.set(k, v);
-                    }
-                }
+                fx.apply_look(look);
                 set_on(fx, on);
             }
         }
         _ => return Err(SHADERS_USAGE.into()),
     }
-    let mode_now = MODES.iter().find(|m| {
-        EFFECTS.iter().zip(m.effects).all(|(fx, (on, look))| fx.is_on() == on && (!on || fx.look_now() == Some(look)))
-    });
     let effects: Vec<String> = EFFECTS
         .iter()
         .map(|fx| format!("{}={}:{}", fx.name, u8::from(fx.is_on()), fx.look_now().unwrap_or("custom")))
         .collect();
-    Ok(format!("mode={} {}", mode_now.map_or("custom", |m| m.name), effects.join(" ")))
+    Ok(format!("mode={} {}", mode_now().map_or("custom", |i| MODES[i].name), effects.join(" ")))
 }
 
 // ------------------------------------------------------------- the matcher

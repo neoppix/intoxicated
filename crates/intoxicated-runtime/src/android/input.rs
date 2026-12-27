@@ -1705,6 +1705,10 @@ pub fn host_key(handle: i64, key: &HostKey) {
     if crate::macros::intercept(key.down, key.x_keycode, key.state, focused) {
         return;
     }
+    // Delete, the shader menu's key.
+    if super::menu::intercept(key.down, key.keysym0, key.state, focused) {
+        return;
+    }
     // The effects hotkey (`INTOXICATED_EFFECTS_HOTKEY`), after the macros so
     // theirs is unchanged: its press toggles the visual effects, and it is
     // kept from the engine, repeats and release included.

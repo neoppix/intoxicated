@@ -30,6 +30,12 @@ pub mod glcount;
 pub mod image_reader;
 pub mod input;
 pub mod looper;
+// The shader menu drawn over the game (Delete), with the effects it changes.
+#[cfg(feature = "shaders")]
+pub mod menu;
+#[cfg(not(feature = "shaders"))]
+#[path = "no_menu.rs"]
+pub mod menu;
 pub mod native_window;
 pub mod physical_size;
 pub mod present_stats;

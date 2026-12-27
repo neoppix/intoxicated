@@ -319,6 +319,10 @@ fn world_switch() -> &'static AtomicBool {
     WORLD_ON.get_or_init(|| AtomicBool::new(std::env::var(WORLD_ENV).map_or(true, |v| v.trim() != "0")))
 }
 
+pub(crate) fn world_on() -> bool {
+    world_switch().load(Relaxed)
+}
+
 pub(crate) fn set_world(on: bool) {
     world_switch().store(on, Relaxed);
 }
@@ -340,6 +344,10 @@ fn bounces() -> &'static std::sync::atomic::AtomicU32 {
 
 fn parse_bounces(v: &str) -> Option<u32> {
     v.trim().parse().ok().filter(|n| *n <= 15)
+}
+
+pub(crate) fn bounces_now() -> u32 {
+    bounces().load(Relaxed)
 }
 
 pub(crate) fn set_bounces(v: &str) -> Result<(), String> {
@@ -446,6 +454,10 @@ fn gi_blocks() -> &'static std::sync::atomic::AtomicU32 {
     GI_BLOCKS.get_or_init(|| {
         std::sync::atomic::AtomicU32::new(std::env::var(GI_BLOCKS_ENV).ok().and_then(|v| parse_gi_blocks(&v)).unwrap_or(0))
     })
+}
+
+pub(crate) fn gi_blocks_now() -> u32 {
+    gi_blocks().load(Relaxed)
 }
 
 pub(crate) fn set_gi_blocks(v: &str) -> Result<(), String> {

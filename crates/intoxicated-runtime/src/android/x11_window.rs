@@ -213,6 +213,10 @@ pub struct HostWindow {
     fullscreen: AtomicBool,
     /// Whether F11 is down, so its auto-repeat presses toggle nothing.
     f11_held: AtomicBool,
+    /// The cursor without a pixel, 0 for none, and whether the desktop's is
+    /// shown in its place.
+    blank_cursor: c_ulong,
+    cursor_shown: AtomicBool,
     /// XInput2 when the server negotiated it, `None` for the warp fallback.
     /// See [`Xi`].
     xi: Option<Xi>,
@@ -292,6 +296,7 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static HostWindow,
     // SAFETY: every call is on the connection opened above and the window
     // created at the top of the block; the structures passed are whole and
     // live for the call.
+    let blank_cursor;
     let (window, conn_fd, wm_protocols, wm_delete_window) = unsafe {
         let root = (xlib.default_root_window)(display);
         let w = (xlib.create_simple_window)(
@@ -375,8 +380,10 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static HostWindow,
 
         // The engine draws its own cursor, so the host's is hidden over this
         // window (and only this window) for the whole session, locked or not.
-        if std::env::var_os("INTOXICATED_SHOW_CURSOR").is_none() {
-            if define_blank_cursor(&xlib, display, w) {
+        let hide = std::env::var_os("INTOXICATED_SHOW_CURSOR").is_none();
+        blank_cursor = if hide { define_blank_cursor(&xlib, display, w) } else { 0 };
+        if hide {
+            if blank_cursor != 0 {
                 eprintln!("[intoxicated] host cursor hidden over the client window");
             } else {
                 eprintln!("[intoxicated] could not create a blank cursor; host pointer stays visible");
@@ -479,6 +486,8 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static HostWindow,
         pointer_lock: Mutex::new(PointerLockState::new()),
         fullscreen: AtomicBool::new(place.fullscreen),
         f11_held: AtomicBool::new(false),
+        blank_cursor,
+        cursor_shown: AtomicBool::new(false),
         xi,
         xim,
         focused: std::sync::atomic::AtomicU8::new(0),
@@ -497,17 +506,17 @@ pub fn open(width: u32, height: u32, title: &str) -> Result<&'static HostWindow,
 }
 
 /// A 1x1 empty bitmap as both source and mask: a cursor with no visible
-/// pixel, defined on `window` alone. Whether it could be made.
+/// pixel, defined on `window` alone. 0 when it could not be made.
 ///
 /// SAFETY: `display` and `window` must be live handles of `xlib`.
-unsafe fn define_blank_cursor(xlib: &Xlib, display: Display, window: Window) -> bool {
+unsafe fn define_blank_cursor(xlib: &Xlib, display: Display, window: Window) -> c_ulong {
     let bits = [0 as c_char; 1];
     // SAFETY: per this function's contract; `bits` is the one byte a 1x1
     // bitmap reads, and the colours are whole `XColor`s Xlib may write to.
     unsafe {
         let pixmap = (xlib.create_bitmap_from_data)(display, window, bits.as_ptr(), 1, 1);
         if pixmap == 0 {
-            return false;
+            return 0;
         }
         let (mut fg, mut bg) = (XColor::default(), XColor::default());
         let cursor = (xlib.create_pixmap_cursor)(display, pixmap, pixmap, &mut fg, &mut bg, 0, 0);
@@ -515,7 +524,7 @@ unsafe fn define_blank_cursor(xlib: &Xlib, display: Display, window: Window) -> 
             (xlib.define_cursor)(display, window, cursor);
         }
         (xlib.free_pixmap)(display, pixmap);
-        cursor != 0
+        cursor
     }
 }
 
@@ -640,6 +649,11 @@ impl HostWindow {
         // Only an explicit yes counts; "cannot say" is no.
         let engine_wants = super::input::engine_wants_pointer_lock() == Some(true);
         let buttons = self.input.lock().unwrap_or_else(|e| e.into_inner()).buttons;
+        // With the menu open the pointer is free, but for a camera drag
+        // begun beside the panel.
+        let free = super::menu::is_open() && buttons & (BUTTON_SECONDARY | BUTTON_TERTIARY) == 0;
+        self.show_cursor(super::menu::over_panel() || (free && engine_wants));
+        let (engine_wants, force) = (engine_wants && !free, force && !free);
         let Some(want) =
             pointer_lock_decision(engine_wants, buttons, no_drag_lock, force, self.focused())
         else {
@@ -662,6 +676,23 @@ impl HostWindow {
             // position as the locked centre.
             self.recentre_lock();
         }
+    }
+
+    /// The desktop's cursor over the window: hidden, as the engine draws its
+    /// own, but for where that one is covered by the menu or not drawn.
+    fn show_cursor(&self, show: bool) {
+        if self.blank_cursor == 0 || self.cursor_shown.swap(show, Ordering::AcqRel) == show {
+            return;
+        }
+        // SAFETY: this struct's own live handles; cursor 0 is the parent's.
+        unsafe {
+            (self.xlib.define_cursor)(self.display, self.window, if show { 0 } else { self.blank_cursor });
+            (self.xlib.flush)(self.display);
+        }
+    }
+
+    fn pointer_locked(&self) -> bool {
+        self.pointer_lock.lock().unwrap_or_else(|e| e.into_inner()).locked
     }
 
     fn lock_pointer(&self, centred: bool) {
@@ -876,7 +907,13 @@ impl HostWindow {
 
     /// A `ButtonPress` or `ButtonRelease`: the wheel, or one real button.
     fn dispatch_button(&self, handle: i64, ev: &XInputEvent, press: bool) {
+        let (w, h, _) = self.geometry();
+        // While locked the pointer is the camera's, wherever it is.
+        let menu = super::menu::is_open() && !self.pointer_locked();
         if let Some((hscroll, vscroll)) = wheel_detents(ev.detail) {
+            if menu && super::menu::wheel(ev.x as f32, ev.y as f32, if press { vscroll } else { 0.0 }, (w, h)) {
+                return;
+            }
             // A wheel notch is a press and a release; the press is the notch.
             if press {
                 super::input::wheel(handle, ev.x as f32, ev.y as f32, hscroll, vscroll, self.now_ms());
@@ -886,6 +923,9 @@ impl HostWindow {
         let Some(android_button) = android_button(ev.detail) else {
             return;
         };
+        if menu && super::menu::button(ev.detail, press, ev.x as f32, ev.y as f32, (w, h)) {
+            return;
+        }
         // While locked the engine has been told the pointer is at the anchor
         // all along, and a click has to land there too. On the raw path the
         // hidden pointer drifts away from the anchor between edge warps, so
@@ -987,6 +1027,15 @@ impl HostWindow {
             }
         }
         let (x, y) = (ev.x as f32, ev.y as f32);
+        if super::menu::is_open() {
+            let (w, h, _) = self.geometry();
+            // An engine that wants the pointer locked would turn the camera
+            // with it.
+            let ours = super::menu::motion(x, y, (w, h), buttons != 0);
+            if ours || (buttons == 0 && super::input::engine_wants_pointer_lock() == Some(true)) {
+                return;
+            }
+        }
         self.input.lock().unwrap_or_else(|e| e.into_inner()).last_pos = (x, y);
         // AGDK first (ACTION_MOVE with a button held, as part of the gesture
         // its DOWN started, else ACTION_HOVER_MOVE), then the path the
@@ -1165,8 +1214,9 @@ impl HostWindow {
         // An F11 whose release went to another window must not swallow the
         // next press.
         self.f11_held.store(false, Ordering::Release);
-        // The same for the effects hotkey.
+        // The same for the effects hotkey and the menu's key.
         crate::effects_hotkey::focus_changed();
+        super::menu::focus_changed();
         if focus_in {
             self.focused.store(1, Ordering::Release);
         } else {
@@ -1419,6 +1469,7 @@ impl HostWindow {
     /// Drain and deliver whatever X has queued.
     pub fn pump_input_events(&self, handle: i64) {
         self.sync_pointer_lock();
+        super::menu::tick();
         if super::input::keyboard_report_enabled() {
             let (w, h, _) = self.geometry();
             report_keyboard_state((w, h));
@@ -1467,6 +1518,7 @@ impl HostWindow {
         self.flush_locked_motion(handle);
         self.recover_key_releases(handle);
         self.sync_pointer_lock();
+        super::menu::tick();
     }
 
     /// Whether Xlib holds events already read off the socket, which `poll`

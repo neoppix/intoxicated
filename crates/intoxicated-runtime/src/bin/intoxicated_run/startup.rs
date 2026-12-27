@@ -198,6 +198,8 @@ fn enter_run_dir(opt: &mut Options, data_root: &Path) {
     intoxicated_runtime::macros::load();
     // The effects hotkey's switch, read once beside them.
     intoxicated_runtime::effects_hotkey::load();
+    // The shader menu's switch and what it saved, before any effect starts.
+    intoxicated_runtime::android::menu::load();
 
     let run = intoxicated_runtime::profile::active().join("run");
     if let Err(e) = std::fs::create_dir_all(run.join("exe")) {
