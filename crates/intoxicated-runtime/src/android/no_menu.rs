@@ -16,6 +16,10 @@ pub(crate) fn is_open() -> bool {
     false
 }
 
+pub(crate) fn on_frame() -> bool {
+    false
+}
+
 pub(crate) fn intercept(_down: bool, _keysym: u64, _x_state: u32, _box_focused: bool) -> bool {
     false
 }

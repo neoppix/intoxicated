@@ -1112,6 +1112,11 @@ fn finish(job: InFlight) {
         if given_up.load(Relaxed) {
             return Err("the request had already been answered".to_string());
         }
+        #[cfg(feature = "shaders")]
+        if path == TO_MEMORY {
+            *lock(&IN_MEMORY) = Some(png);
+            return Ok(());
+        }
         std::fs::write(&path, &png).map_err(|e| format!("writing {path}: {e}"))
     });
     let write_time = write_start.elapsed();
@@ -1170,6 +1175,19 @@ fn read_and_encode(prep: &Prepared, t: &Target) -> Result<Vec<u8>, String> {
 /// it. `Ok` carries `<path> <w>x<h>`, sent only once the file is written.
 pub fn request(path: &str) -> Result<String, String> {
     request_gated(path, None, || {})
+}
+
+/// The path that stands for [`request_png`].
+#[cfg(feature = "shaders")]
+const TO_MEMORY: &str = "memory";
+#[cfg(feature = "shaders")]
+static IN_MEMORY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// The next presented frame as a PNG (uncompressed), written nowhere.
+#[cfg(feature = "shaders")]
+pub(super) fn request_png() -> Result<Vec<u8>, String> {
+    request(TO_MEMORY)?;
+    lock(&IN_MEMORY).take().ok_or_else(|| "the frame was lost".into())
 }
 
 /// [`request`], taken only by a present after `gate` has been opened, and

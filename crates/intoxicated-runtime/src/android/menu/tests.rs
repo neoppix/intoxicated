@@ -204,3 +204,59 @@ fn pictures() {
         std::fs::write(dir.join(format!("page{page}.png")), png).unwrap();
     }
 }
+
+#[test]
+fn the_two_pictures_are_joined_and_come_back_from_the_file() {
+    use compare::{decode, encode, joined, Picture};
+    let flat = |w: usize, h: usize, c: u32| Picture { w, h, pixels: vec![c; w * h] };
+    // Side by side, off first; a very wide window one above the other.
+    let (w, h, p) = joined(&flat(160, 90, 0x102030), &flat(160, 90, 0xc0d0e0), None).unwrap();
+    assert_eq!((w, h), (324, 90));
+    assert_eq!((p[89 * w], p[89 * w + 160], p[89 * w + 323]), (0x102030, BACK, 0xc0d0e0));
+    let (w, h, p) = joined(&flat(3440, 1440, 0x102030), &flat(3440, 1440, 0xc0d0e0), None).unwrap();
+    assert!(w * h <= 4_020_000 && h > w * 2 / 3, "{w}x{h}");
+    assert_eq!((p[w * h / 2 - 3 * w], p[w * h - 1]), (0x102030, 0xc0d0e0));
+    assert!(joined(&flat(4, 4, 0), &flat(5, 4, 0), None).is_err());
+    // The screenshot's own file read back.
+    let bytes: Vec<u8> = (0..70 * 40 * 4).map(|i| (i * 7 % 251) as u8).collect();
+    let shot = decode(&crate::android::frame_capture::encode_png(&bytes, 70, 40, 37).unwrap()).unwrap();
+    assert_eq!((shot.w, shot.h, shot.pixels[1]), (70, 40, u32::from_be_bytes([0, bytes[4], bytes[5], bytes[6]])));
+    assert!(decode(b"no").is_err());
+    // Ours, by the known sum of an empty IEND and its size.
+    let png = encode(70, 40, &shot.pixels);
+    assert!(png.ends_with(&[0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82]));
+    if let Ok(dir) = std::env::var("MENU_PICTURES") {
+        std::fs::write(std::path::Path::new(&dir).join("compare.png"), &png).unwrap();
+    }
+}
+
+#[test]
+fn the_comparison_s_key_is_chosen_and_kept_from_the_game() {
+    use compare::{ask, asking, key, key_event, key_name, set_key, Key};
+    let was = key();
+    set_key(0);
+    let (k, other) = (u64::from(b'k'), u64::from(b'w'));
+    assert_eq!(key_event(true, k, 0, false), Key::Pass, "none chosen");
+    ask(true);
+    assert_eq!(key_event(true, k, 0, false), Key::Chosen);
+    assert_eq!(key_event(true, k, 0, false), Key::Kept, "its repeat takes no picture");
+    assert_eq!(key_event(false, k, 0, false), Key::Kept);
+    assert!(!asking() && key() == k);
+    assert_eq!(key_event(true, other, 0, false), Key::Pass);
+    assert_eq!(key_event(true, k, 0, true), Key::Pass, "typed into a text box");
+    assert_eq!(key_event(false, k, 0, true), Key::Pass);
+    assert_eq!(key_event(true, k, 0, false), Key::Take);
+    assert_eq!(key_event(true, k, 0, false), Key::Kept);
+    assert_eq!(key_event(false, k, 0, false), Key::Kept);
+    // Escape keeps it, Delete takes it away.
+    for (sym, then) in [(0xff1b, k), (0xffff, 0)] {
+        ask(true);
+        assert_eq!(key_event(true, sym, 0, false), Key::Chosen);
+        assert_eq!(key_event(false, sym, 0, false), Key::Kept);
+        assert_eq!(key(), then);
+    }
+    for (sym, name) in [(0, "None"), (k, "K"), (0xffbe, "F1"), (0xffb7, "Numpad 7"), (0xf6, "\u{d6}"), (0xffe4, "Right Ctrl")] {
+        assert_eq!(key_name(sym), name);
+    }
+    set_key(was);
+}

@@ -20,6 +20,10 @@
 //! `ChangeProperty` request on any server (the core protocol's ceiling is
 //! 256 KiB), so `INCR` is never needed on the sending side.
 //!
+//! A picture (`set_png`, the shader menu's comparison) is offered as
+//! `image/png` alone, in one request too, which takes a server with
+//! BIG-REQUESTS (Xorg: 16 MiB).
+//!
 //! **The copy dies with the process.** X has no clipboard storage of its own:
 //! the text lives in whichever client owns the selection, and when Intoxicated
 //! exits the clipboard is empty unless a clipboard manager took a copy. That is
@@ -79,6 +83,7 @@ pub struct Atoms {
     pub utf8_string: Atom,
     pub text: Atom,
     pub incr: Atom,
+    pub png: Atom,
     /// The property on Intoxicated's own window that a conversion is delivered
     /// into. Any name works; ICCCM asks only that it be one the requestor owns.
     pub transfer: Atom,
@@ -127,6 +132,19 @@ pub fn answer_request(target: Atom, atoms: &Atoms, text: &str, owned_at: c_ulong
         }
     } else {
         Answer::Refuse("target not offered")
+    }
+}
+
+/// The same while owning a picture.
+pub fn answer_picture(target: Atom, atoms: &Atoms, png: &[u8], owned_at: c_ulong) -> Answer {
+    if target == atoms.targets {
+        Answer::Atoms(vec![atoms.targets, atoms.timestamp, atoms.png])
+    } else if target == atoms.timestamp {
+        Answer::Integer(owned_at)
+    } else if target == atoms.png {
+        Answer::Bytes { kind: atoms.png, data: png.to_vec() }
+    } else {
+        Answer::Refuse("the clipboard holds a picture")
     }
 }
 
@@ -242,6 +260,8 @@ struct Fns {
     send_event: unsafe extern "C" fn(Display, Window, c_int, c_long, *mut c_void) -> c_int,
     check_typed_window_event: unsafe extern "C" fn(Display, Window, c_int, *mut c_void) -> c_int,
     flush: unsafe extern "C" fn(Display) -> c_int,
+    max_request: unsafe extern "C" fn(Display) -> c_long,
+    extended_max_request: unsafe extern "C" fn(Display) -> c_long,
     free: unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
@@ -293,6 +313,8 @@ impl Fns {
             send_event: sym!("XSendEvent"),
             check_typed_window_event: sym!("XCheckTypedWindowEvent"),
             flush: sym!("XFlush"),
+            max_request: sym!("XMaxRequestSize"),
+            extended_max_request: sym!("XExtendedMaxRequestSize"),
             free: sym!("XFree"),
         })
     }
@@ -345,6 +367,8 @@ type EventBuf = [c_long; 32];
 
 struct Owned {
     text: String,
+    /// A picture instead of text.
+    png: Option<Vec<u8>>,
     time: c_ulong,
 }
 
@@ -407,6 +431,7 @@ pub fn current() -> Option<Result<&'static X11Clipboard, String>> {
             utf8_string: intern("UTF8_STRING"),
             text: intern("TEXT"),
             incr: intern("INCR"),
+            png: intern("image/png"),
             transfer: intern("INTOXICATED_CLIPBOARD"),
         };
         if atoms.clipboard == NONE || atoms.utf8_string == NONE || atoms.transfer == NONE {
@@ -483,11 +508,31 @@ impl X11Clipboard {
     /// Claim `CLIPBOARD` with `text`. Fails, rather than reporting success,
     /// when the server did not make Intoxicated the owner.
     pub fn set_text(&self, text: &str) -> Result<(), String> {
+        self.own(text, None)
+    }
+
+    /// Claim `CLIPBOARD` with a picture, offered as `image/png`. One the
+    /// server would not take in one request is refused (`INCR` is not
+    /// spoken here).
+    pub fn set_png(&self, png: Vec<u8>) -> Result<(), String> {
+        // SAFETY: the open display; both only read what it was told on
+        // connecting. In units of four bytes, the longer where the server
+        // has BIG-REQUESTS.
+        let most = 4 * unsafe {
+            (self.x.extended_max_request)(self.display).max((self.x.max_request)(self.display)).max(0) as usize
+        };
+        if png.len() + 64 > most {
+            return Err(format!("the picture has {} bytes and the X server takes {most}", png.len()));
+        }
+        self.own("", Some(&png))
+    }
+
+    fn own(&self, text: &str, png: Option<&[u8]>) -> Result<(), String> {
         let dated = user_time();
         let times: &[c_ulong] = if dated != 0 { &[dated, CURRENT_TIME] } else { &[CURRENT_TIME] };
         for &time in times {
             *self.owned.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(Owned { text: text.to_owned(), time });
+                Some(Owned { text: text.to_owned(), png: png.map(<[u8]>::to_vec), time });
             // SAFETY: the display and window are the open ones `x11_window.rs`
             // owns; every call here is on the looper thread.
             let owner = unsafe {
@@ -517,8 +562,8 @@ impl X11Clipboard {
             // Intoxicated's own copy. A conversion would be a request to itself,
             // which this thread could only answer by returning to the pump.
             return match &*self.owned.lock().unwrap_or_else(|e| e.into_inner()) {
-                Some(o) => Ok(o.text.clone()),
-                None => Err("Intoxicated owns the CLIPBOARD but holds no text".into()),
+                Some(o) if o.png.is_none() => Ok(o.text.clone()),
+                _ => Err("Intoxicated owns the CLIPBOARD but holds no text".into()),
             };
         }
 
@@ -546,8 +591,8 @@ impl X11Clipboard {
         }
         if owner == self.window {
             return match &*self.owned.lock().unwrap_or_else(|e| e.into_inner()) {
-                Some(o) => Ok(ReadStart::Now(o.text.clone())),
-                None => Err("Intoxicated owns the CLIPBOARD but holds no text".into()),
+                Some(o) if o.png.is_none() => Ok(ReadStart::Now(o.text.clone())),
+                _ => Err("Intoxicated owns the CLIPBOARD but holds no text".into()),
             };
         }
         self.request(self.atoms.utf8_string);
@@ -703,6 +748,7 @@ impl X11Clipboard {
             Answer::Refuse("not the CLIPBOARD")
         } else {
             match &*self.owned.lock().unwrap_or_else(|e| e.into_inner()) {
+                Some(Owned { png: Some(png), time, .. }) => answer_picture(req.target, &self.atoms, png, *time),
                 Some(o) => answer_request(req.target, &self.atoms, &o.text, o.time),
                 None => Answer::Refuse("Intoxicated holds no text"),
             }
@@ -799,6 +845,15 @@ impl X11Clipboard {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_picture_is_offered_as_png_and_nothing_else() {
+        let a = atoms();
+        assert_eq!(answer_picture(a.targets, &a, b"x", 7), Answer::Atoms(vec![a.targets, a.timestamp, a.png]));
+        assert_eq!(answer_picture(a.png, &a, b"x", 7), Answer::Bytes { kind: a.png, data: b"x".to_vec() });
+        assert_eq!(answer_picture(a.timestamp, &a, b"x", 7), Answer::Integer(7));
+        assert!(matches!(answer_picture(a.utf8_string, &a, b"x", 7), Answer::Refuse(_)));
+    }
+
     fn atoms() -> Atoms {
         Atoms {
             clipboard: 100,
@@ -807,6 +862,7 @@ mod tests {
             utf8_string: 103,
             text: 104,
             incr: 105,
+            png: 107,
             transfer: 106,
         }
     }

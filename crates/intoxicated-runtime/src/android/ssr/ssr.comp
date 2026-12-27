@@ -1553,6 +1553,15 @@ vec4 sky_from(vec3 X, vec3 n, vec3 d) {
         // in blocks, and those showed as dark steps.
         float open = smoothstep(0.02, 0.12, placed_at(X, n).sky);
         env = vec4(mix(engine_sky(d), env.rgb, env.a), max(env.a, open));
+        // Under a roof the screen has not shown yet: a plain surface in the
+        // light that is there, not a hole with a hard edge where the seen
+        // part of the roof ends.
+        vec3 L;
+        if (env.a < 1.0) {
+            L = world_light_smooth(X, n, L) ? L / max(gi_gain, 1.0) : engine_ambient(d, placed_at(X, n).sky);
+            vec3 plain = sqrt(clamp(0.4 * L * frame_block[20].y, 0.0, 1.0));
+            env = vec4(mix(plain, env.rgb, env.a), 1.0);
+        }
     }
     return env;
 }

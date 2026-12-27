@@ -1330,8 +1330,8 @@ extern "C" fn vk_queue_present_khr(queue: *mut c_void, info: *const c_void) -> i
         }
     };
     // The shader menu goes on the picture first, the same way, while it is
-    // open.
-    let rc = if super::menu::is_open() { super::menu::overlay::present(queue, info, shoot) } else { shoot(info) };
+    // open or has something to say.
+    let rc = if super::menu::on_frame() { super::menu::overlay::present(queue, info, shoot) } else { shoot(info) };
     if rc != VK_SUCCESS {
         report_present_result(rc);
     }

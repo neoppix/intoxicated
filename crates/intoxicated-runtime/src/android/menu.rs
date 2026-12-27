@@ -26,6 +26,7 @@ use super::rt;
 use super::ssr::{self, Effect, Kind, Knob, EFFECTS, MODES};
 use crate::effects_hotkey::{Matcher, Verdict};
 
+mod compare;
 pub(crate) mod overlay;
 mod paint;
 
@@ -209,13 +210,16 @@ fn listed(fx: &Effect, k: &Knob) -> bool {
 
 // ------------------------------------------------------------- the pages
 
-const PAGES: usize = 2 + EFFECTS_N;
+const PAGES: usize = 3 + EFFECTS_N;
+/// The last one: the picture without and with the effects.
+const COMPARE: usize = PAGES - 1;
 const EFFECTS_N: usize = 5;
 
 fn page_name(p: usize) -> &'static str {
     match p {
         0 => "Presets",
         1 => "Ray tracing",
+        COMPARE => "Compare",
         _ => match EFFECTS[p - 2].name {
             "ssr" => "Reflections",
             "dof" => "Depth of field",
@@ -236,6 +240,10 @@ enum Act {
     Master,
     Reset,
     Mode(usize),
+    /// The next key pressed is the comparison's.
+    AskKey,
+    /// Take the comparison now.
+    Compare,
     Effect(usize),
     Look(usize, usize),
     Flip(Val),
@@ -338,6 +346,7 @@ impl Menu {
             let lit = match p {
                 0 => false,
                 1 => rt::requested() && rt::setting("on") != 0.0,
+                COMPARE => false,
                 _ => EFFECTS[p - 2].is_on(),
             };
             if lit {
@@ -354,6 +363,7 @@ impl Menu {
         let end = match self.page {
             0 => self.presets(c, top),
             1 => self.ray_tracing(c, top),
+            COMPARE => self.compare(c, top),
             p => self.effect(c, top, p - 2),
         };
         for (r, _) in &mut self.hits[first..] {
@@ -373,7 +383,7 @@ impl Menu {
         c.fill(Rect::new(0.0, HEAD, W, 1.0), LINE);
         c.fill(Rect::new(SIDE, HEAD, 1.0, H - HEAD), LINE);
         c.text(SIDE + PAD, foot + FOOT * 0.5, 12.0, Weight::Medium, DIM, "Changes are saved. Delete closes the menu.");
-        if self.page != 0 && (self.page != 1 || rt::requested()) {
+        if self.page != 0 && self.page != COMPARE && (self.page != 1 || rt::requested()) {
             let r = Rect::new(W - 100.0, foot + 7.0, 86.0, 26.0);
             self.button(c, r, Act::Reset, false);
             let label = "Reset page";
@@ -516,6 +526,25 @@ impl Menu {
         y
     }
 
+    fn compare(&mut self, c: &mut Canvas, mut y: f32) -> f32 {
+        let (x, w) = (SIDE + PAD, W - SIDE - 2.0 * PAD);
+        c.text(x, y + 10.0, 18.0, Weight::Bold, TEXT, page_name(COMPARE));
+        y += 28.0;
+        y = self.lines(c, x, y, w, "Takes one picture with the effects off and one with them on, puts both in one image and copies it to the clipboard.") + 8.0;
+        let asking = compare::asking();
+        let key = if asking { "Press a key".to_string() } else { compare::key_name(compare::key()) };
+        for (label, button, act, chosen) in [("Key", key.as_str(), Act::AskKey, asking), ("Without a key", "Take it now", Act::Compare, false)] {
+            let mid = y + ROW * 0.5;
+            c.text(x, mid, 14.0, Weight::Medium, TEXT, label);
+            let wide = (c.width(button, 13.0, Weight::Medium) + 24.0).max(110.0);
+            let r = Rect::new(W - PAD - wide, mid - 14.0, wide, 28.0);
+            self.button(c, r, act, chosen);
+            c.text(r.x + (wide - c.width(button, 13.0, Weight::Medium)) * 0.5, mid, 13.0, Weight::Medium, if chosen { KNOB_ON } else { TEXT }, button);
+            y += ROW + 2.0;
+        }
+        self.lines(c, x, y + 6.0, w, "Click the key and press the one you want. Escape keeps the old one, Delete takes it away. The game does not get the key any more.")
+    }
+
     fn effect(&mut self, c: &mut Canvas, mut y: f32, f: usize) -> f32 {
         let fx = EFFECTS[f];
         let x = SIDE + PAD;
@@ -638,7 +667,10 @@ impl Menu {
 
     fn click(&mut self, act: Act) {
         self.dirty = true;
+        compare::ask(act == Act::AskKey && !compare::asking());
         match act {
+            Act::AskKey => return,
+            Act::Compare => return compare::start(),
             Act::Page(p) => {
                 self.page = p;
                 self.scroll = 0.0;
@@ -668,7 +700,7 @@ impl Menu {
             Act::Pick(v, to) => set(v, to),
             Act::Slide(..) => {}
             Act::Reset => match self.page {
-                0 => {}
+                0 | COMPARE => {}
                 1 => {
                     for (i, r) in RT.iter().enumerate() {
                         if i == RT_ON || rt::gi_possible() || i < RT_GI {
@@ -703,6 +735,7 @@ impl Menu {
 
     fn shut(&mut self) {
         OPEN.store(false, Relaxed);
+        compare::ask(false);
         (self.held, self.hover, self.inside, self.buttons) = (None, None, false, 0);
         *lock(&FRAME) = None;
         self.save();
@@ -763,9 +796,8 @@ impl Menu {
         let (w, h, pixels) = (c.w as u32, c.h as u32, c.pixels);
         self.fonts = Some(fonts);
         self.dirty = false;
-        static VERSION: AtomicU64 = AtomicU64::new(0);
         let (x, y) = self.at.unwrap_or_default();
-        let version = VERSION.fetch_add(1, Relaxed) + 1;
+        let version = next_version();
         *lock(&FRAME) = Some(Arc::new(Frame { version, x: x as u32, y: y as u32, w, h, pixels }));
     }
 
@@ -786,6 +818,12 @@ impl Menu {
             println!("[android] menu: {} was not saved: {e}", path.display());
         }
     }
+}
+
+/// Tells one picture for the overlay from the next.
+fn next_version() -> u64 {
+    static VERSION: AtomicU64 = AtomicU64::new(0);
+    VERSION.fetch_add(1, Relaxed) + 1
 }
 
 /// Pixels a point: 1 at 1080 lines, more above, and never so many that the
@@ -818,7 +856,7 @@ fn document(launch: &BTreeMap<String, String>) -> serde_json::Value {
             (fx.name.to_string(), serde_json::json!({ "on": fx.is_on(), "values": values }))
         })
         .collect();
-    let mut doc = serde_json::json!({ "version": 1, "launch": launch, "effects": effects });
+    let mut doc = serde_json::json!({ "version": 1, "launch": launch, "effects": effects, "compare_key": compare::key() });
     if rt::requested() {
         let values: serde_json::Map<String, serde_json::Value> =
             RT.iter().map(|r| (r.0.to_string(), f64::from(rt::setting(r.0)).into())).collect();
@@ -868,7 +906,12 @@ pub fn load() {
     let path = crate::profile::active().join(FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str(&text) {
-            Ok(doc) => *lock(&SAVED) = Some(doc),
+            Ok(doc) => {
+                // The key is the player's whatever the launch asks for.
+                let doc: serde_json::Value = doc;
+                compare::set_key(doc["compare_key"].as_u64().unwrap_or(0));
+                *lock(&SAVED) = Some(doc);
+            }
             Err(e) => println!("  menu: {} is not understood ({e}); it is not used", path.display()),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -910,8 +953,21 @@ pub(crate) fn is_open() -> bool {
     OPEN.load(Relaxed)
 }
 
+/// Whether something of the menu's goes on the frame being presented: the
+/// panel, or a line it has to say. Not while a comparison is taken.
+#[inline]
+pub(crate) fn on_frame() -> bool {
+    (is_open() || NOTED.load(Relaxed)) && !compare::busy()
+}
+
+static NOTED: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn frame() -> Option<Arc<Frame>> {
-    lock(&FRAME).clone()
+    if is_open() {
+        lock(&FRAME).clone()
+    } else {
+        compare::note()
+    }
 }
 
 pub(crate) fn close() {
@@ -931,7 +987,22 @@ fn toggle() {
 
 /// A real key: whether it is the menu's.
 pub(crate) fn intercept(down: bool, keysym: u64, x_state: u32, box_focused: bool) -> bool {
-    if keysym != XK_DELETE || !active() {
+    if !active() {
+        return false;
+    }
+    match compare::key_event(down, keysym, x_state, box_focused) {
+        compare::Key::Pass => {}
+        compare::Key::Kept => return true,
+        compare::Key::Chosen => {
+            lock(&MENU).changed();
+            return true;
+        }
+        compare::Key::Take => {
+            compare::start();
+            return true;
+        }
+    }
+    if keysym != XK_DELETE {
         return false;
     }
     let verdict = lock(&KEY).key_event(down, KEY_DELETE as u32 + 8, x_state, box_focused);
@@ -944,6 +1015,7 @@ pub(crate) fn intercept(down: bool, keysym: u64, x_state: u32, box_focused: bool
 /// The window gained or lost the keyboard.
 pub(crate) fn focus_changed() {
     lock(&KEY).forget_held();
+    compare::focus_changed();
     let mut m = lock(&MENU);
     (m.held, m.buttons) = (None, 0);
 }
@@ -990,13 +1062,17 @@ fn on_picture(x: f32, y: f32, (w, h): (i32, i32)) -> (f32, f32) {
 
 /// Every pump of the window's events: draw what changed, save what is due.
 pub(crate) fn tick() {
+    if active() {
+        compare::tick(next_version);
+        NOTED.store(compare::note().is_some(), Relaxed);
+    }
     if is_open() {
         let presents = super::glcount::QUEUE_PRESENT.load(Relaxed);
         lock(&MENU).tick(super::frame_capture::extent(), presents as u64);
     }
 }
 
-pub(crate) const USAGE: &str = "menu [get]|open|close|move <x> <y>|press <x> <y>|release|wheel <x> <y> <detents>";
+pub(crate) const USAGE: &str = "menu [get]|open|close|move <x> <y>|press <x> <y>|release|wheel <x> <y> <detents>|compare";
 
 /// devctl `menu`: what the mouse and the key do, in pixels of the picture.
 /// The answer lists what can be clicked, each with its middle.
@@ -1014,6 +1090,7 @@ pub fn control(args: &[&str]) -> Result<String, String> {
         (Some("move"), Some(&[x, y])) => drop(lock(&MENU).motion(x, y, false, screen)),
         (Some("press"), Some(&[x, y])) if is_open() => drop(lock(&MENU).button_event(1, true, x, y)),
         (Some("release"), Some([])) => drop(lock(&MENU).button_event(1, false, 0.0, 0.0)),
+        (Some("compare"), Some([])) => compare::start(),
         (Some("wheel"), Some(&[x, y, n])) => drop(lock(&MENU).wheel(x, y, n)),
         _ => return Err(USAGE.into()),
     }
