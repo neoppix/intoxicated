@@ -3217,6 +3217,21 @@ void apply_sun(ivec2 p, vec3 P, vec3 N, vec4 r) {
     if (was < 0.01 || traced < 0.0 || isnan(was)) {
         return;
     }
+    if (sun_size <= 0.0 && traced > 0.01 && traced < 0.99) {
+        // Sharp shadows (softness 0): the blocks around do not agree, so an
+        // edge runs here, and the pixel asks for itself, at four points.
+        const vec2 points[4] = vec2[4](vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(0.125, 0.375), vec2(-0.375, 0.125));
+        float dist = length(P) * g_near;
+        traced = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            vec3 Q = view_pos(vec2(p) + 0.5 + points[k], g_near / max(P.z * g_near, 1e-6));
+            // On the surface's plane, by no more than its slope allows.
+            Q *= clamp(dot(N, P) / min(dot(N, Q), -1e-6), 0.9, 1.1);
+            uint tri;
+            vec2 uv;
+            traced += trace_ray(to_world(Q) + n * (0.03 + 0.002 * dist), to_sun, 0.01, SHADOW_REACH, tri, uv) > 0.0 ? 0.0 : 0.25;
+        }
+    }
     // Where the sun grazes a surface, a round thing's flat triangles would
     // show; far away the cache ends.
     float share = smoothstep(0.05, 0.2, facing) * (1.0 - smoothstep(0.7, 1.0, distance(X, cam_pos.xyz) / SHADOW_REACH));

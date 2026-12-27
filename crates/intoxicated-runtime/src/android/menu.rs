@@ -94,7 +94,7 @@ const RT: [(&str, &str, Shape, f32); 12] = [
     ("materials", "Reflect by material", Shape::Switch, 1.0),
     ("bumps", "Bumps in reflections", Shape::Switch, 1.0),
     ("shadows", "Ray traced shadows", Shape::Switch, 1.0),
-    ("shadow_soft", "Shadow softness", Shape::Slider { min: 0.0, max: 8.0, step: 0.1 }, 1.0),
+    ("shadow_soft", "Shadow softness (0 is sharp)", Shape::Slider { min: 0.0, max: 8.0, step: 0.1 }, 1.0),
 ];
 const RT_ON: usize = 0;
 const RT_GI: usize = 3;
