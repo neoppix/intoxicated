@@ -734,14 +734,14 @@ are averaged over more frames: with the camera still they change no more from
 picture to picture than without (0.1 to 0.7 of 255); INFERRED for a moving
 camera, where fewer frames are kept.
 
-The sun's shadows are traced too, in place of the engine's shadow map: one ray
-a block towards a point of the sun, kept over 12 frames, so a shadow is sharp
+The sun's shadows are traced too, in place of the engine's shadow map: one to
+four rays a block towards points of the sun, kept over 16 frames, so a shadow is sharp
 where it touches what casts it and softer farther away. On by default with ray
 tracing (`INTOXICATED_RT_SHADOWS=0`, devctl `rt shadows on|off` or the menu
 turn it off; `rt shadow-soft 0..8` sets the softness, 0 for sharp edges at
 full resolution). It needs the engine's
-own shadow map to be bound: where a place has none, as in the Timebomb Duels
-lobby, nothing changes (`sun_map=none` in `rt stats`). Seen on the Baseplate
+own shadow map to be bound: where a place has none, nothing changes
+(`sun_map=none` in `rt stats`; `plain`: one without cascades). Seen on the Baseplate
 and in a furnished room; the cost in a full place is not measured yet.
 
 Diffuse indirect light, more experimental still and off unless

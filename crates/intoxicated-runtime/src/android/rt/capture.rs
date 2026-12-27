@@ -368,9 +368,11 @@ struct Gpu {
     /// The per-frame uniform block a captured draw last read (buffer,
     /// offset, range): the engine's lighting, read by the trace.
     frame_block: Option<(u64, u64, u64)>,
+    frame_blocks: Vec<((u64, u64, u64), u32)>,
     /// The engine's light grid as a captured draw of this frame read it:
     /// (view, layout) of the lamps' light, then of the sky and sun.
     light_grid: Option<[(u64, u32); 2]>,
+    light_grids: Vec<([(u64, u32); 2], u32)>,
     /// Its shadow map of the sun (view, layout) and the matrices into it
     /// (buffer, offset), as such a draw read them.
     sun_map: Option<SunMap>,
@@ -379,6 +381,7 @@ struct Gpu {
     sun_maps: Vec<(SunMap, u32)>,
     /// Its cube map of the whole sky, as such a draw read it.
     sky: Option<(u64, u32)>,
+    skies: Vec<((u64, u32), u32)>,
     /// A draw to capture found no room this frame.
     overflowed: bool,
 }
@@ -1170,6 +1173,8 @@ extern "C" fn destroy_view(device: *mut c_void, view: u64, alloc: *const c_void)
             c.pushed.retain(|_, v| v.0 != view);
         }
         for g in &mut st.gpus {
+            g.skies.retain(|s| s.0 .0 != view);
+            g.light_grids.retain(|s| s.0.iter().all(|v| v.0 != view));
             if g.sky.is_some_and(|v| v.0 == view) {
                 g.sky = None;
             }
@@ -1370,6 +1375,9 @@ pub(crate) fn pass_beginning(pass: &Pass) {
         g.light_grid = None;
         g.sun_map = None;
         g.sun_maps.clear();
+        g.frame_blocks.clear();
+        g.skies.clear();
+        g.light_grids.clear();
         g.frame = presents;
         st.stats.frames += 1;
         st.frame_log.clear();
@@ -1673,13 +1681,13 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
                     g.sun_map = most_read(&mut g.sun_maps, sun_map);
                 }
                 if light_grid.is_some() {
-                    g.light_grid = light_grid;
+                    g.light_grid = most_read(&mut g.light_grids, light_grid);
                 }
                 if sky.is_some() {
-                    g.sky = sky;
+                    g.sky = most_read(&mut g.skies, sky);
                 }
                 if frame_block.is_some() {
-                    g.frame_block = frame_block;
+                    g.frame_block = most_read(&mut g.frame_blocks, frame_block);
                 }
                 let blended = u32::from(p.as_ref().is_some_and(|p| p.blends)) | material << 1 | if surface { DRAW_SURFACE } else { 0 };
                 let emission = p.as_ref().map_or(0, |p| p.emission);
@@ -1847,10 +1855,12 @@ pub(crate) fn light_grid(device: usize) -> Option<[(u64, u32); 2]> {
 /// buffer and the place in it; buffer 0: one without cascades).
 type SunMap = ((u64, u32), (u64, u64));
 
-/// Counts a draw that reads `one`, and gives the one most draws have read so
-/// far, the first of equals. The last draw's was taken before: every other
-/// frame that was another than the scene's, and the shadows jumped.
-fn most_read(seen: &mut Vec<(SunMap, u32)>, one: Option<SunMap>) -> Option<SunMap> {
+/// Counts a draw that reads `one` (a shadow map, a sky, a light grid, the
+/// frame's block), and gives the one most draws have read so far, the first
+/// of equals. The last draw's was taken before: in some places a single draw
+/// reads others than the scene's, and in the frames it came last the shadows,
+/// the reflections and the light of the whole picture jumped.
+fn most_read<T: Copy + PartialEq>(seen: &mut Vec<(T, u32)>, one: Option<T>) -> Option<T> {
     if let Some(one) = one {
         match seen.iter().position(|s| s.0 == one) {
             Some(i) => seen[i].1 += 1,
@@ -1902,6 +1912,8 @@ pub(crate) fn count_sun(had: bool) {
 }
 
 pub(crate) fn sun_line() -> String {
+    // How many different ones of the rest the last frame's draws read.
+    let others = state().gpus.first().map_or([0; 3], |g| [g.frame_blocks.len(), g.skies.len(), g.light_grids.len()]);
     // The last frame's maps: which view and matrices, how many draws.
     let maps: Vec<String> = {
         let st = state();
@@ -1914,7 +1926,7 @@ pub(crate) fn sun_line() -> String {
         })
     };
     let n = SUN_FRAMES.each_ref().map(|n| n.load(Relaxed));
-    format!("sun_frames={} sun_no_draw={} sun_no_map={} sun_no_matrices={} sun_lost={} sun_changed={} sun_flips={} read={}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], maps.join(","))
+    format!("sun_frames={} sun_no_draw={} sun_no_map={} sun_no_matrices={} sun_lost={} sun_changed={} sun_flips={} read={} blocks={} skies={} grids={}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], maps.join(","), others[0], others[1], others[2])
 }
 
 /// The engine's shadow map of the sun this frame (see `Gpu::sun_map`).
@@ -2211,10 +2223,13 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         bump_maps: Vec::new(),
         motion_draws: Vec::new(),
         frame_block: None,
+        frame_blocks: Vec::new(),
         light_grid: None,
+        light_grids: Vec::new(),
         sun_map: None,
         sun_maps: Vec::new(),
         sky: None,
+        skies: Vec::new(),
     };
     let made = (|| {
         g.xfb = make_buffer(&g.fns, d, &types, capacity, USAGE_XFB | USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST, false)?;
