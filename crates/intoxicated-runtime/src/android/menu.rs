@@ -89,7 +89,7 @@ enum Shape {
 
 /// The ray tracing's settings: the name `rt::setting` knows, what the menu
 /// calls it, how it is changed and its default.
-const RT: [(&str, &str, Shape, f32); 15] = [
+const RT: [(&str, &str, Shape, f32); 17] = [
     ("on", "Ray traced reflections", Shape::Switch, 1.0),
     ("fps_target", "Frame rate to hold (0 is off)", Shape::Slider { min: 0.0, max: 240.0, step: 10.0 }, 0.0),
     ("bounces", "Mirror bounces", Shape::Slider { min: 0.0, max: 15.0, step: 1.0 }, 10.0),
@@ -104,6 +104,8 @@ const RT: [(&str, &str, Shape, f32); 15] = [
     ("bumps", "Bumps in reflections", Shape::Switch, 1.0),
     ("shadows", "Ray traced shadows", Shape::Switch, 1.0),
     ("shadow_soft", "Shadow softness (0 is sharp)", Shape::Slider { min: 0.0, max: 8.0, step: 0.1 }, 1.0),
+    ("sky", "Custom sky", Shape::Choice(&[("Off", 0.0), ("Stars", 1.0), ("Aurora", 2.0)]), 0.0),
+    ("sky_gain", "Custom sky brightness", Shape::Slider { min: 0.2, max: 1.5, step: 0.05 }, 1.0),
     ("tips", "Look around tip", Shape::Switch, 1.0),
 ];
 const RT_ON: usize = 0;

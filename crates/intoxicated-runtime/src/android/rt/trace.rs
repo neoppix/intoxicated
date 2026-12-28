@@ -416,6 +416,44 @@ const GLOBALS_EMITTER_FLOOR: u64 = 340;
 const GLOBALS_SUN_SIZE: u64 = 344;
 /// `sscale`, the last of them.
 const GLOBALS_SUN_SCALE: u64 = 364;
+/// Which own sky, how bright and its clock, one after another.
+const GLOBALS_OWN_SKY: u64 = 368;
+
+/// The player's own sky (`own_sky` in `ssr.comp`): 0 the game's, 1 stars, 2
+/// stars and an aurora. Everything of it is worked out, no picture is used.
+static OWN_SKY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SKY_GAIN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f80_0000);
+
+pub(crate) fn own_sky() -> u32 {
+    OWN_SKY.load(Relaxed)
+}
+
+pub(crate) fn set_own_sky(v: f32) -> Result<(), String> {
+    if ![0.0, 1.0, 2.0].contains(&v) {
+        return Err("the sky is 0 (the game's), 1 (stars) or 2 (aurora)".into());
+    }
+    OWN_SKY.store(v as u32, Relaxed);
+    Ok(())
+}
+
+pub(crate) fn sky_gain() -> f32 {
+    f32::from_bits(SKY_GAIN.load(Relaxed))
+}
+
+pub(crate) fn set_sky_gain(v: f32) -> Result<(), String> {
+    if !(0.0..=4.0).contains(&v) {
+        return Err("the sky's brightness is 0 to 4".into());
+    }
+    SKY_GAIN.store(v.to_bits(), Relaxed);
+    Ok(())
+}
+
+/// Seconds since the first look, started over after three hours, before the
+/// shader's numbers get coarse.
+fn sky_clock() -> f32 {
+    static FROM: OnceLock<std::time::Instant> = OnceLock::new();
+    (FROM.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() % 10_800.0) as f32
+}
 /// The sun's radius seen from the ground, as a tangent, twice the real one:
 /// the engine's own shadows are softer than the real sun's.
 const SUN_SIZE: f32 = 0.0093;
@@ -2140,6 +2178,9 @@ pub(crate) fn record(
         (f.cmd_fill_buffer)(cmd, g.refl[1].buffer, 0, REFL_BYTES * g.pixel_room, 0);
     }
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SUN_SCALE, 4, sun_side);
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_SKY, 4, own_sky());
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_SKY + 4, 4, sky_gain().to_bits());
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_SKY + 8, 4, sky_clock().to_bits());
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES, 4, scales.0);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 4, 4, scales.1);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SCALES + 12, 4, gi_gain().to_bits());
@@ -2936,6 +2977,8 @@ mod tests {
             ("emitter_floor", GLOBALS_EMITTER_FLOOR),
             ("sun_size", GLOBALS_SUN_SIZE),
             ("sscale", GLOBALS_SUN_SCALE),
+            ("own_sky", GLOBALS_OWN_SKY),
+            ("sky_time", GLOBALS_OWN_SKY + 8),
             ("still_so", 4 * (GLOBALS_READ as u64 - 1)),
         ] {
             assert_eq!(at(name), here, "{name}");

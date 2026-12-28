@@ -154,6 +154,11 @@ layout(std430, set = BUFSET, binding = 6) buffer Globals {
     uint still_so;
     // The pixels a side of the sun's shadows' blocks (ssr.comp SUN).
     uint sscale;
+    // The player's own sky (`trace.rs` OWN_SKY; 0 the game's, 1 stars, 2 with
+    // an aurora), how bright it is, and its clock in seconds.
+    uint own_sky;
+    float sky_gain;
+    float sky_time;
 };
 // This frame's listed triangles that give off light (Neon parts), by index,
 // for the trace's light sampling (ssr.comp `emitter_light`).

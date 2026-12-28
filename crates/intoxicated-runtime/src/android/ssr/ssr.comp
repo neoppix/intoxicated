@@ -636,6 +636,11 @@ layout(std430, set = 1, binding = 6) buffer Globals {
     // The pixels a side of the sun's shadows' blocks: as fine when the
     // reflections are soft, whose blocks are coarse.
     uint sscale;
+    // The player's own sky (`trace.rs` OWN_SKY; 0 the game's, 1 stars, 2 with
+    // an aurora), how bright it is, and its clock in seconds.
+    uint own_sky;
+    float sky_gain;
+    float sky_time;
 };
 // Each listed triangle's move since the last frame, in studs (w 1 where
 // known; `rt/build.comp` INSERT), and per reflection block the move of the
@@ -678,6 +683,113 @@ uint env_texel(vec3 d) {
     return t.y * ENV_SIZE + t.x;
 }
 
+// ------------------------------------------------------ the player's own sky
+
+uint hash(uint x);
+
+float sky_noise(vec2 p) {
+    ivec2 i = ivec2(floor(p));
+    vec2 f = fract(p);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec4 h;
+    for (int k = 0; k < 4; ++k) {
+        uvec2 c = uvec2(i + ivec2(k & 1, k >> 1));
+        h[k] = float(hash(c.x * 73856093u ^ c.y * 19349663u) >> 8) / 16777216.0;
+    }
+    return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
+}
+
+// How much of the own sky shows towards `d`: none at the horizon, where the
+// game's own stays. What the game's fog hides far away then has the same
+// colour behind it as before, and nobody stands out against another sky.
+float own_sky_at(vec3 d) {
+    return own_sky == 0u ? 0.0 : smoothstep(0.0, 0.3, d.y);
+}
+
+// The game's sky `was` with the own one over it towards `d`: from one to the
+// other by ratios, as dusk goes, so that a bright day fades out softly; the
+// aurora on top.
+vec3 own_sky_glow(vec3 d, float shift);
+vec3 aurora(vec3 d, float shift);
+vec3 own_sky_over(vec3 was, vec3 d, float shift) {
+    float s = own_sky_at(d);
+    vec3 base = exp(mix(log(max(was, vec3(0.004))), log(max(own_sky_glow(d, shift), vec3(0.004))), s));
+    if (own_sky == 2u) {
+        vec3 a = aurora(d, shift) * sky_gain * smoothstep(0.03, 0.22, d.y);
+        a /= 1.0 + 0.45 * max(a.r, max(a.g, a.b));
+        base = 1.0 - (1.0 - clamp(base, 0.0, 1.0)) * (1.0 - clamp(a, 0.0, 1.0));
+    }
+    return s > 0.0 ? base : was;
+}
+
+// Stars: one at most to a cell of a cube's sides, each with its own
+// brightness, warmth and slow twinkle. `wide` is a pixel's angle.
+vec3 stars(vec3 d, float wide) {
+    vec3 a = abs(d);
+    float m = max(a.x, max(a.y, a.z));
+    vec2 q = m == a.y ? d.xz : m == a.x ? d.yz : d.xy;
+    uint side = (m == a.y ? 0u : m == a.x ? 1u : 2u) * 2u + (m == a.y ? uint(d.y < 0.0) : m == a.x ? uint(d.x < 0.0) : uint(d.z < 0.0));
+    vec2 g = (q / m) * 90.0;
+    ivec2 c = ivec2(floor(g));
+    uint h = hash(uint(c.x + 512) * 7919u ^ hash(uint(c.y + 512) + side * 4099u));
+    if ((h & 7u) > 2u) {
+        return vec3(0.0);
+    }
+    vec2 at = 0.2 + 0.6 * vec2(float((h >> 3) & 255u), float((h >> 11) & 255u)) / 255.0;
+    float bright = float((h >> 19) & 255u) / 255.0;
+    bright = 0.12 + 0.88 * bright * bright * bright * bright;
+    float r = max(0.045 + 0.05 * bright, 0.75 * wide * 90.0);
+    float off = distance(fract(g), at) / r;
+    float twinkle = 0.85 + 0.15 * sin(sky_time * (0.6 + float(h & 15u) * 0.12) + float(h >> 24));
+    vec3 tone = mix(vec3(1.0, 0.86, 0.72), vec3(0.76, 0.86, 1.0), float((h >> 5) & 63u) / 63.0);
+    return tone * bright * twinkle * exp(-2.0 * off * off);
+}
+
+// Curtains of light: a band where slow noise passes its middle, folded by
+// more noise, looked at through SKY_LAYERS heights; green at its lower edge
+// and violet above, where it thins out.
+const int SKY_LAYERS = 24;
+vec3 aurora(vec3 d, float shift) {
+    if (d.y < 0.01) {
+        return vec3(0.0);
+    }
+    vec3 sum = vec3(0.0);
+    float t = sky_time;
+    for (int k = 0; k < SKY_LAYERS; ++k) {
+        float h = (float(k) + shift) / float(SKY_LAYERS);
+        vec2 p = d.xz / (d.y + 0.12) * (1.0 + 0.55 * h) * 0.9;
+        vec2 fold = vec2(sky_noise(p * 1.3 + vec2(0.021 * t, 3.7)), sky_noise(p * 1.3 + vec2(9.2, -0.017 * t))) - 0.5;
+        float n = sky_noise(p * vec2(0.55, 0.8) + 1.5 * fold + vec2(0.012 * t, 40.0));
+        float band = exp(-pow(abs(n - 0.5) * 17.0, 1.3));
+        // Rays along the curtain, and long stretches without any.
+        // (Finer than its layers are apart near the horizon: dots, so less.)
+        float rays = 0.35 + 0.65 * mix(0.5, sky_noise(p * 9.0 + 5.0 * fold + vec2(0.11 * t, 0.0)), smoothstep(0.1, 0.35, d.y));
+        float here = smoothstep(0.26, 0.52, sky_noise(p * 0.4 + vec2(77.0, 0.008 * t)));
+        float fade = smoothstep(0.0, 0.1, h) * exp(-2.6 * h);
+        vec3 tone = mix(vec3(0.10, 1.0, 0.45), vec3(0.48, 0.20, 1.0), smoothstep(0.15, 0.8, h));
+        sum += tone * band * rays * here * fade;
+    }
+    return sum * (4.2 / float(SKY_LAYERS));
+}
+
+// The own sky's dark, without stars and aurora, as the screen shows its colours.
+vec3 own_sky_glow(vec3 d, float shift) {
+    float up_ = clamp(d.y, 0.0, 1.0);
+    vec3 c = mix(vec3(0.030, 0.050, 0.105), vec3(0.008, 0.012, 0.034), pow(up_, 0.45));
+    return clamp(c * sky_gain, 0.0, 1.0);
+}
+
+// The tone the own sky gives the light that comes from it: its colour alone,
+// as bright as before.
+vec3 own_sky_light(vec3 light) {
+    if (own_sky != 2u) {
+        return light;
+    }
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    const vec3 tone = vec3(0.45, 1.12, 0.95);
+    return mix(light, dot(light, luma) * tone / dot(tone, luma), 0.45);
+}
+
 // The sky in world direction `d`, as the screen showed it there: a 5 by 5
 // Gaussian over the map around it (wider with roughness), counting only
 // directions seen as sky, its strength how much of that footprint was seen,
@@ -700,7 +812,7 @@ vec4 environment(vec3 d) {
             ivec2 t = ivec2(clamp(c + step_ * vec2(i, j), vec2(0.0), vec2(float(ENV_SIZE) - 1.0)));
             uvec4 e = env[uint(t.y) * ENV_SIZE + uint(t.x)];
             vec2 bw = unpackHalf2x16(e.y);
-            if (e.z == gen && bw.y >= 1.0) {
+            if (e.z == gen && bw.y >= 1.0 && e.w == own_sky) {
                 float w = k * min(bw.y / 4.0, 1.0);
                 sum += w * vec3(unpackHalf2x16(e.x), bw.x);
                 seen += w;
@@ -1758,6 +1870,15 @@ vec3 engine_sky(vec3 d) {
 // The sky towards d from X, on a surface with normal n, and how sure it is.
 vec4 sky_from(vec3 X, vec3 n, vec3 d) {
     vec4 env = environment(d);
+    if (own_sky != 0u && env.a > 0.0) {
+        // The map holds it whole, so not seen on the screen says nothing of
+        // a roof here: the light grid does.
+        // (No stars in soft reflections: their blur drew them out to rain.)
+        if (rscale < 4u) {
+            env.rgb += stars(d, 0.002 + 0.02 * pc.roughness) * (sky_gain * own_sky_at(d) / (1.0 + 30.0 * pc.roughness));
+        }
+        env.a = (pc.flags & 1048576u) != 0u ? smoothstep(0.02, 0.12, placed_at(X, n).sky) : env.a;
+    }
     if ((pc.flags & 1048608u) == 1048576u) {
         // Where the screen has not shown the sky yet, the engine's own
         // picture of it, as far as the light grid says sky gets here
@@ -1765,7 +1886,7 @@ vec4 sky_from(vec3 X, vec3 n, vec3 d) {
         // Any sky at all counts: beside a wall the grid says half and less,
         // in blocks, and those showed as dark steps.
         float open = smoothstep(0.02, 0.12, placed_at(X, n).sky);
-        env = vec4(mix(engine_sky(d), env.rgb, env.a), max(env.a, open));
+        env = vec4(own_sky != 0u ? env.rgb : mix(engine_sky(d), env.rgb, env.a), max(env.a, open));
         // Under a roof the screen has not shown yet: a plain surface in the
         // light that is there, not a hole with a hard edge where the seen
         // part of the roof ends.
@@ -2128,6 +2249,11 @@ vec4 reflection_rt(ivec2 p, vec3 P, vec3 N, vec3 flat_, float wet) {
         if (opaque && R.z > 1e-4) {
             vec2 s1 = to_pixel(R);
             if (all(greaterThanEqual(s1, vec2(0.5))) && all(lessThan(s1, vec2(pc.size) - 0.5)) && depth_at(ivec2(s1)) <= 0.0) {
+                if (own_sky != 0u) {
+                    // Open there for sure, and the screen's copy has the game's.
+                    vec4 own_ = environment(Rw);
+                    return vec4(own_.rgb * tint * w, w);
+                }
                 return vec4(reflected_color(opaque_tex, s1, length(s1 - vec2(p)), k, true) * tint * w, w);
             }
         }
@@ -2352,6 +2478,20 @@ void main() {
         return;
     }
     ivec2 p = 2 * ivec2(gl_GlobalInvocationID.xy) + ivec2(frame & 1u, (frame >> 1) & 1u);
+    if (own_sky != 0u) {
+        // The player's own: every direction, seen or not.
+        if (all(lessThan(p, ivec2(int(ENV_SIZE))))) {
+            vec2 e = (vec2(p) + 0.5) / float(ENV_SIZE) * 2.0 - 1.0;
+            vec3 w = vec3(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
+            if (w.y < 0.0) {
+                w.xz = (1.0 - abs(w.zx)) * vec2(w.x >= 0.0 ? 1.0 : -1.0, w.z >= 0.0 ? 1.0 : -1.0);
+            }
+            w = normalize(w);
+            vec3 c = own_sky_over(engine_sky(w), w, 0.5);
+            env[uint(p.y) * ENV_SIZE + uint(p.x)] = uvec4(packHalf2x16(c.rg), packHalf2x16(vec2(c.b, 1000.0)), gen, own_sky);
+        }
+        return;
+    }
     if (any(greaterThanEqual(uvec2(p), pc.size)) || depth_at(p) > 0.0) {
         return;
     }
@@ -2360,7 +2500,7 @@ void main() {
     uint t = env_texel(d);
     uvec4 e = env[t];
     vec2 bw = unpackHalf2x16(e.y);
-    float w = e.z == gen ? bw.y : 0.0;
+    float w = e.z == gen && e.w == 0u ? bw.y : 0.0;
     vec3 now = w > 0.0 ? mix(vec3(unpackHalf2x16(e.x), bw.x), c, 0.1) : c;
     env[t] = uvec4(packHalf2x16(now.rg), packHalf2x16(vec2(now.b, min(w + 1.0, 1000.0))), gen, 0u);
     if (((p.x ^ p.y) & 15) == 0) {
@@ -2446,7 +2586,7 @@ vec3 light_towards(vec3 X, vec3 n, uint h) {
     vec2 uv;
     float t = trace_ray(X, d, 0.01, 512.0, tri, uv);
     if (t < 0.0) {
-        return engine_ambient(d, clamp(2.0 * placed_at(X, n).sky, 0.0, 1.0));
+        return own_sky_light(engine_ambient(d, clamp(2.0 * placed_at(X, n).sky, 0.0, 1.0)));
     }
     vec3 c = hit_colour(tri, uv, t);
     if (emits(tri)) {
@@ -2717,7 +2857,7 @@ void main() {
             // open place out (the city's roads, Jailbreak).
             // Where the grid says no sky reaches, there is a roof the game
             // never drew.
-            Lr = engine_ambient(dir, clamp(2.0 * placed_at(Xo, n).sky, 0.0, 1.0));
+            Lr = own_sky_light(engine_ambient(dir, clamp(2.0 * placed_at(Xo, n).sky, 0.0, 1.0)));
         }
         L += min(Lr, vec3(32.0)) * (open_total / weight_sum);
     }
@@ -3945,6 +4085,19 @@ void apply_all() {
         glow = max(base * (1.0 - clamp(r.a, 0.0, 1.0)) + r.rgb - 1.0, vec3(0.0));
     }
     imageStore(glow_img, p, vec4(glow, 1.0));
+    if (g_fit && own_sky != 0u && depth_at(p) <= 0.0) {
+        vec3 D = normalize(world_dir(view_pos(vec2(p) + 0.5, 1.0)));
+        float all_ = own_sky_at(D);
+        if (all_ > 0.0) {
+            // The layers start elsewhere from pixel to pixel, so they do not
+            // show as steps; a little noise hides those of the colours.
+            float turn = fract(52.9829189 * fract(dot(vec2(p), vec2(0.06711056, 0.00583715))));
+            vec4 was = unpack(imageLoad(result_img, p).r);
+            vec3 sky_ = own_sky_over(was.rgb, D, turn) + all_ * all_ * sky_gain * stars(D, 2.0 * g_tan.y / float(pc.size.y)) + (turn - 0.5) / 255.0;
+            imageStore(result_img, p, uvec4(pack_result(vec4(sky_, was.a)), 0u, 0u, 0u));
+        }
+        return;
+    }
     if (!g_fit || (pc.flags & 67125248u) == 0u) {
         return;
     }
