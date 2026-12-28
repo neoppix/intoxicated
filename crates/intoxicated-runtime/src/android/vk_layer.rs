@@ -1255,7 +1255,7 @@ extern "C" fn vk_acquire_next_image_khr(
     type Fn_ = extern "C" fn(*mut c_void, u64, u64, u64, u64, *mut u32) -> i32;
     // SAFETY: resolved from the host loader for exactly this name.
     let f: Fn_ = unsafe { std::mem::transmute(f) };
-    let rc = f(device, swapchain, timeout, semaphore, fence, image_index);
+    let rc = super::present_stats::waited(super::present_stats::Wait::Acquire, || f(device, swapchain, timeout, semaphore, fence, image_index));
     let reported = acquire_status_for_engine(rc, pass_suboptimal_acquire());
     if reported != rc {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1313,6 +1313,7 @@ extern "C" fn vk_queue_present_khr(queue: *mut c_void, info: *const c_void) -> i
         // is recorded. An error rather than a success that presented nothing.
         return VK_ERROR_DEVICE_LOST;
     }
+    use super::present_stats::{waited, Wait};
     // SAFETY: resolved from the host loader for exactly this name.
     let f: extern "C" fn(*mut c_void, *const c_void) -> i32 = unsafe { std::mem::transmute(f) };
     // A screenshot, if one was asked for, before the frame goes anywhere.
@@ -1324,9 +1325,9 @@ extern "C" fn vk_queue_present_khr(queue: *mut c_void, info: *const c_void) -> i
     // semaphore; on every other frame this is one atomic load.
     let shoot = |info| {
         if super::frame_capture::pending() {
-            super::frame_capture::present(queue, info, |i| f(queue, i))
+            super::frame_capture::present(queue, info, |i| waited(Wait::Present, || f(queue, i)))
         } else {
-            f(queue, info)
+            waited(Wait::Present, || f(queue, info))
         }
     };
     // The shader menu goes on the picture first, the same way, while it is

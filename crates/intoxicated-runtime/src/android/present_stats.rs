@@ -116,6 +116,39 @@ impl PresentStats {
 
 static STATS: PresentStats = PresentStats::new();
 
+/// Where the render thread sat still inside the driver: handing a picture
+/// over, and getting the next one.
+#[derive(Clone, Copy)]
+pub(crate) enum Wait {
+    Present,
+    Acquire,
+}
+
+/// Microseconds, calls and the longest call since the last health line.
+static WAITS: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+/// Runs `f` and counts how long it took.
+pub(crate) fn waited<T>(which: Wait, f: impl FnOnce() -> T) -> T {
+    let from = Instant::now();
+    let r = f();
+    let us = from.elapsed().as_micros() as u64;
+    let w = &WAITS[which as usize];
+    w[0].fetch_add(us, Relaxed);
+    w[1].fetch_add(1, Relaxed);
+    w[2].fetch_max(us, Relaxed);
+    r
+}
+
+/// `present_wait=mean/max acquire_wait=mean/max` in milliseconds, starting
+/// over.
+fn waits_text() -> String {
+    let text = |name: &str, w: &[AtomicU64; 3]| {
+        let [sum, n, max] = [0, 1, 2].map(|i| w[i].swap(0, Relaxed) as f64);
+        format!("{name}={:.1}/{:.1}ms", sum / n.max(1.0) / 1000.0, max / 1000.0)
+    };
+    format!("{} {}", text("present_wait", &WAITS[0]), text("acquire_wait", &WAITS[1]))
+}
+
 fn now_ns() -> u64 {
     static BASE: OnceLock<Instant> = OnceLock::new();
     BASE.get_or_init(Instant::now).elapsed().as_nanos().min(u64::MAX as u128) as u64
@@ -133,7 +166,7 @@ pub fn summary() -> Option<String> {
 
 /// The health line's summary plus `worst30s=`, closing the period.
 pub fn health_summary() -> Option<String> {
-    STATS.health()
+    STATS.health().map(|s| format!("{s} {}", waits_text()))
 }
 
 /// The worst interval of the period the next health line will close, in
