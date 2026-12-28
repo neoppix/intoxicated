@@ -36,6 +36,7 @@ use super::super::depth_capture::{
 };
 use super::super::frame_capture::{device_fn, Dev, MemoryBarrier};
 use super::capture::{self, check, make_buffer, memory_types, Owned};
+use super::pace;
 use super::props;
 
 const ST_SHADER_MODULE_CREATE_INFO: i32 = 16;
@@ -978,6 +979,8 @@ pub(crate) struct Stats {
     /// filter, the reflections (with their history and blur), and of those
     /// the rays, the upsample, the history and blur.
     pub parts_ms: [std::collections::VecDeque<f64>; 6],
+    /// What keeps the frame rate the player asked for.
+    pub pace: pace::Pace,
     pub keys: u32,
     /// The blocks' sizes in pixels a side: the reflections', the indirect
     /// light's.
@@ -1973,7 +1976,9 @@ pub(crate) fn record(
         return Err("the capture buffer changed".into());
     }
     // Grown since then: two pixels a side.
-    let fine = if grid_count(extent, block_size()) > g.block_room { 2 } else { block_size() };
+    let (finest, light_finest, most_bounces) = pace::limits(st.stats.pace.frame(std::time::Instant::now(), pace::target()));
+    let side = block_size().max(finest);
+    let fine = if grid_count(extent, side) > g.block_room { 2 } else { side };
     let rscale = if soft_on() { SOFT_BLOCK } else { fine };
     // The shadows' blocks: never one pixel, which took 28 ms at 3440x1440 for
     // soft ones; the edges of sharp ones have a ray for every pixel anyway.
@@ -2060,7 +2065,8 @@ pub(crate) fn record(
     let gi_side = match gi_blocks().load(Relaxed) {
         0 => (g.gi_base + g.coarser).min(gi_most),
         n => n,
-    };
+    }
+    .max(light_finest);
     let scales = (rscale, gi_side);
     let previous = g.scales;
     g.scales = scales;
@@ -2397,7 +2403,7 @@ pub(crate) fn record(
     if st.stats.sky {
         tp.flags |= FLAG_SKY;
     }
-    tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
+    tp.flags |= bounces().load(Relaxed).min(most_bounces) << BOUNCES_SHIFT;
     if bumps_on() {
         tp.flags |= FLAG_BUMPS;
     }
@@ -2566,7 +2572,7 @@ pub(crate) fn record_gi_apply(cmd: *mut c_void, device: usize, ssr_set: u64, par
     if st.stats.sky {
         tp.flags |= FLAG_SKY;
     }
-    tp.flags |= bounces().load(Relaxed) << BOUNCES_SHIFT;
+    tp.flags |= bounces().load(Relaxed).min(pace::limits(st.stats.pace.step()).2) << BOUNCES_SHIFT;
     if world_switch().load(Relaxed) {
         tp.flags |= FLAG_WORLD;
     }
@@ -2720,7 +2726,7 @@ pub(crate) fn stats_line() -> String {
     let st = state();
     let s = &st.stats;
     format!(
-        "on={} reflections={} shadows={} sun_map={} surface_maps={} bump_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} trace_p10={:.3} rays_p10={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} parts_p10={} gpu_samples={}{}",
+        "on={} reflections={} shadows={} sun_map={} surface_maps={} bump_maps={} shade={} engine_light={} light_grid={} textures_kept={} materials={} sky={} bounces={} world={} environment={} gi={} gi_gain={:.2} neon_gain={:.2} glow={} view={} soft={} blocks={}x{} gi_blocks={}x{} fps_target={} step={} traced={} skipped={} keys={} viewport={}x{} {} build_ms={:.3} build_p95={:.3} trace_ms={:.3} trace_p95={:.3} trace_p10={:.3} rays_p10={:.3} lights_ms={:.3} gi_ms={:.3} gi_filter_ms={:.3} reflections_ms={:.3} reflections_p95={:.3} reflection_rays_ms={:.3} upsample_ms={:.3} parts_p10={} gpu_samples={}{}",
         is_on(),
         if super::super::ssr::reflections_on() { "on" } else { "off" },
         if shadows_on() { "on" } else { "off" },
@@ -2750,6 +2756,8 @@ pub(crate) fn stats_line() -> String {
         s.scales.0,
         s.scales.1,
         s.scales.1,
+        pace::target(),
+        s.pace.step(),
         s.frames,
         s.skipped,
         s.keys,

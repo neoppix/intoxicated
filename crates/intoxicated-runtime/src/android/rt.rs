@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 pub(crate) mod capture;
+pub(crate) mod pace;
 pub(crate) mod props;
 pub(crate) mod spirv;
 pub(crate) mod trace;
@@ -526,6 +527,7 @@ pub(crate) fn setting(name: &str) -> f32 {
         "on" => f32::from(ON.load(Relaxed)),
         "bounces" => trace::bounces_now() as f32,
         "soft" => f32::from(trace::soft_on()),
+        "fps_target" => pace::target() as f32,
         "gi" => f32::from(trace::gi_on()),
         "gi_gain" => trace::gi_gain(),
         "neon_gain" => trace::neon_gain(),
@@ -546,6 +548,7 @@ pub(crate) fn set_setting(name: &str, v: f32) -> Result<(), String> {
         "on" => trace::set_on(v != 0.0),
         "bounces" => return trace::set_bounces(&format!("{v:.0}")),
         "soft" => trace::set_soft(v != 0.0),
+        "fps_target" => return pace::set_target(v),
         "gi" => return trace::set_gi(v != 0.0),
         "gi_gain" => return trace::set_gi_gain(v),
         "neon_gain" => return trace::set_neon_gain(v),
@@ -654,6 +657,10 @@ pub fn control(args: &[&str]) -> Result<String, String> {
         }
         ["view", name] => {
             trace::set_view(name)?;
+            Ok(trace::stats_line())
+        }
+        ["fps", v] => {
+            pace::set_target(v.parse().map_err(|_| format!("not a number: {v}"))?)?;
             Ok(trace::stats_line())
         }
         ["soft", w @ ("on" | "off")] => {

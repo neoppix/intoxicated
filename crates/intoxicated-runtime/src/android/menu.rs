@@ -89,8 +89,9 @@ enum Shape {
 
 /// The ray tracing's settings: the name `rt::setting` knows, what the menu
 /// calls it, how it is changed and its default.
-const RT: [(&str, &str, Shape, f32); 14] = [
+const RT: [(&str, &str, Shape, f32); 15] = [
     ("on", "Ray traced reflections", Shape::Switch, 1.0),
+    ("fps_target", "Frame rate to hold (0 is off)", Shape::Slider { min: 0.0, max: 240.0, step: 10.0 }, 0.0),
     ("bounces", "Mirror bounces", Shape::Slider { min: 0.0, max: 15.0, step: 1.0 }, 10.0),
     ("soft", "Soft reflections", Shape::Switch, 0.0),
     ("gi", "Bounced light (RTGI)", Shape::Switch, 1.0),
@@ -106,7 +107,7 @@ const RT: [(&str, &str, Shape, f32); 14] = [
     ("tips", "Look around tip", Shape::Switch, 1.0),
 ];
 const RT_ON: usize = 0;
-const RT_GI: usize = 3;
+const RT_GI: usize = 4;
 
 /// What a knob is called here, where its own name does not say it, and the
 /// range worth sliding over where the knob takes far more.
