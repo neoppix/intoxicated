@@ -184,7 +184,7 @@ def run_studio(command, log):
         try:
             status = proc.wait()
             break
-        except KeyboardInterrupt:  # a hang: stop Studio, still write the report
+        except KeyboardInterrupt:  # hang: stop Studio, but still writes the report into home
             proc.terminate()
     reader.join(2)  # a browser that Studio opened may keep the pipe open
     return status, list(tail)
