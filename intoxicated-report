@@ -68,7 +68,7 @@ def redact(text):
         text = re.sub(rf"(?<![\w]){re.escape(user)}(?![\w])", "<user>", text)
     return text
 
-# Took half of my day to fix me, Fuck my life. 
+# Took half of my day to fix this, Fuck my life. 
 
 def parse(lines):
     r = {"title": None, "registers": [], "stack": [], "missing": [],
