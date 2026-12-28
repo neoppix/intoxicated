@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Experimental ray tracing (`--features rt`): reflections, sun shadows and
+  indirect light. Reflections also show what the camera has never looked at,
+  in games that draw a shadow map of the sun.
+- Build tools: your own shapes and models (GLB, OBJ, STL) in the picture,
+  seen by you alone and saved per game.
+- A menu in game on Delete for every effect, a frame rate to hold, a sky of
+  your own, and an off and on comparison copied to the clipboard.
+- Sharp shadows of whoever walks no longer break up into squares.
+- Reflections no longer wander in blotches over fences far off.
+- Sharpening leaves the faint steps of a wall's light alone.
 - Add a server list with private servers and their settings. A click on an
   experience's servers used to open the browser and leave an empty page in
   the app.

@@ -586,6 +586,10 @@ void main() {
     vec3 amount = sqrt(room) * pc.sharpen;
     vec3 detail = c - 0.25 * sides;
     vec3 delta = clamp(2.0 * amount * detail, -pc.sharpen_limit, pc.sharpen_limit);
+    // The faint steps of a smooth wall's light are no detail either:
+    // sharpened, they stood on it as lines.
+    vec3 much = abs(detail);
+    delta *= smoothstep(0.003, 0.01, max(much.r, max(much.g, much.b)));
     // A pixel well beyond every one around it is a speck and no detail:
     // sharpened, the edges of leaves sparkled.
     vec3 beyond = max(c - near_hi, near_lo - c);

@@ -471,6 +471,19 @@ when any effect is asked for at start; `INTOXICATED_MENU=1` has it always, `0`
 never. devctl `menu` drives it for tests. The menu was opened and
 used in a game; INFERRED: the comparison was only tested outside one.
 
+**Build tools.** With ray tracing on, the menu can put objects of your own
+into the picture: balls, blocks, cylinders and models from GLB, OBJ and STL
+files, moved, turned and resized with handles, with undo, a list of them and a
+panel for colour, metal and roughness. They are drawn by the client alone.
+Nobody else sees them, nothing collides with them, and nothing of the game is
+read, moved or hidden for them. They cast shadows, are reflected and reflect,
+and come back the next time you play that game. Not there yet: FBX and
+Blender files, glass, lights of your own, groups.
+
+**A frame rate to hold** (menu, ray tracing) makes the traced light coarser
+while the game runs below it and finer again above. **Custom sky** puts stars
+or an aurora in place of the game's sky in the reflections and the picture.
+
 To compare with and without, or to get the frame time back for a round,
 `INTOXICATED_EFFECTS_HOTKEY=1` (the Shaders page's "F8 turns all effects on
 and off in game") makes F8 a hotkey: pressed in game it turns every effect
@@ -545,6 +558,18 @@ world space so they stay reflectable after they leave the view, builds a
 bounding volume hierarchy on the GPU and traces one ray per 2 by 2 pixels
 against it. A reflection can so show what is off screen or behind the camera,
 such as the ceiling in a floor or players off screen in a wall. The screen-space reflections' look and fine tuning still apply.
+
+What the camera has never looked at is reflected too, where the game draws a
+shadow map of the sun: the solid parts drawn into it are captured with their
+place and colour, up to 65,536 triangles a frame in turn (one round over a
+furnished room game took 115 to 118 frames), and traced until the camera sees them
+itself. They have their part's colour and no picture; leaves, fences and
+other parts cut out by a picture are left out, and so is what is too small to
+matter from where the camera is. Games without such a map have none of it:
+in The Strongest Battlegrounds nothing was captured. In the room game at
+1280x720, on a GPU not at full clocks, the passes after the build took 8.1 to
+8.2 ms with it and 6.1 without. devctl `rt casters off` turns it off;
+`cast_taken`, `cast_round` and `cache_unseen` in `rt stats` count it.
 
 What to know before turning it on:
 

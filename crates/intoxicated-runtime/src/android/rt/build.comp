@@ -9,6 +9,8 @@
 //     -DFIT           the camera, from this frame's capture
 //     -DINSERT        this frame's triangles into the list to trace, and
 //                     the static ones into the cache
+//     -DCAST          the parts the engine's shadow maps draw into the cache,
+//                     which the camera need never have seen
 //     -DGATHER        the cache's other triangles into the list, and
 //                     those the view shows but the frame did not draw out
 //                     of the cache
@@ -55,7 +57,7 @@ layout(local_size_x = 256) in;
 
 // GATHER runs with the reflections' set as set 0 (for their copy of the
 // depth) and ours as set 1; every other stage with ours alone.
-#ifdef GATHER
+#if defined(GATHER) || defined(CAST)
 #define BUFSET 1
 layout(set = 0, binding = 2, r32f) uniform readonly image2D depth_copy;
 #else
@@ -164,6 +166,8 @@ layout(std430, set = BUFSET, binding = 6) buffer Globals {
     uint own_groups;
     uint own_groups_y;
     uint own_groups_z;
+    // Cached triangles listed that only a shadow map has drawn so far.
+    uint unseen_n;
 };
 // This frame's listed triangles that give off light (Neon parts), by index,
 // for the trace's light sampling (ssr.comp `emitter_light`).
@@ -274,6 +278,11 @@ const uint S_HIDDEN = 30u;
 const uint S_EMIT = 31u;
 const uint STABLE = 12u;
 const uint HIDDEN_FRAMES = 240u;
+// In S_STREAK: only a shadow map's pass has drawn it so far (CAST).
+const uint UNSEEN = 1u << 31;
+// Such a one is traced once it was found at its place again this many frames
+// later, and forgotten when it was not by then twice over.
+const uint CAST_STABLE = 120u;
 // Cached triangles further than `pc.reach_bits` from the camera are not
 // traced, and dropped beyond twice it.
 
@@ -547,13 +556,43 @@ void main() {
 
 #endif
 
-#ifdef INSERT
+#if defined(INSERT) || defined(CAST)
 
 uint mix_bits(uint h, uint v) {
     h ^= v * 0xcc9e2d51u;
     h = (h << 13) | (h >> 19);
     return h * 5u + 0xe6546b64u;
 }
+
+// The key of a triangle in the cache (its tag, its second hash). Two hashes
+// of the nine coordinates, to a sixteenth of a stud: a part that sways by a
+// hair (a breath of an animation) stays one entry. To half the shortest side
+// where that is finer, or a fine mesh's (leaves) neighbours would share one
+// and all but one of them be lost.
+uvec2 key_of(vec3 A, vec3 B, vec3 C) {
+    vec3 W[3] = vec3[3](A, B, C);
+    float side = min(distance(A, B), min(distance(B, C), distance(C, A)));
+    float per_stud = exp2(clamp(1.0 - floor(log2(max(side, 1e-6))), 4.0, 12.0));
+    uint h1 = 0x9747b28cu, h2 = 0x85ebca6bu;
+    for (uint k = 0u; k < 3u; ++k) {
+        uvec3 b = uvec3(ivec3(round(W[k] * per_stud)));
+        h1 = mix_bits(mix_bits(mix_bits(h1, b.x), b.y), b.z);
+        h2 = mix_bits(mix_bits(mix_bits(h2, b.z), b.x), b.y);
+    }
+    // Its place in the table comes from h2's low bits: spread them, or
+    // places fill up while others stay empty.
+    h2 ^= h2 >> 16;
+    h2 *= 0xc2b2ae35u;
+    h2 ^= h2 >> 15;
+    h1 ^= h1 >> 16;
+    h1 *= 0x85ebca6bu;
+    h1 ^= h1 >> 13;
+    return uvec2((LIVE << 24) | max(h1 & 0xffffffu, 1u), h2);
+}
+
+#endif
+
+#ifdef INSERT
 
 // The captured draw triangle `i` came from, for its motion.
 uvec4 motion_draw_of(uint i) {
@@ -716,27 +755,8 @@ void main() {
     if (!fixed_ || fit_ok == 0u) {
         return;
     }
-    // Two hashes of the nine coordinates, to a sixteenth of a stud: a part
-    // that sways by a hair (a breath of an animation) stays one entry. To
-    // half the shortest side where that is finer, or a fine mesh's (leaves)
-    // neighbours would share one and all but one of them be lost.
-    float side = min(distance(W[0].xyz, W[1].xyz), min(distance(W[1].xyz, W[2].xyz), distance(W[2].xyz, W[0].xyz)));
-    float per_stud = exp2(clamp(1.0 - floor(log2(max(side, 1e-6))), 4.0, 12.0));
-    uint h1 = 0x9747b28cu, h2 = 0x85ebca6bu;
-    for (uint k = 0u; k < 3u; ++k) {
-        uvec3 b = uvec3(ivec3(round(W[k].xyz * per_stud)));
-        h1 = mix_bits(mix_bits(mix_bits(h1, b.x), b.y), b.z);
-        h2 = mix_bits(mix_bits(mix_bits(h2, b.z), b.x), b.y);
-    }
-    // Its place in the table comes from h2's low bits: spread them, or
-    // places fill up while others stay empty.
-    h2 ^= h2 >> 16;
-    h2 *= 0xc2b2ae35u;
-    h2 ^= h2 >> 15;
-    h1 ^= h1 >> 16;
-    h1 *= 0x85ebca6bu;
-    h1 ^= h1 >> 13;
-    uint tag = (LIVE << 24) | max(h1 & 0xffffffu, 1u);
+    uvec2 key = key_of(W[0].xyz, W[1].xyz, W[2].xyz);
+    uint tag = key.x, h2 = key.y;
     uint mask = pc.slot_count - 1u;
     // The whole probe window is searched for the triangle first: a slot
     // before it may have been freed since it was put in, and taking that
@@ -753,7 +773,17 @@ void main() {
             if (slots[base + S_SEEN] < arrived && slots[base + S_PROMOTED] != 0u) {
                 atomicAdd(known_again, 1u);
             }
-            uint streak = slots[base + S_SEEN] + 1u == frame ? min(slots[base + S_STREAK] + 1u, 65535u) : 1u;
+            bool unseen = (slots[base + S_STREAK] & UNSEEN) != 0u;
+            if (unseen) {
+                // Known from its shadow only: now what it really looks like.
+                slots[base + S_SOURCE] = d.z;
+                for (uint k = 0u; k < 3u; ++k) {
+                    uvec2 u = floatBitsToUint(uv[k]);
+                    slots[base + S_UV + 2u * k] = u.x;
+                    slots[base + S_UV + 2u * k + 1u] = u.y;
+                }
+            }
+            uint streak = !unseen && slots[base + S_SEEN] + 1u == frame ? min(slots[base + S_STREAK] + 1u, 65535u) : 1u;
             slots[base + S_STREAK] = streak;
             if (streak >= STABLE) {
                 slots[base + S_PROMOTED] = 1u;
@@ -833,7 +863,7 @@ void main() {
 
 #endif
 
-#ifdef GATHER
+#if defined(GATHER) || defined(CAST)
 
 vec3 view_of(vec3 w) {
     vec3 r = w - cam_pos.xyz;
@@ -867,6 +897,87 @@ bool place_shown(vec3 v) {
     return d <= 0.0 || 1.0 / d > z - near_by;
 }
 
+#endif
+
+#ifdef CAST
+
+// `pc.current` triangles from `pc.prop_first` on. One the camera has seen is
+// left alone; a new one is put in with its part's colour and no picture.
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.current || fit_ok == 0u) {
+        return;
+    }
+    uint v = VERTEX_VEC4 * 3u * (pc.prop_first + i);
+    vec3 W[3];
+    for (uint k = 0u; k < 3u; ++k) {
+        W[k] = xfb[v + VERTEX_VEC4 * k + 3u].xyz;
+        if (any(isnan(W[k])) || any(isinf(W[k]))) {
+            return;
+        }
+    }
+    vec4 colour = xfb[v + 1u];
+    vec3 n = cross(W[1] - W[0], W[2] - W[0]);
+    if (!(colour.a >= 0.95) || !(dot(n, n) > 0.0)) {
+        return;
+    }
+    uvec2 key = key_of(W[0], W[1], W[2]);
+    uint mask = pc.slot_count - 1u;
+    uint free_at = 0xffffffffu;
+    for (uint p = 0u; p < PROBES; ++p) {
+        uint base = ((key.y + p) & mask) * SLOT_WORDS;
+        uint t = slots[base + S_TAG];
+        if (t == key.x && slots[base + S_KEY] == key.y) {
+            if ((slots[base + S_STREAK] & UNSEEN) != 0u) {
+                slots[base + S_SEEN] = frame - 1u;
+                if (frame - slots[base + S_BORN] >= CAST_STABLE) {
+                    slots[base + S_PROMOTED] = 1u;
+                }
+            }
+            return;
+        }
+        if (free_at == 0xffffffffu && (t == 0u || (t >> 24) != LIVE)) {
+            free_at = base;
+        }
+    }
+    // Where the view shows its place it is drawn itself, in whatever shape
+    // the engine has for it at that distance.
+    vec3 m = view_of((W[0] + W[1] + W[2]) / 3.0);
+    if (free_at == 0xffffffffu || length(m) > uintBitsToFloat(pc.reach_bits) || (inside(m) && place_shown(m))) {
+        return;
+    }
+    // (The same triangle of another shadow map may be put in right now.)
+    uint was = slots[free_at + S_TAG];
+    if ((was != 0u && (was >> 24) == LIVE) || atomicCompSwap(slots[free_at + S_TAG], was, key.x) != was) {
+        return;
+    }
+    atomicAdd(inserted, 1u);
+    slots[free_at + S_KEY] = key.y;
+    slots[free_at + S_SEEN] = frame - 1u;
+    slots[free_at + S_MISSES] = 0u;
+    slots[free_at + S_CODE] = 0u;
+    slots[free_at + S_SOURCE] = 0u;
+    slots[free_at + S_BORN] = frame;
+    slots[free_at + S_STREAK] = UNSEEN;
+    slots[free_at + S_PROMOTED] = 0u;
+    slots[free_at + S_HIDDEN] = 0u;
+    slots[free_at + S_EMIT] = 0u;
+    for (uint k = 0u; k < 3u; ++k) {
+        uvec3 b = floatBitsToUint(W[k]);
+        slots[free_at + S_POS + 3u * k] = b.x;
+        slots[free_at + S_POS + 3u * k + 1u] = b.y;
+        slots[free_at + S_POS + 3u * k + 2u] = b.z;
+        slots[free_at + S_COL + k] = pack_colour(vec4(colour.rgb, 1.0));
+        slots[free_at + S_NRM + k] = 0u;
+        slots[free_at + S_UV + 2u * k] = 0u;
+        slots[free_at + S_UV + 2u * k + 1u] = 0u;
+    }
+}
+
+#endif
+
+#ifdef GATHER
+
 void main() {
     uint s = gl_GlobalInvocationID.x;
     if (s >= pc.slot_count || fit_ok == 0u) {
@@ -885,7 +996,17 @@ void main() {
     // swinging sign) leaves a new entry a frame. Its count would start over
     // anyway, and kept they filled the table, which then forgot what it had
     // not seen for longest: the houses behind the camera.
-    if (slots[base + S_PROMOTED] == 0u && frame - seen > 1u) {
+    // (One known from its shadow only comes round every `draw_count` frames.)
+    bool unseen = (slots[base + S_STREAK] & UNSEEN) != 0u;
+    if (unseen && pc.draw_count != 0u && frame - seen > 2u * max(CAST_STABLE, pc.draw_count)) {
+        // Far off the shadow maps no longer reach it; near by it is gone.
+        vec3 at = uintBitsToFloat(uvec3(slots[base + S_POS], slots[base + S_POS + 1u], slots[base + S_POS + 2u]));
+        if (slots[base + S_PROMOTED] == 0u || distance(at, cam_pos.xyz) < 48.0) {
+            slots[base + S_TAG] = 0u;
+            return;
+        }
+    }
+    if (slots[base + S_PROMOTED] == 0u && !unseen && frame - seen > 1u) {
         slots[base + S_TAG] = 0u;
         return;
     }
@@ -912,7 +1033,7 @@ void main() {
         uint at = empty ? S_MISSES : S_HIDDEN;
         uint n = slots[base + at] + 1u;
         slots[base + at] = n;
-        if (n >= (empty ? MISSES : HIDDEN_FRAMES)) {
+        if (n >= (empty ? MISSES : HIDDEN_FRAMES) && (empty || !unseen)) {
             slots[base + S_TAG] = 0u;
             atomicAdd(dropped, 1u);
             if (old) {
@@ -926,6 +1047,16 @@ void main() {
     }
     if (slots[base + S_PROMOTED] == 0u || distance_ > reach || (old && still_so == 0u)) {
         return;
+    }
+    if (unseen) {
+        // Only what is large enough from here to show in a reflection: the
+        // shadow maps have every leaf and screw of the whole map.
+        float largest = max(distance(W[0], W[1]), max(distance(W[1], W[2]), distance(W[2], W[0])));
+        // (`pc.k`: its longest side over its distance, `trace.rs` `next_cast_size`.)
+        if (largest < uintBitsToFloat(pc.k) * distance_) {
+            return;
+        }
+        atomicAdd(unseen_n, 1u);
     }
     uint k = atomicAdd(cached, 1u);
     uint at = pc.current + k;

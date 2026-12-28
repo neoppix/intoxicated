@@ -321,6 +321,36 @@ vec4 gathered(ivec2 p, vec3 P, vec3 N) {
     return sum / max(weights, 1e-6);
 }
 
+// How much of its reflection pixel `p` keeps by how wide the surface it is of
+// shows there, across or down, the narrower: 0 at two pixels, all from seven.
+// Between the bars of a fence far off every other pixel is the ground's. Their
+// reflections had a ray now for a bar and now for the ground, never evened
+// out, and wandered over it in blotches.
+float wide_enough(ivec2 p, vec3 P, vec3 N) {
+    float plane = dot(N, P);
+    float least = 9.0;
+    for (int axis = 0; axis < 2; ++axis) {
+        float wide = 1.0;
+        for (int side = -1; side <= 1; side += 2) {
+            for (int k = 1; k <= 4; ++k) {
+                ivec2 q = p + side * k * (axis == 0 ? ivec2(1, 0) : ivec2(0, 1));
+                if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(pc.size)))) {
+                    wide = 9.0;
+                    break;
+                }
+                float d = depth_at(q);
+                float along = dot(N, view_pos(vec2(q) + 0.5, 1.0));
+                if (d <= 0.0 || along >= 0.0 || abs(1.0 / d - plane / along) > 0.03 * plane / along) {
+                    break;
+                }
+                wide += 1.0;
+            }
+        }
+        least = min(least, wide);
+    }
+    return smoothstep(2.0, 7.0, least);
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(p, imageSize(out_img)))) {
@@ -347,6 +377,9 @@ void main() {
             // One's own object has a ray for every pixel (see OWN).
             own_ = (pc.flags & 1073741824u) != 0u && texelFetch(prop_tex, p, 0).a > 0.0;
             r = own_ ? texelFetch(trace_tex, p, 0) : gathered(p, P, N);
+            if (!own_ && r.a > 1.0 / 1024.0 && ((pc.flags >> 6) & 3u) == 0u) {
+                r *= wide_enough(p, P, N);
+            }
             wet = clamp(r.a / max(pc.intensity, 1e-3), 0.0, 1.0);
             // A debug view of the trace's (flags bits 6 and 7) shows as it is.
             if (((pc.flags >> 6) & 3u) != 0u && r.a > 0.5) {
@@ -646,6 +679,7 @@ layout(std430, set = 1, binding = 6) buffer Globals {
     uint own_groups;
     uint own_groups_y;
     uint own_groups_z;
+    uint unseen_n;
 };
 #if defined(PROPS) || defined(OWN)
 // Which tiles those are (x, and y from bit 16), behind the globals in the
@@ -3834,8 +3868,11 @@ void main() {
                     vec2 old = unpackHalf2x16(e.x);
                     vec2 more = unpackHalf2x16(e.y);
                     // Beside a moving shadow it arrives next.
-                    for (int k = 0; k < 4 && sun_size > 0.0; ++k) {
-                        uvec2 o = uvec2(clamp(ivec2(at) + 2 * ivec2((k & 1) * 2 - 1, (k >> 1) * 2 - 1), ivec2(0), ivec2(hs) - 1));
+                    // (Six blocks off too: whoever walks gets that far in a
+                    // frame, and blocks still at rest there broke the edge
+                    // up into squares.)
+                    for (int k = 0; k < 8; ++k) {
+                        uvec2 o = uvec2(clamp(ivec2(at) + (k < 4 ? 2 : 6) * ivec2((k & 1) * 2 - 1, (k >> 1 & 1) * 2 - 1), ivec2(0), ivec2(hs) - 1));
                         float f = unpackHalf2x16(odd ? sun_a[o.y * hs.x + o.x].x : sun_b[o.y * hs.x + o.x].x).y;
                         moved = moved || (f > 0.0 && f < 2.0);
                     }
@@ -3961,6 +3998,8 @@ float g_open = 1.0;
 // answer for this pixel (`steady_sun`).
 float g_sun_weight = 0.0;
 float g_traced = -1.0;
+// Whether a block around met something that moves, this frame or the last.
+bool g_sun_moving = false;
 
 float traced_sun(ivec2 p, vec3 P, vec3 N) {
     bool odd = (frame & 1u) != 0u;
@@ -3970,6 +4009,12 @@ float traced_sun(ivec2 p, vec3 P, vec3 N) {
     ivec2 b0 = ivec2(floor(g)) - 1;
     float sum = 0.0, weights = 0.0, opens = 0.0;
     g_sun_weight = 0.0;
+    g_sun_moving = false;
+    for (int k = 0; k < 4; ++k) {
+        ivec2 o = clamp(b0 + 1 + 5 * ivec2((k & 1) * 2 - 1, (k >> 1) * 2 - 1), ivec2(0), ivec2(hs) - 1);
+        float f = unpackHalf2x16(odd ? sun_b[uint(o.y) * hs.x + uint(o.x)].x : sun_a[uint(o.y) * hs.x + uint(o.x)].x).y;
+        g_sun_moving = g_sun_moving || (f > 0.0 && f < 2.0);
+    }
     for (int k = 0; k < 16; ++k) {
         ivec2 b = b0 + ivec2(k & 3, k >> 2);
         if (any(greaterThanEqual(uvec2(b), hs))) {
@@ -3980,6 +4025,7 @@ float traced_sun(ivec2 p, vec3 P, vec3 N) {
         if (v.y <= 0.0) {
             continue;
         }
+        g_sun_moving = g_sun_moving || v.y < 2.0;
         vec2 q = (vec2(b) + 0.5) * s;
         vec2 more = unpackHalf2x16(e.y);
         vec3 Q = view_pos(q, g_near / max(more.x, 1e-3));
@@ -4095,7 +4141,10 @@ void apply_sun(ivec2 p, vec3 P, vec3 N, vec4 r) {
     if (most < 0.01 || traced < 0.0 || isnan(was)) {
         return;
     }
-    if (sun_size <= 0.0 && traced > 0.01 && traced < 0.99) {
+    // (Also where the engine's own map says otherwise: it has whoever walks
+    // in the right place in this frame, however far the step was, and the
+    // blocks around may still be at rest.)
+    if (sun_size <= 0.0 && (g_sun_moving || (traced > 0.01 && traced < 0.99) || abs(traced - was) > 0.35)) {
         // Sharp shadows (softness 0): the blocks around do not agree, so an
         // edge runs here, and the pixel asks for itself, at four points.
         const vec2 points[4] = vec2[4](vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(0.125, 0.375), vec2(-0.375, 0.125));

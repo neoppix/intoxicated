@@ -578,6 +578,10 @@ pub fn joined(place: u64) {
 pub fn control(args: &[&str]) -> Result<String, String> {
     match args {
         ["draws"] => capture::request_draws(),
+        ["casters", w @ ("on" | "off")] => {
+            capture::set_casters(*w == "on");
+            Ok(format!("casters {w}"))
+        }
         [w @ ("on" | "off")] => {
             if !requested() {
                 return Err(format!("the ray-traced reflections are off ({ENV}=1 at start turns them on)"));

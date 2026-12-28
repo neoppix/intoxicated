@@ -94,6 +94,7 @@ const QUERY_RESULT_WITH_AVAILABILITY: u32 = 0x4;
 const SPIRV_FIT: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_fit.spv.rs"));
 const SPIRV_INSERT: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_insert.spv.rs"));
 const SPIRV_GATHER: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_gather.spv.rs"));
+const SPIRV_CAST: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_cast.spv.rs"));
 const SPIRV_PREP: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_prep.spv.rs"));
 const SPIRV_SORT_LOCAL: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_sort_local.spv.rs"));
 const SPIRV_SORT_GLOBAL: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_sort_global.spv.rs"));
@@ -146,7 +147,9 @@ const STORE: usize = 18;
 const SUN: usize = 19;
 const PROPS: usize = 20;
 const OWN: usize = 21;
-const PIPELINES: usize = 22;
+/// The shadow maps' parts into the cache (`capture::Cast`).
+const CAST: usize = 22;
+const PIPELINES: usize = 23;
 /// The bindings of our set: 0 the capture, 2 the sorted keys, 3 the nodes,
 /// 4 the parents, 5 the flags, 6 the globals, 7 the traced blocks, 8 the
 /// triangles to trace, 9 the cache, 10 this frame's draws, 11 its textures
@@ -303,7 +306,7 @@ const GLOBALS_BYTES: u64 = 512;
 /// Behind them, the tiles the player's own objects show in (`ssr.comp`
 /// OWN_TILES_AT, OWN_TILES_MOST: enough up to 5120x2880).
 const OWN_TILES_BYTES: u64 = 4 * 262_144;
-const GLOBALS_READ: usize = 91;
+const GLOBALS_READ: usize = 99;
 /// The motion's counts in the globals (`motion_known`, `motion_moving`).
 const GLOBALS_MOTION: u64 = 324;
 /// Our mapped copy of the globals' first `GLOBALS_READ` words.
@@ -426,6 +429,8 @@ const GLOBALS_SUN_SCALE: u64 = 364;
 const GLOBALS_OWN_SKY: u64 = 368;
 /// `own_groups`: a VkDispatchIndirectCommand.
 const GLOBALS_OWN_GROUPS: u64 = 380;
+/// `unseen_n` in the shaders' block.
+const GLOBALS_UNSEEN: u64 = 392;
 
 /// The player's own sky (`own_sky` in `ssr.comp`): 0 the game's, 1 stars, 2
 /// stars and an aurora. Everything of it is worked out, no picture is used.
@@ -501,6 +506,27 @@ pub(crate) fn set_sun_soft(v: f32) -> Result<(), String> {
     SUN_SOFT.store(v.to_bits(), Relaxed);
     Ok(())
 }
+
+/// How large a triangle only the shadow maps have drawn must look from the
+/// camera to be traced (its longest side over its distance), from how many of
+/// them passed the last size and how many others there were. The sort works on
+/// a power of two: they get what is left below the next one, and only where
+/// that is next to nothing the one after it. (In a room of 110 thousand
+/// triangles 34 thousand more doubled the sort.)
+fn next_cast_size(size: f32, unseen: u32, others: u32) -> f32 {
+    let room = |n: u32| n.saturating_sub(others) as f32 * 0.9;
+    let step = others.max(1 << 14).next_power_of_two();
+    let room = if room(step) >= 6000.0 { room(step) } else { room(2 * step) }.min(40000.0);
+    let n = unseen as f32;
+    if n > room {
+        (size * (n / room).sqrt().clamp(1.02, 1.5)).min(1.0)
+    } else if n < 0.8 * room {
+        (size * 0.98).max(CAST_SIZE)
+    } else {
+        size
+    }
+}
+const CAST_SIZE: f32 = 0.02;
 
 /// The next `emitter_floor`, from how many Neon triangles passed the last
 /// one: about as many as every tile looks at each frame (`LIGHT_CANDIDATES`,
@@ -1160,6 +1186,7 @@ struct Gpu {
     readback: Owned,
     readback_ptr: usize,
     emitter_floor: f32,
+    cast_size: f32,
     /// Blocks `blocks` has room for.
     block_room: u64,
     /// Keys the buffers have room for.
@@ -1389,7 +1416,7 @@ fn shader(f: &Fns, d: Dev, code: &[u32]) -> Result<u64, String> {
 fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -> Result<Gpu, String> {
     let d = device as Dev;
     let c = capture::frame_captured(device).ok_or("the scene was not captured")?;
-    let (xfb, capacity) = (c.xfb, c.capacity);
+    let (xfb, capacity) = (c.xfb, c.room);
     let keys = sort_size(listed(), listed());
     let room = [extent[0].max(ROOM_FOR[0]), extent[1].max(ROOM_FOR[1])];
     let mut g = Gpu {
@@ -1461,6 +1488,7 @@ fn make_gpu(device: usize, ssr_set_layout: u64, timed: bool, extent: [u32; 2]) -
         readback: Owned::default(),
         readback_ptr: 0,
         emitter_floor: 1e-7,
+        cast_size: 0.1,
         // Soft reflections can be switched off live. Reserve both the
         // reflection and motion grids at the finest selectable scale.
         // One pixel a side can be chosen at any time: room for that at this
@@ -1863,6 +1891,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         SPIRV_SUN,
         SPIRV_PROPS,
         SPIRV_OWN,
+        SPIRV_CAST,
     ];
     for (i, code) in codes.into_iter().enumerate() {
         g.shaders[i] = shader(f, d, code)?;
@@ -1879,7 +1908,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
                 name: c"main".as_ptr(),
                 specialization: none,
             },
-            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN | PROPS | OWN) { g.trace_layout } else { g.build_layout },
+            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN | PROPS | OWN | CAST) { g.trace_layout } else { g.build_layout },
             base_pipeline: 0,
             base_pipeline_index: -1,
         };
@@ -2133,6 +2162,8 @@ pub(crate) fn record(
         let words: [u32; GLOBALS_READ] = unsafe { std::ptr::read_volatile(g.readback_ptr as *const [u32; GLOBALS_READ]) };
         st.stats.fit = Some(words);
         g.emitter_floor = next_emitter_floor(g.emitter_floor, words[GLOBALS_EMITTERS as usize / 4]);
+        let unseen = words[GLOBALS_UNSEEN as usize / 4];
+        g.cast_size = next_cast_size(g.cast_size, unseen, (triangles as u32).saturating_add(words[3]).saturating_sub(unseen));
     }
     let f = &g.fns;
     let timed = g.query_pool != 0;
@@ -2156,6 +2187,7 @@ pub(crate) fn record(
     // `full_rate`: std430 puts the `sky` vec4 before it at 192, so 208.
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_FULL_RATE, 4, 0);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_EMITTERS, 4, 0);
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_UNSEEN, 4, 0);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_MOTION, 8, 0);
     (f.cmd_fill_buffer)(cmd, g.flags.buffer, 0, 4 * n as u64, 0);
     if resized && !first_clear {
@@ -2414,7 +2446,14 @@ pub(crate) fn record(
     dispatch(INSERT, &bp, current.div_ceil(256), g.build_layout);
     // GATHER reads the reflections' copy of the depth too.
     (f.cmd_bind_descriptor_sets)(cmd, BIND_POINT_COMPUTE, g.trace_layout, 0, 3, all_sets.as_ptr(), 0, std::ptr::null());
-    dispatch(GATHER, &bp, slots().div_ceil(256), g.trace_layout);
+    let cast = cap.cast.taken as u32;
+    if cast > 0 {
+        let first = (capacity / capture::TRIANGLE_BYTES) as u32;
+        dispatch(CAST, &BuildParams { current: cast, pad: [bp.pad[0], 0, first], ..bp }, cast.div_ceil(256), g.trace_layout);
+    }
+    // (`draw_count` there: the frames in which every shadow's part is seen.)
+    let round = if cast > 0 { cap.cast.round.max(1) } else { 0 };
+    dispatch(GATHER, &BuildParams { draw_count: round, k: g.cast_size.to_bits(), ..bp }, slots().div_ceil(256), g.trace_layout);
     if dump_cache {
         // The cache as GATHER left it, for `rt dump-cache`.
         let to_copy = MemoryBarrier { s_type: ST_MEMORY_BARRIER, p_next: std::ptr::null(), src_access_mask: ACCESS_SHADER_WRITE, dst_access_mask: ACCESS_TRANSFER_READ };
@@ -2753,7 +2792,7 @@ fn fit_text(fit: Option<[u32; GLOBALS_READ]>) -> String {
     }
     format!(
         "fit=ok fit_samples={} fov_x={:.2} fov_y={:.2} near={:.4} forward_len={:.4} world_up={:.3},{:.3},{:.3} exposure={:.3} \
-         camera={:.1},{:.1},{:.1} cache_listed={} cache_new={} cache_dropped={} cache_full={} cache_generation={} cache_place={} \
+         camera={:.1},{:.1},{:.1} cache_listed={} cache_unseen={} cache_new={} cache_dropped={} cache_full={} cache_generation={} cache_place={} \
          list_cut={} fit_failures={} stale_fits={} full_rate_pixels={} emitters={} motion_known={} motion_moving={}",
         w[1],
         2.0 * f(4).atan().to_degrees(),
@@ -2768,6 +2807,7 @@ fn fit_text(fit: Option<[u32; GLOBALS_READ]>) -> String {
         f(17),
         f(18),
         w[3],
+        w[GLOBALS_UNSEEN as usize / 4],
         w[35],
         w[33],
         w[34],
@@ -2910,6 +2950,24 @@ mod tests {
     }
 
     #[test]
+    fn what_was_never_seen_does_not_double_the_sort() {
+        // As many pass as are at least that large, twice the size a quarter.
+        let settle = |others: u32| {
+            let passing = |size: f32| (60000.0 * (0.02 / size) * (0.02 / size)) as u32;
+            let mut size = 0.1;
+            for _ in 0..500 {
+                size = super::next_cast_size(size, passing(size), others);
+            }
+            passing(size)
+        };
+        let n = settle(110376);
+        assert!((10000..=(1 << 17) - 110376).contains(&n), "{n}");
+        // No room to speak of below the next power of two.
+        assert!((20000..=40000).contains(&settle((1 << 17) - 100)), "{}", settle((1 << 17) - 100));
+        assert!((8000..=12384).contains(&settle(4000)), "{}", settle(4000));
+    }
+
+    #[test]
     fn the_sort_is_sized_with_room_and_planned_in_blocks() {
         assert_eq!(sort_size(0, 2 << 20), 4096);
         assert_eq!(sort_size(100_000, 2 << 20), 131_072);
@@ -3000,7 +3058,9 @@ mod tests {
             ("own_sky", GLOBALS_OWN_SKY),
             ("sky_time", GLOBALS_OWN_SKY + 8),
             ("own_groups", GLOBALS_OWN_GROUPS),
-            ("still_so", 4 * (GLOBALS_READ as u64 - 1)),
+            ("still_so", 4 * 90),
+            ("unseen_n", GLOBALS_UNSEEN),
+            ("unseen_n", 4 * (GLOBALS_READ as u64 - 1)),
         ] {
             assert_eq!(at(name), here, "{name}");
         }

@@ -233,6 +233,9 @@ struct Module {
     hash: u64,
     vertex: bool,
     instrumented: bool,
+    /// A vertex shader of the shadow maps (`spirv::casts`), or a fragment
+    /// shader that reads no picture.
+    caster: bool,
     /// A vertex shader's colour and texture coordinate output locations.
     outputs: Option<spirv::VertexInfo>,
     /// A fragment shader's base colour texture.
@@ -260,6 +263,8 @@ pub(crate) struct Pipeline {
     /// Captured while bound in a scene pass, or why not.
     pub capture: Result<(), &'static str>,
     pub topology: u32,
+    /// It draws solid parts into a shadow map (see `cast_draw`).
+    pub caster: bool,
     /// The scissor fixed in the pipeline, if it is not dynamic.
     pub scissor: Option<[i32; 4]>,
     /// The base colour texture's descriptor set and binding, and whether it
@@ -307,6 +312,8 @@ struct Cmd {
     scene: bool,
     /// And capturing it is possible.
     capturing: bool,
+    /// Inside a pass that draws a shadow map, whose parts are looked at.
+    casting: bool,
     /// The colour of the frame's first scene pass, to copy when it ends.
     opaque: Option<super::super::ssr::Att>,
     /// The pass's extent, and the scissor last set (x, y, width, height).
@@ -384,6 +391,62 @@ struct Gpu {
     skies: Vec<((u64, u32), u32)>,
     /// A draw to capture found no room this frame.
     overflowed: bool,
+    cast: Cast,
+}
+
+/// Triangles of shadow maps' draws captured a frame at most, after the
+/// scene's in the same buffer.
+const CAST_TRIANGLES: u64 = 1 << 16;
+static CAST_ON: AtomicBool = AtomicBool::new(true);
+
+/// The parts the shadow maps draw, which are there whether or not the camera
+/// ever looked at them: a share of them each frame, going round.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Cast {
+    /// The present count of the frame this is of.
+    frame: u64,
+    /// Triangles drawn so far this frame, and captured.
+    seen: u64,
+    pub(crate) taken: u64,
+    /// Where this frame's share starts among them, and has reached.
+    from: u64,
+    to: u64,
+    /// The share is full.
+    full: bool,
+    /// Frames the last round took, and the one going on.
+    pub(crate) round: u32,
+    going: u32,
+}
+
+impl Cast {
+    /// A new frame: the next share, or from the start again.
+    fn next(self, frame: u64) -> Cast {
+        let done = self.to <= self.from || !self.full;
+        let going = self.going + 1;
+        let (from, round, going) = if done { (0, going, 0) } else { (self.to, self.round, going) };
+        Cast { frame, from, to: from, round, going, ..Cast::default() }
+    }
+
+    /// A draw of `n` triangles: where among the captured ones it goes.
+    fn take(&mut self, n: u64) -> Option<u64> {
+        let start = self.seen;
+        self.seen += n;
+        if start < self.from || self.full || n == 0 {
+            return None;
+        }
+        if n > CAST_TRIANGLES {
+            // Never fits; passed over.
+            self.to = self.seen;
+            return None;
+        }
+        if self.taken + n > CAST_TRIANGLES {
+            self.full = true;
+            return None;
+        }
+        self.to = self.seen;
+        self.taken += n;
+        Some(self.taken - n)
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -598,6 +661,7 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
                 st.once(format!("a vertex shader is not captured: {why} (said once per reason)"));
             }
         }
+        let caster = if vertex { done && spirv::casts(words) } else { spirv::reads_no_image(words) };
         let outputs = if done { spirv::vertex_info(words) } else { None };
         let albedo = if !vertex && xfb { spirv::fragment_albedo(words) } else { None };
         let emission = if !vertex && xfb { spirv::fragment_emission(words) } else { None };
@@ -607,7 +671,7 @@ extern "C" fn create_shader_module(device: *mut c_void, info: *const c_void, all
         let bumps = grid && spirv::reads_bump_map(words);
         let rough = if grid { spirv::roughness_map(words) } else { None };
         let sky = !vertex && xfb && spirv::reads_sky(words);
-        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, outputs, albedo, emission, grid, sun, cascades, bumps, rough, sky });
+        st.modules.insert((device as usize, handle), Module { hash, vertex, instrumented: done, caster, outputs, albedo, emission, grid, sun, cascades, bumps, rough, sky });
     }
     rc
 }
@@ -657,8 +721,9 @@ unsafe fn is_dynamic(dynamic: *const c_void, which: &[u32]) -> bool {
 /// # Safety
 /// `info` must be a valid `VkGraphicsPipelineCreateInfo`.
 unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMap<(usize, u64), Module>) -> Pipeline {
-    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, cascades: false, bumps: false, rough: None, sky: false };
+    let mut p = Pipeline { vs: 0, fs: 0, capture: Ok(()), topology: u32::MAX, caster: false, scissor: None, albedo: None, scaled: false, studs: false, cutout: false, surface: false, blends: false, emission: 0, terrain: false, grid: false, sun: false, cascades: false, bumps: false, rough: None, sky: false };
     let mut fragment = None;
+    let mut solid = true;
     let fail = |p: &mut Pipeline, why: &'static str| {
         if p.capture.is_ok() {
             p.capture = Err(why);
@@ -684,6 +749,7 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
             }
             0x10 => {
                 p.fs = m.map_or(0, |m| m.hash);
+                solid = m.is_some_and(|m| m.caster);
                 fragment = m.and_then(|m| m.albedo);
                 p.emission = m.and_then(|m| m.emission).map_or(0, spirv::Emission::packed);
                 p.grid = m.is_some_and(|m| m.grid);
@@ -742,6 +808,11 @@ unsafe fn describe_pipeline(info: *const c_void, device: usize, modules: &HashMa
         let (n, atts): (u32, *const u8) = (get(cb, 28), get(cb, 32));
         !atts.is_null() && (0..n as usize).any(|i| get::<u32>(atts.add(i * 32) as *const c_void, 28) != 0)
     };
+    // (Not one with a picture that cuts it out: a fence would be a wall.)
+    p.caster = !writes_colour && solid && p.capture.is_ok() && matches!(vertex, Some(Some(m)) if m.caster);
+    if matches!(vertex, Some(Some(m)) if m.caster) {
+        fail(&mut p, "its vertex shader is a shadow's");
+    }
     if !writes_colour {
         fail(&mut p, "it writes no colour (depth only)");
     }
@@ -1314,14 +1385,28 @@ pub(crate) fn pass_beginning(pass: &Pass) {
     let cmd = pass.cmd;
     // A pass that draws into a swapchain image is the frame's last, the
     // interface over the finished scene, not the scene.
+    let secondary = matches!(pass.target, Target::RenderPass { contents, .. } if contents == CONTENTS_SECONDARY);
+    let shadow = depth.as_ref().filter(|d| registry::is_depth_format(d.format) && colours == 0 && d.extent[0] == d.extent[1]).map(|d| d.device);
     let Some(z) = depth.filter(|d| registry::is_depth_format(d.format) && full.contains(&d.extent) && !to_swapchain) else {
         if let Some(c) = st.cmds.get_mut(&cmd) {
             c.scene = false;
             c.capturing = false;
+            c.casting = false;
         }
+        // (Our buffers are made with the first scene pass.)
+        let Some(device) = shadow.filter(|_| !secondary && CAST_ON.load(Relaxed)) else { return };
+        let presents = PRESENTS.load(Relaxed);
+        let Some(g) = st.gpus.iter_mut().find(|g| g.device == device) else { return };
+        if g.cast.frame != presents {
+            g.cast = g.cast.next(presents);
+        }
+        g.barrier(cmd as *mut c_void, PIPELINE_STAGE_COMPUTE, PIPELINE_STAGE_TRANSFORM_FEEDBACK, ACCESS_SHADER_READ, ACCESS_XFB_WRITE);
+        let c = st.cmds.entry(cmd).or_default();
+        c.device = device;
+        c.casting = true;
+        c.active = false;
         return;
     };
-    let secondary = matches!(pass.target, Target::RenderPass { contents, .. } if contents == CONTENTS_SECONDARY);
     let device = z.device;
     let xfb = super::enabled(device).transform_feedback;
     let presents = PRESENTS.load(Relaxed);
@@ -1342,6 +1427,7 @@ pub(crate) fn pass_beginning(pass: &Pass) {
     }
     let c = st.cmds.entry(cmd).or_default();
     c.device = device;
+    c.casting = false;
     c.scene = true;
     c.extent = z.extent;
     // The frame's first scene pass, the opaque world: its colour is copied
@@ -1492,6 +1578,13 @@ pub(crate) fn pass_ended(cmd: *mut c_void) {
     let mut st = state();
     let Some(c) = st.cmds.get_mut(&(cmd as usize)) else { return };
     let capturing = c.capturing;
+    if std::mem::take(&mut c.casting) {
+        let device = c.device;
+        if let Some(g) = st.gpus.iter().find(|g| g.device == device) {
+            g.barrier(cmd, PIPELINE_STAGE_TRANSFORM_FEEDBACK, PIPELINE_STAGE_COMPUTE, ACCESS_XFB_WRITE, ACCESS_SHADER_READ);
+        }
+        return;
+    }
     c.scene = false;
     c.capturing = false;
     if !capturing {
@@ -1532,6 +1625,39 @@ pub(crate) fn pass_ended(cmd: *mut c_void) {
     }
 }
 
+/// The same inside a shadow map's pass: the solid parts whose turn it is
+/// (`Cast`) go after the scene's room in our buffer.
+fn cast_draw(st: &mut State, cmd: *mut c_void, counted: bool, count: u32, instances: u32) {
+    let Some(c) = st.cmds.get(&(cmd as usize)) else { return };
+    let (device, active) = (c.device, c.active);
+    let vertices = st.pipelines.get(&(device, c.bound)).filter(|p| p.caster && counted).map(|p| xfb_vertices(p.topology, count, instances));
+    let place = match (vertices, st.gpus.iter_mut().find(|g| g.device == device)) {
+        (Some(v), Some(g)) => g.cast.take(v / 3).map(|at| (g.capacity + at * TRIANGLE_BYTES, g.capacity + CAST_TRIANGLES * TRIANGLE_BYTES)),
+        _ => None,
+    };
+    let Some((at, end)) = place else {
+        end_if_active(st, cmd);
+        return;
+    };
+    if active {
+        // It goes on right behind the last draw.
+        return;
+    }
+    if let Some(g) = st.gpus.iter_mut().find(|g| g.device == device) {
+        let size = end - at;
+        (g.fns.bind_xfb)(cmd, 0, 1, &g.xfb.buffer, &at, &size);
+        (g.fns.begin_xfb)(cmd, 0, 0, std::ptr::null(), std::ptr::null());
+    }
+    if let Some(c) = st.cmds.get_mut(&(cmd as usize)) {
+        c.active = true;
+    }
+}
+
+/// devctl `rt casters on|off`.
+pub(crate) fn set_casters(on: bool) {
+    CAST_ON.store(on, Relaxed);
+}
+
 /// A draw in `cmd`, before it is forwarded: inside a scene pass, with a
 /// pipeline to capture bound, transform feedback is begun if it is not
 /// active, at the offset our count of what this frame wrote has reached
@@ -1544,6 +1670,10 @@ pub(crate) fn drew(cmd: *mut c_void, kind: &'static str, count: u32, instances: 
     HOOK_DRAWS.fetch_add(1, Relaxed);
     let mut st = state();
     let Some(c) = st.cmds.get(&(cmd as usize)) else { return };
+    if c.casting {
+        cast_draw(&mut st, cmd, kind != "indirect", count, instances);
+        return;
+    }
     if !c.scene && !c.listing {
         return;
     }
@@ -1808,6 +1938,8 @@ pub(crate) fn frame_captured(device: usize) -> Option<Captured> {
         capacity: g.capacity,
         bytes: g.bytes,
         whole: !g.overflowed,
+        room: g.capacity + CAST_TRIANGLES * TRIANGLE_BYTES,
+        cast: if g.cast.frame == PRESENTS.load(Relaxed) && CAST_ON.load(Relaxed) { g.cast } else { Cast::default() },
     })
 }
 
@@ -1943,6 +2075,9 @@ pub(crate) struct Captured {
     pub bytes: u64,
     /// No draw to capture was left out for want of room.
     pub whole: bool,
+    /// The buffer's whole size: from `capacity` on the shadow maps' parts.
+    pub room: u64,
+    pub cast: Cast,
 }
 
 /// The trace was recorded, for the frame's report.
@@ -1967,7 +2102,7 @@ pub(crate) fn stats_line() -> String {
     let draws_frame = draws as f64 / n;
     format!(
         "triangles={} capacity={} frames={} begins={} binds_captured={} binds_skipped={} draws_captured={} draws_skipped={} \
-         cpu_us_frame={:.0} cpu_us_p95={:.0} cpu_ns_draw={:.0} draws_frame={:.0} draws_overflowed={} draws_clipped={} draws_textured={} draws_emissive={} draws_terrain={} textures={} vs_instrumented={} vs_left={} pipelines_captured={} pipelines_skipped={} frame={}{}",
+         cast_drawn={} cast_taken={} cast_round={} cpu_us_frame={:.0} cpu_us_p95={:.0} cpu_ns_draw={:.0} draws_frame={:.0} draws_overflowed={} draws_clipped={} draws_textured={} draws_emissive={} draws_terrain={} textures={} vs_instrumented={} vs_left={} pipelines_captured={} pipelines_skipped={} frame={}{}",
         bytes / TRIANGLE_BYTES,
         st.gpus.first().map_or(capacity_triangles(), |g| g.capacity / TRIANGLE_BYTES),
         s.frames,
@@ -1976,6 +2111,9 @@ pub(crate) fn stats_line() -> String {
         s.binds_skipped,
         s.draws_captured,
         s.draws_skipped,
+        st.gpus.first().map_or(0, |g| g.cast.seen),
+        st.gpus.first().map_or(0, |g| g.cast.taken),
+        st.gpus.first().map_or(0, |g| g.cast.round),
         cpu_frame,
         cpu_p95,
         cpu_draw,
@@ -2216,6 +2354,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         frame: u64::MAX,
         bytes: 0,
         overflowed: false,
+        cast: Cast::default(),
         draws: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
@@ -2232,7 +2371,7 @@ fn make_gpu(device: usize, triangles: u64) -> Result<Gpu, String> {
         skies: Vec::new(),
     };
     let made = (|| {
-        g.xfb = make_buffer(&g.fns, d, &types, capacity, USAGE_XFB | USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST, false)?;
+        g.xfb = make_buffer(&g.fns, d, &types, capacity + CAST_TRIANGLES * TRIANGLE_BYTES, USAGE_XFB | USAGE_STORAGE | USAGE_TRANSFER_SRC | USAGE_TRANSFER_DST, false)?;
         g.readback = make_buffer(&g.fns, d, &types, readback_size, USAGE_TRANSFER_DST, true)?;
         let mut p = std::ptr::null_mut();
         check((g.fns.map_memory)(d, g.readback.memory, 0, readback_size, 0, &mut p), "vkMapMemory")?;
@@ -2281,6 +2420,24 @@ mod tests {
         assert!(!covers_scene(scene, None, extent));
         assert!(!covers_scene([0, 0, 3317, 500], viewport, extent));
         assert!(!covers_scene([10, 0, 3317, 1389], viewport, extent));
+    }
+
+    #[test]
+    fn the_shadow_maps_parts_all_get_their_turn() {
+        // Three frames of the same five draws, more than a share.
+        let draws = [CAST_TRIANGLES / 2, CAST_TRIANGLES / 2, 2 * CAST_TRIANGLES, 40, CAST_TRIANGLES - 20];
+        let mut cast = Cast::default();
+        let mut taken = Vec::new();
+        for frame in 1..=3 {
+            cast = cast.next(frame);
+            taken.push(draws.map(|n| cast.take(n)));
+        }
+        assert_eq!(taken[0], [Some(0), Some(CAST_TRIANGLES / 2), None, None, None]);
+        assert_eq!(taken[1], [None, None, None, Some(0), None]);
+        assert_eq!(taken[2], [None, None, None, None, Some(0)]);
+        // Then from the start again.
+        assert_eq!(cast.next(4).from, 0);
+        assert_eq!(cast.next(4).round, 3);
     }
 
     #[test]

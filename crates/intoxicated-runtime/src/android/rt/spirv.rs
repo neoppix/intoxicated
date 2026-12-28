@@ -263,15 +263,17 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
     // vector either; it is captured without them, its world position taken
     // where it is made into the vec4 the projection multiplies.
     let terrain = is_terrain(words, &list, &flow);
-    if camera.is_none() && !terrain {
+    let caster = if camera.is_none() && !terrain { shadow_caster(words, &list, &flow) } else { None };
+    if camera.is_none() && !terrain && caster.is_none() {
         return Err("no camera vector output (not lit world geometry)");
     }
-    if colour.is_none() && !terrain {
+    if colour.is_none() && !terrain && caster.is_none() {
         return Err("no colour output");
     }
-    let (world, after, fixed) = match &camera {
-        Some(c) => (c.world, c.difference, c.fixed),
-        None => {
+    let (world, after, fixed) = match (&camera, &caster) {
+        (Some(c), _) => (c.world, c.difference, c.fixed),
+        (None, Some(c)) => (c.world, c.world, true),
+        (None, None) => {
             let (w, at) = projected_world(words, &list, &flow).ok_or("no world position (terrain)")?;
             (w, at, true)
         }
@@ -281,9 +283,9 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
     let location = free_output_location(words, &list, &flow).ok_or("no free output location for the world position")?;
     // The studs' row goes in an output of our own as well: the shader's has
     // it in a vec3, too long for the place left beside the coordinates.
-    let studs = studs_output(words, &list, &flow).filter(|_| location + 1 < OUTPUT_LOCATIONS && uv_output(words, &list, &flow).is_some());
+    let studs = studs_output(words, &list, &flow).filter(|_| caster.is_none() && location + 1 < OUTPUT_LOCATIONS && uv_output(words, &list, &flow).is_some());
     let first_own = location + 1 + u32::from(studs.is_some());
-    let tint = tint_output(words, &list, &flow).filter(|_| first_own < OUTPUT_LOCATIONS).zip(glsl(words, &list));
+    let tint = tint_output(words, &list, &flow).filter(|_| caster.is_none() && first_own < OUTPUT_LOCATIONS).zip(glsl(words, &list));
     let mut bound = words[3];
     let mut new_id = || {
         bound += 1;
@@ -319,6 +321,27 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
     if let Some(colour) = colour {
         captured.push((colour, COLOUR_OFFSET));
     }
+    // A shadow's: the part's colour, read from its instance beside the matrix.
+    let part = match &caster {
+        Some(_) if location + 1 >= OUTPUT_LOCATIONS => return Err("no free output location for the part's colour"),
+        Some(c) => {
+            let (var, chain, value) = (new_id(), new_id(), new_id());
+            let four = new_id();
+            let unsigned = list.iter().find(|i| i.op == OP_CONSTANT && i.len >= 4 && w(i)[2] == c.index[c.index.len() - 1]).map(|i| w(i)[1]).ok_or("no index type")?;
+            globals.push(op(OP_CONSTANT, &[unsigned, four, PART_COLOUR]));
+            globals.push(op(OP_VARIABLE, &[pointer, var, STORAGE_OUTPUT]));
+            decorations.push(op(OP_DECORATE, &[var, DECORATION_LOCATION, location + 1]));
+            captured.push((var, COLOUR_OFFSET));
+            let mut a = vec![c.pointer, chain, c.block];
+            a.extend_from_slice(&c.index[..c.index.len() - 1]);
+            a.push(four);
+            let mut code = op(OP_ACCESS_CHAIN, &a);
+            code.extend(op(OP_LOAD, &[vec4, value, chain]));
+            code.extend(op(OP_STORE, &[var, value]));
+            Some((var, code))
+        }
+        None => None,
+    };
     if let Some(uv) = uv_output(words, &list, &flow) {
         captured.push((uv.1, UV_OFFSET));
     }
@@ -388,6 +411,7 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
             e.push(world_out);
             e.extend(row.iter().map(|r| r.1));
             e.extend(tint.iter().map(|t| t.1));
+            e.extend(part.iter().map(|p| p.0));
             e[0] = ((e.len() as u32) << 16) | OP_ENTRY_POINT as u32;
             out.extend(e);
         } else {
@@ -406,6 +430,9 @@ pub(crate) fn instrument_vertex(words: &[u32]) -> Result<Vec<u32>, &'static str>
             // computed from, and whether static.
             out.extend(op(OP_COMPOSITE_CONSTRUCT, &[vec4, world4, world, flag]));
             out.extend(op(OP_STORE, &[world_out, world4]));
+            if let Some((_, code)) = &part {
+                out.extend_from_slice(code);
+            }
         }
         if n == last_capability && !has_capability {
             out.extend(op(OP_CAPABILITY, &[CAPABILITY_TRANSFORM_FEEDBACK]));
@@ -1312,6 +1339,80 @@ fn projected_world(words: &[u32], list: &[Inst], flow: &Flow) -> Option<(u32, u3
         .map(|(x, _, at)| (x, at))
 }
 
+/// In the engine's block of instances: the member after the matrix's three
+/// rows and the scale, the part's colour (w how opaque it is).
+const PART_COLOUR: u32 = 4;
+const OP_DOT: u16 = 148;
+const OP_SELECT: u16 = 169;
+
+/// A vertex shader that draws a part into a shadow map: where it has the
+/// part's place in the world and its colour.
+struct Caster {
+    /// The world position, a vec3 made of three dot products with the rows
+    /// of the instance's matrix.
+    world: u32,
+    /// How the first row is reached: the pointer's type, the block and the
+    /// indices, the last of them the member.
+    pointer: u32,
+    block: u32,
+    index: Vec<u32>,
+}
+
+/// Only one whose shape is known to the bit: the position from the three
+/// rows (members 0, 1 and 2) of the instance's matrix, and the fourth
+/// component of member [`PART_COLOUR`] of the same instance read as well.
+fn shadow_caster(words: &[u32], list: &[Inst], flow: &Flow) -> Option<Caster> {
+    let (mut world, _) = projected_world(words, list, flow)?;
+    // The engine can take the camera off it first; the plain one is last.
+    if let Some((OP_SELECT, x)) = flow.defs.get(&world) {
+        world = *x.get(2)?;
+    }
+    let Some((OP_COMPOSITE_CONSTRUCT, rows)) = flow.defs.get(&world) else { return None };
+    let constant = |id: u32| list.iter().find(|i| i.op == OP_CONSTANT && i.len == 4 && words[i.at + 2] == id).map(|i| words[i.at + 3]);
+    let chain = |id: u32| {
+        list.iter()
+            .find(|i| matches!(i.op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN) && i.len >= 6 && words[i.at + 2] == id)
+            .map(|i| &words[i.at + 1..i.at + i.len])
+    };
+    let row = |k: usize| {
+        let Some((OP_DOT, d)) = flow.defs.get(rows.get(k)?) else { return None };
+        let Some((OP_LOAD, from)) = flow.defs.get(d.first()?) else { return None };
+        chain(from[0]).filter(|c| constant(c[c.len() - 1]) == Some(k as u32))
+    };
+    if rows.len() != 3 {
+        return None;
+    }
+    let (a, b, c) = (row(0)?, row(1)?, row(2)?);
+    let until = a.len() - 1;
+    // (Beyond the pointer's own id, the same up to the member.)
+    let same = |x: &[u32]| x.len() > until && x[0] == a[0] && x[2..until] == a[2..until];
+    if !same(b) || !same(c) {
+        return None;
+    }
+    let opaque = list.iter().filter(|i| matches!(i.op, OP_ACCESS_CHAIN | OP_IN_BOUNDS_ACCESS_CHAIN)).any(|i| {
+        let x = &words[i.at + 1..i.at + i.len];
+        x.len() == until + 2 && x[2..until] == a[2..until] && constant(x[until]) == Some(PART_COLOUR) && constant(x[until + 1]) == Some(3)
+    });
+    // Placed by its instance alone, no bones.
+    let any_input: HashSet<u32> = flow.vars.iter().filter(|v| v.2 == STORAGE_INPUT).map(|v| v.0).collect();
+    let position = flow.inputs_at(0);
+    let fixed = flow.memories(world).iter().all(|m| !any_input.contains(m) || position.contains(m) || flow.builtins.contains(m));
+    (opaque && fixed).then(|| Caster { world, pointer: a[0], block: a[2], index: a[3..].to_vec() })
+}
+
+/// Whether a vertex shader is one [`instrument_vertex`] captures as a
+/// shadow's.
+pub(crate) fn casts(words: &[u32]) -> bool {
+    let Ok(list) = instructions(words) else { return false };
+    let flow = Flow::new(words, &list);
+    camera_vector_output(words, &list, &flow).is_none() && !is_terrain(words, &list, &flow) && shadow_caster(words, &list, &flow).is_some()
+}
+
+/// Whether a module samples no image at all.
+pub(crate) fn reads_no_image(words: &[u32]) -> bool {
+    instructions(words).is_ok_and(|l| !l.iter().any(|i| matches!(i.op, 25 | 27)))
+}
+
 /// The camera vector output and what it is made of.
 struct CameraVector {
     output: u32,
@@ -1442,6 +1543,31 @@ mod tests {
     }
 
     const SKINNED: &[u32] = include!("test_vs_skinned.spv.rs");
+
+    #[test]
+    fn a_shadow_maps_parts_are_captured_with_their_place_and_colour() {
+        const CASTER: &[u32] = include!("test_vs_caster.spv.rs");
+        const BARE: &[u32] = include!("test_vs_caster_bare.spv.rs");
+        assert!(casts(CASTER) && !casts(BARE) && !casts(VS) && !casts(SKINNED));
+        let out = instrument_vertex(CASTER).expect("instrumented");
+        validate(&out);
+        let after = ops(&out);
+        // The world position at location 1, the part's colour at 2.
+        for (location, offset) in [(1, WORLD_OFFSET), (2, COLOUR_OFFSET)] {
+            let var = output_at(&out, location);
+            assert!(after.contains(&(OP_DECORATE, vec![var, DECORATION_OFFSET, offset])), "{location}");
+        }
+        // The colour is what was loaded from member 4, whole.
+        let var = output_at(&out, 2);
+        let stored = after.iter().find(|(o, a)| *o == OP_STORE && a[0] == var).unwrap().1[1];
+        let from = after.iter().find(|(o, a)| *o == OP_LOAD && a[1] == stored).unwrap().1[2];
+        let chain = &after.iter().find(|(o, a)| *o == OP_ACCESS_CHAIN && a[1] == from).unwrap().1;
+        let member = chain.last().unwrap();
+        let value = after.iter().find(|(o, a)| *o == OP_CONSTANT && a[1] == *member).unwrap().1[2];
+        assert_eq!(value, PART_COLOUR);
+        // Without the part's opacity read, nothing says which member it is.
+        assert!(instrument_vertex(BARE).is_err());
+    }
 
     /// The static flag stored with the world position: the constant in the
     /// vector made right before the store to our output.
