@@ -4083,7 +4083,7 @@ mod tests {
                 .collect()
         };
         // The same list as build.rs's `SHADERS`.
-        let shaders: [(&str, &str, &[&str]); 40] = [
+        let shaders: [(&str, &str, &[&str]); 41] = [
             ("depth_capture/resolve.comp", "depth_capture/resolve_ms", &[]),
             ("depth_capture/resolve.comp", "depth_capture/resolve_1x", &["-DSINGLE_SAMPLE"]),
             ("ssr/depth.comp", "ssr/depth_ms", &[]),
@@ -4104,6 +4104,7 @@ mod tests {
             ("ssr/post.comp", "ssr/post_sharpen", &["-DSHARPEN"]),
             ("ssr/ssr.comp", "ssr/rt_trace", &["-DRT"]),
             ("ssr/ssr.comp", "ssr/rt_upsample", &["-DRT", "-DUPSAMPLE"]),
+            ("ssr/ssr.comp", "ssr/rt_upsample_plain", &["-DRT", "-DUPSAMPLE", "-DPLAIN"]),
             ("ssr/ssr.comp", "ssr/rt_env", &["-DRT", "-DENVMAP"]),
             ("ssr/ssr.comp", "ssr/rt_gi", &["-DRT", "-DGI"]),
             ("ssr/ssr.comp", "ssr/rt_gi_apply", &["-DRT", "-DGIAPPLY"]),

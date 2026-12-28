@@ -429,9 +429,9 @@ sharpened:
 
 `INTOXICATED_SHARPEN_SMOOTH_LIGHT=1` (the default) also evens out the faint
 stripes the game's own light leaves on plain walls. Weak ones can remain near
-corners, and very faint texture is softened a little. At 1280x720 in Prison
-Life the sharpen took 0.42 ms of GPU time per frame with it, 0.11 ms in the
-version before. The figures below are from before it.
+corners, and very faint texture is softened a little. At 3362x1349 in Prison
+Life the sharpen takes about 1.1 ms of GPU time per frame with it, on a GPU
+not at full clocks. The figures below are from before it.
 
 devctl takes `lens` and `sharpen` with the same words. At 3362x1349 on an
 RTX 4070 Ti on Timebomb Duels the sharpen took about 0.14 ms of GPU time per
@@ -572,9 +572,9 @@ furnished room game took 115 to 118 frames), and traced until the camera sees th
 itself. They have their part's colour and no picture; leaves, fences and
 other parts cut out by a picture are left out, and so is what is too small to
 matter from where the camera is. Games without such a map have none of it:
-in The Strongest Battlegrounds nothing was captured. In the room game at
-1280x720, on a GPU not at full clocks, the passes after the build took 8.1 to
-8.2 ms with it and 6.1 without. devctl `rt casters off` turns it off;
+in The Strongest Battlegrounds nothing was captured. In the room game it adds
+0.6 to 1.1 ms to the build, on a GPU not at full clocks; what it adds to the
+passes after it was less than they vary by. devctl `rt casters off` turns it off;
 `cast_taken`, `cast_round` and `cache_unseen` in `rt stats` count it.
 
 What the camera has looked at is remembered once it stood still for a tenth

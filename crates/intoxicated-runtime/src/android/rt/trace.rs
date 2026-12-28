@@ -103,6 +103,9 @@ const SPIRV_BOUNDS: &[u32] = include!(concat!(env!("OUT_DIR"), "/rt_build_bounds
 /// `ssr/ssr.comp` with `RT`, and with `RT` and `UPSAMPLE`.
 const SPIRV_TRACE: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_trace.spv.rs"));
 const SPIRV_UPSAMPLE: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_upsample.spv.rs"));
+/// The same without the pixels' own rays: with them in it, used or not, it
+/// took nearly twice as long.
+const SPIRV_UPSAMPLE_PLAIN: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_upsample_plain.spv.rs"));
 /// `ssr/ssr.comp` with `RT` and `ENVMAP`.
 const SPIRV_ENV: &[u32] = include!(concat!(env!("OUT_DIR"), "/ssr_rt_env.spv.rs"));
 /// `ssr/ssr.comp` with `RT` and `GI`, with `RT` and `GIAPPLY`, and with
@@ -149,7 +152,8 @@ const PROPS: usize = 20;
 const OWN: usize = 21;
 /// The shadow maps' parts into the cache (`capture::Cast`).
 const CAST: usize = 22;
-const PIPELINES: usize = 23;
+const UPSAMPLE_PLAIN: usize = 23;
+const PIPELINES: usize = 24;
 /// The bindings of our set: 0 the capture, 2 the sorted keys, 3 the nodes,
 /// 4 the parents, 5 the flags, 6 the globals, 7 the traced blocks, 8 the
 /// triangles to trace, 9 the cache, 10 this frame's draws, 11 its textures
@@ -1909,6 +1913,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         SPIRV_PROPS,
         SPIRV_OWN,
         SPIRV_CAST,
+        SPIRV_UPSAMPLE_PLAIN,
     ];
     for (i, code) in codes.into_iter().enumerate() {
         g.shaders[i] = shader(f, d, code)?;
@@ -1925,7 +1930,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
                 name: c"main".as_ptr(),
                 specialization: none,
             },
-            layout: if matches!(i, TRACE | UPSAMPLE | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN | PROPS | OWN | CAST) { g.trace_layout } else { g.build_layout },
+            layout: if matches!(i, TRACE | UPSAMPLE | UPSAMPLE_PLAIN | GATHER | ENV | GI | GI_APPLY | GI_FILTER | TEMPORAL | RESOLVE | LIGHTS | BLUR | STORE | SUN | PROPS | OWN | CAST) { g.trace_layout } else { g.build_layout },
             base_pipeline: 0,
             base_pipeline_index: -1,
         };
@@ -2620,7 +2625,7 @@ pub(crate) fn record(
     half(TRACE);
     stamp(5);
     g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
-    (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[UPSAMPLE]);
+    (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[if tp.flags & FLAG_FULL_RATE != 0 { UPSAMPLE } else { UPSAMPLE_PLAIN }]);
     (f.cmd_dispatch)(cmd, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
     stamp(6);
     if temporal {

@@ -579,10 +579,12 @@ vec3 without_steps(ivec2 p, vec3 c, float dc) {
     h ^= h >> 16;
     float turn = float(h & 0xffffu) / 65536.0;
     float off = float(h >> 16) / 65536.0;
-    vec3 sum = c;
-    float weights = 1.0;
-    for (int k = 0; k < 4; ++k) {
-        float a = 6.2831853 * (turn + 0.125 * float(k));
+    // (The pixel itself counts half: with two pairs it would keep a third
+    // of its step.)
+    vec3 sum = 0.5 * c;
+    float weights = 0.5;
+    for (int k = 0; k < 2; ++k) {
+        float a = 6.2831853 * (turn + 0.25 * float(k));
         float r = 0.05 * float(pc.size.y) * (fract(off + 0.618034 * float(k)) * 0.9 + 0.1);
         ivec2 o = ivec2(round(r * vec2(cos(a), sin(a))));
         ivec2 q = p + o, s = p - o;
@@ -600,7 +602,7 @@ vec3 without_steps(ivec2 p, vec3 c, float dc) {
         weights += w;
     }
     // (Half a level of grain, or 8 bits would make steps again.)
-    return sum / weights + (off - 0.5) / 255.0 * step(1.5, weights);
+    return sum / weights + (off - 0.5) / 255.0 * step(1.0, weights);
 }
 
 // in_tex: the staging image when SRC_STAGE says so.

@@ -31,7 +31,7 @@
 //     glslc -O --target-env=vulkan1.0 -mfmt=num -DRT ssr.comp -o -
 //         -> rt_trace.spv.rs
 //     glslc -O --target-env=vulkan1.0 -mfmt=num -DRT -DUPSAMPLE ssr.comp -o -
-//         -> rt_upsample.spv.rs
+//         -> rt_upsample.spv.rs (with -DPLAIN: rt_upsample_plain.spv.rs)
 //
 // A test compiles this file again and compares, whenever glslc is there.
 //
@@ -4654,6 +4654,7 @@ void main() {
             // turning more than about 5 degrees), the pixel traces its own
             // ray instead: a 2 by 2 block is too coarse there. At most
             // FULL_RATE_MAX pixels a frame.
+#ifndef PLAIN
             if (scatter < 0.3 && P.z * g_near < 24.0 && g_fit && (pc.flags & 32768u) != 0u) {
                 uvec4 own = blocks[uint(b0.y) * hs.x + uint(b0.x)];
                 bool curved = block_curved(own.w) || dot(smoothed(p, P, N), N) < 0.996;
@@ -4667,6 +4668,7 @@ void main() {
                     return;
                 }
             }
+#endif
             if (weights > 1e-3) {
                 // A ray that slipped through a gap the others did not (a
                 // lattice, a thin pole) is held to twice its neighbours'

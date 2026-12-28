@@ -25,7 +25,7 @@ const GLSLC: &str = "/usr/local/bin/glslc";
 /// module includes. The flags are the ones each source's header names; a
 /// test (`ssr::tests`) compiles every entry again and compares it with the
 /// committed file.
-const SHADERS: [(&str, &str, &[&str]); 41] = [
+const SHADERS: [(&str, &str, &[&str]); 42] = [
     ("depth_capture/resolve.comp", "depth_capture/resolve_ms", &[]),
     ("depth_capture/resolve.comp", "depth_capture/resolve_1x", &["-DSINGLE_SAMPLE"]),
     ("ssr/depth.comp", "ssr/depth_ms", &[]),
@@ -46,6 +46,7 @@ const SHADERS: [(&str, &str, &[&str]); 41] = [
     ("ssr/post.comp", "ssr/post_sharpen", &["-DSHARPEN"]),
     ("ssr/ssr.comp", "ssr/rt_trace", &["-DRT"]),
     ("ssr/ssr.comp", "ssr/rt_upsample", &["-DRT", "-DUPSAMPLE"]),
+    ("ssr/ssr.comp", "ssr/rt_upsample_plain", &["-DRT", "-DUPSAMPLE", "-DPLAIN"]),
     ("ssr/ssr.comp", "ssr/rt_env", &["-DRT", "-DENVMAP"]),
     ("ssr/ssr.comp", "ssr/rt_gi", &["-DRT", "-DGI"]),
     ("ssr/ssr.comp", "ssr/rt_gi_apply", &["-DRT", "-DGIAPPLY"]),
