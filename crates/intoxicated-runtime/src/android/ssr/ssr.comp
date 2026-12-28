@@ -3515,10 +3515,17 @@ void main() {
             float plane = dot(N, P);
             vec4 sum = vec4(0.0);
             float ws = 0.0;
-            for (int k = -6; k <= 6; ++k) {
-                vec2 off = vec2(axis) * (float(k) * radius / 6.0);
-                ivec2 q = clamp(p + ivec2(round(off)), ivec2(0), ivec2(pc.size) - 1);
-                float w = exp(-2.0 * float(k * k) / 36.0 * 4.0);
+            // A quarter of the radius is the gaussian's sigma; out to 2.4 of
+            // them, a tap at least every other pixel as far as the count
+            // allows. Thirteen taps however wide stood up to 18 pixels
+            // apart, and a thin bright rim came out as a row of its copies.
+            float sigma = radius * 0.25;
+            int taps = clamp(int(ceil(sigma * 1.2)), 2, 20);
+            float apart = 2.4 * sigma / float(taps);
+            for (int k = -taps; k <= taps; ++k) {
+                float far = float(k) * apart;
+                ivec2 q = clamp(p + axis * int(round(far)), ivec2(0), ivec2(pc.size) - 1);
+                float w = exp(-0.5 * far * far / (sigma * sigma));
                 if (k != 0) {
                     float dq = depth_at(q);
                     if (dq <= 0.0) {
