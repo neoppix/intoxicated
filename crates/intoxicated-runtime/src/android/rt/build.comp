@@ -159,6 +159,11 @@ layout(std430, set = BUFSET, binding = 6) buffer Globals {
     uint own_sky;
     float sky_gain;
     float sky_time;
+    // The groups the pass over the player's own objects runs (`trace.rs`
+    // OWN), one for each tile of 8 by 8 pixels they show in.
+    uint own_groups;
+    uint own_groups_y;
+    uint own_groups_z;
 };
 // This frame's listed triangles that give off light (Neon parts), by index,
 // for the trace's light sampling (ssr.comp `emitter_light`).

@@ -84,6 +84,9 @@ const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
 const USAGE_TRANSFER_SRC: u32 = 0x1;
 const USAGE_TRANSFER_DST: u32 = 0x2;
 const USAGE_STORAGE: u32 = 0x20;
+const USAGE_INDIRECT: u32 = 0x100;
+const STAGE_DRAW_INDIRECT: u32 = 0x2;
+const ACCESS_INDIRECT_COMMAND_READ: u32 = 0x1;
 const QUERY_TYPE_TIMESTAMP: u32 = 2;
 const QUERY_RESULT_64: u32 = 0x1;
 const QUERY_RESULT_WITH_AVAILABILITY: u32 = 0x4;
@@ -297,6 +300,9 @@ struct KeptImage {
 /// Bytes of the globals (`build.comp`'s `Globals`) and of what `rt stats`
 /// reads back of them.
 const GLOBALS_BYTES: u64 = 512;
+/// Behind them, the tiles the player's own objects show in (`ssr.comp`
+/// OWN_TILES_AT, OWN_TILES_MOST: enough up to 5120x2880).
+const OWN_TILES_BYTES: u64 = 4 * 262_144;
 const GLOBALS_READ: usize = 91;
 /// The motion's counts in the globals (`motion_known`, `motion_moving`).
 const GLOBALS_MOTION: u64 = 324;
@@ -418,6 +424,8 @@ const GLOBALS_SUN_SIZE: u64 = 344;
 const GLOBALS_SUN_SCALE: u64 = 364;
 /// Which own sky, how bright and its clock, one after another.
 const GLOBALS_OWN_SKY: u64 = 368;
+/// `own_groups`: a VkDispatchIndirectCommand.
+const GLOBALS_OWN_GROUPS: u64 = 380;
 
 /// The player's own sky (`own_sky` in `ssr.comp`): 0 the game's, 1 stars, 2
 /// stars and an aurora. Everything of it is worked out, no picture is used.
@@ -935,6 +943,7 @@ struct Fns {
     cmd_bind_descriptor_sets: extern "C" fn(*mut c_void, u32, u64, u32, u32, *const u64, u32, *const u32),
     cmd_push_constants: extern "C" fn(*mut c_void, u64, u32, u32, u32, *const c_void),
     cmd_dispatch: extern "C" fn(*mut c_void, u32, u32, u32),
+    cmd_dispatch_indirect: extern "C" fn(*mut c_void, u64, u64),
     cmd_fill_buffer: extern "C" fn(*mut c_void, u64, u64, u64, u32),
     cmd_reset_query_pool: extern "C" fn(*mut c_void, u64, u32, u32),
     cmd_write_timestamp: extern "C" fn(*mut c_void, u32, u64, u32),
@@ -971,6 +980,7 @@ impl Fns {
             cmd_bind_descriptor_sets: device_fn(d, c"vkCmdBindDescriptorSets")?,
             cmd_push_constants: device_fn(d, c"vkCmdPushConstants")?,
             cmd_dispatch: device_fn(d, c"vkCmdDispatch")?,
+            cmd_dispatch_indirect: device_fn(d, c"vkCmdDispatchIndirect")?,
             cmd_fill_buffer: device_fn(d, c"vkCmdFillBuffer")?,
             cmd_reset_query_pool: device_fn(d, c"vkCmdResetQueryPool")?,
             cmd_write_timestamp: device_fn(d, c"vkCmdWriteTimestamp")?,
@@ -1740,7 +1750,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
     g.nodes = make_buffer(&g.buffers, d, &types, 64 * n, usage, false)?;
     g.parents = make_buffer(&g.buffers, d, &types, 4 * 2 * n, usage, false)?;
     g.flags = make_buffer(&g.buffers, d, &types, 4 * n, usage, false)?;
-    g.globals = make_buffer(&g.buffers, d, &types, GLOBALS_BYTES, usage, false)?;
+    g.globals = make_buffer(&g.buffers, d, &types, GLOBALS_BYTES + OWN_TILES_BYTES, usage | USAGE_INDIRECT, false)?;
     g.blocks = make_buffer(&g.buffers, d, &types, BLOCK_BYTES * g.block_room, usage, false)?;
     g.tris = make_buffer(&g.buffers, d, &types, TRI_BYTES * listed(), usage, false)?;
     g.slots = make_buffer(&g.buffers, d, &types, SLOT_BYTES * slots() as u64, usage, false)?;
@@ -1892,7 +1902,7 @@ fn fill_gpu(g: &mut Gpu, ssr_set_layout: u64, capacity: u64, timed: bool) -> Res
         DescriptorBufferInfo { buffer: g.nodes.buffer, offset: 0, range: 64 * n },
         DescriptorBufferInfo { buffer: g.parents.buffer, offset: 0, range: 8 * n },
         DescriptorBufferInfo { buffer: g.flags.buffer, offset: 0, range: 4 * n },
-        DescriptorBufferInfo { buffer: g.globals.buffer, offset: 0, range: GLOBALS_BYTES },
+        DescriptorBufferInfo { buffer: g.globals.buffer, offset: 0, range: GLOBALS_BYTES + OWN_TILES_BYTES },
         DescriptorBufferInfo { buffer: g.blocks.buffer, offset: 0, range: BLOCK_BYTES * g.block_room },
         DescriptorBufferInfo { buffer: g.tris.buffer, offset: 0, range: TRI_BYTES * listed() },
         DescriptorBufferInfo { buffer: g.slots.buffer, offset: 0, range: SLOT_BYTES * slots() as u64 },
@@ -2178,6 +2188,8 @@ pub(crate) fn record(
         (f.cmd_fill_buffer)(cmd, g.refl[1].buffer, 0, REFL_BYTES * g.pixel_room, 0);
     }
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_SUN_SCALE, 4, sun_side);
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_GROUPS, 4, 0);
+    (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_GROUPS + 4, 8, 1);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_SKY, 4, own_sky());
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_SKY + 4, 4, sky_gain().to_bits());
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, GLOBALS_OWN_SKY + 8, 4, sky_clock().to_bits());
@@ -2580,7 +2592,15 @@ pub(crate) fn record(
         g.barrier(cmd, STAGE_COMPUTE, ACCESS_SHADER_WRITE);
         push(&tp);
         (f.cmd_bind_pipeline)(cmd, BIND_POINT_COMPUTE, g.pipelines[OWN]);
-        (f.cmd_dispatch)(cmd, extent[0].div_ceil(8), extent[1].div_ceil(8), 1);
+        // Only where they show (`own_groups`).
+        let b = MemoryBarrier {
+            s_type: ST_MEMORY_BARRIER,
+            p_next: std::ptr::null(),
+            src_access_mask: ACCESS_SHADER_WRITE,
+            dst_access_mask: ACCESS_INDIRECT_COMMAND_READ,
+        };
+        (g.buffers.pipeline_barrier)(cmd, STAGE_COMPUTE, STAGE_DRAW_INDIRECT, 0, 1, &b, 0, std::ptr::null(), 0, std::ptr::null());
+        (f.cmd_dispatch_indirect)(cmd, g.globals.buffer, GLOBALS_OWN_GROUPS);
     }
     stamp(7);
     if timed {
@@ -2979,6 +2999,7 @@ mod tests {
             ("sscale", GLOBALS_SUN_SCALE),
             ("own_sky", GLOBALS_OWN_SKY),
             ("sky_time", GLOBALS_OWN_SKY + 8),
+            ("own_groups", GLOBALS_OWN_GROUPS),
             ("still_so", 4 * (GLOBALS_READ as u64 - 1)),
         ] {
             assert_eq!(at(name), here, "{name}");

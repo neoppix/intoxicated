@@ -641,7 +641,19 @@ layout(std430, set = 1, binding = 6) buffer Globals {
     uint own_sky;
     float sky_gain;
     float sky_time;
+    // The groups the pass over the player's own objects runs (`trace.rs`
+    // OWN), one for each tile of 8 by 8 pixels they show in.
+    uint own_groups;
+    uint own_groups_y;
+    uint own_groups_z;
 };
+#if defined(PROPS) || defined(OWN)
+// Which tiles those are (x, and y from bit 16), behind the globals in the
+// same buffer (`trace.rs` OWN_TILES_AT).
+layout(std430, set = 1, binding = 6) buffer OwnTiles { uint own_tiles[]; };
+const uint OWN_TILES_AT = 128u;
+const uint OWN_TILES_MOST = 262144u;
+#endif
 // Each listed triangle's move since the last frame, in studs (w 1 where
 // known; `rt/build.comp` INSERT), and per reflection block the move of the
 // triangle under its ray's pixel (as halves: x, y; z, known).
@@ -807,9 +819,12 @@ vec4 environment(vec3 d) {
     float seen = 0.0, total = 0.0;
     for (int j = -2; j <= 2; ++j) {
         for (int i = -2; i <= 2; ++i) {
-            float k = exp(-0.5 * float(i * i + j * j));
-            total += k;
             ivec2 t = ivec2(clamp(c + step_ * vec2(i, j), vec2(0.0), vec2(float(ENV_SIZE) - 1.0)));
+            // By how far the texel's middle really is: by whole steps the
+            // map's squares showed in a sharp mirror.
+            vec2 off = (vec2(t) + 0.5 - c) / step_;
+            float k = exp(-0.5 * dot(off, off));
+            total += k;
             uvec4 e = env[uint(t.y) * ENV_SIZE + uint(t.x)];
             vec2 bw = unpackHalf2x16(e.y);
             if (e.z == gen && bw.y >= 1.0 && e.w == own_sky) {
@@ -1900,6 +1915,18 @@ vec4 sky_from(vec3 X, vec3 n, vec3 d) {
     return env;
 }
 
+// The sky a surface in a mirror reflects: only as far as the screen has shown
+// it there. The mountains around a place are not known before they were looked
+// at, and the floors in a ball shone with the sky those hide, next to a floor
+// on the screen that reflects them and hardly seems to reflect at all.
+vec4 sky_seen(vec3 X, vec3 n, vec3 d) {
+    vec4 sky = sky_from(X, n, d);
+    if (own_sky == 0u) {
+        sky.a *= environment(d).a;
+    }
+    return sky;
+}
+
 vec2 material_at(uint tri, vec2 uv, float t);
 
 // What a ray in direction D meets at X, lit, as the screen shows its colours;
@@ -1928,10 +1955,12 @@ float scatter_of(float rough) {
 
 #ifdef OWN
 // No history evens these out: more rays instead, the same every frame.
-const int LOBE_RAYS = 6;
+int g_rays = 4;
 #else
-const int LOBE_RAYS = 1;
+const int g_rays = 1;
 #endif
+// The most bounces after the first, on top of what the settings allow (OWN).
+uint g_more = 15u;
 // Which of the pixel's rays asks (OWN), so that each takes other ones.
 int g_lobe = 0;
 
@@ -1942,7 +1971,7 @@ int g_lobe = 0;
 // coarser with the way and the first bounces. Each looks for the sun: without
 // that it shone through the roof of a closed room of mirrors.
 vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
-    uint more = (pc.flags >> 21) & 15u;
+    uint more = min((pc.flags >> 21) & 15u, g_more);
     vec3 sum = vec3(0.0);
     float left = 1.0;
     for (uint b = 0u; b < more; ++b) {
@@ -1973,7 +2002,12 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
         if (wide > 0.002) {
             // A blur, and the last bounce: what a rough surface shows of
             // another reflection cannot be told apart.
+#ifdef OWN
+            uint tile_ = own_tiles[OWN_TILES_AT + gl_WorkGroupID.x];
+            uvec2 px = 8u * uvec2(tile_ & 0xffffu, tile_ >> 16) + gl_LocalInvocationID.xy;
+#else
             uvec2 px = gl_GlobalInvocationID.xy;
+#endif
             float turn = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
 #ifndef OWN
             turn = fract(turn + float(frame & 4095u) * 0.7548777);
@@ -1982,10 +2016,10 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
             vec3 v = cross(D, u);
             vec3 blur = vec3(0.0);
             float solid = 0.0;
-            for (int k = 0; k < LOBE_RAYS; ++k) {
+            for (int k = 0; k < g_rays; ++k) {
                 float j = float(4 * k + g_lobe);
 #ifdef OWN
-                float r = wide * sqrt((j + 0.5) / float(4 * LOBE_RAYS));
+                float r = wide * sqrt((j + 0.5) / float(4 * g_rays));
 #else
                 float r = wide * sqrt(fract(turn * 7.13 + float(frame & 4095u) * 0.5698403));
 #endif
@@ -1996,7 +2030,7 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
                 vec2 uk;
                 float t = trace_ray(from, E, 0.01, REFLECT_REACH, tk, uk);
                 if (t < 0.0) {
-                    vec4 sky = sky_from(from, n, E);
+                    vec4 sky = sky_seen(from, n, E);
                     blur += sky.rgb * sky.a;
                     solid += sky.a;
                 } else {
@@ -2005,11 +2039,11 @@ vec3 mirrored(vec3 own, uint tri, vec2 uv, vec3 X, vec3 D, float far_) {
                     solid += 1.0;
                 }
             }
-            return sum + left * (own * (1.0 - w * solid / float(LOBE_RAYS)) + w * blur / float(LOBE_RAYS));
+            return sum + left * (own * (1.0 - w * solid / float(g_rays)) + w * blur / float(g_rays));
         }
         float t = trace_ray(from, D, 0.01, REFLECT_REACH, tri, uv);
         if (t < 0.0) {
-            vec4 sky = sky_from(from, n, D);
+            vec4 sky = sky_seen(from, n, D);
             return sum + left * mix(own, sky.rgb, w * sky.a);
         }
         sum += left * (1.0 - w) * own;
@@ -3523,7 +3557,8 @@ void main() {
 // has only floors reflect.
 void main() {
     camera_from_fit();
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    uint tile_ = own_tiles[OWN_TILES_AT + gl_WorkGroupID.x];
+    ivec2 p = 8 * ivec2(tile_ & 0xffffu, tile_ >> 16) + ivec2(gl_LocalInvocationID.xy);
     if (any(greaterThanEqual(uvec2(p), pc.size)) || !g_fit || ((pc.flags >> 6) & 3u) != 0u) {
         return;
     }
@@ -3553,6 +3588,13 @@ void main() {
         vec3 A = tri_world(3u * tri);
         vec3 flat_ = normalize(cross(tri_world(3u * tri + 1u) - A, tri_world(3u * tri + 2u) - A));
         flat_ = dot(flat_, D) > 0.0 ? -flat_ : flat_;
+        // Far off a pixel holds so much of the object that what it reflects
+        // blurs to one colour anyway. Each pixel's rays go one after another
+        // and the frame waits for the last of them: five tiles of a ball 185
+        // studs away took 5.5 ms.
+        float wide_ = 2.0 * g_tan.y * t / float(pc.size.y);
+        g_rays = wide_ > 0.12 ? 1 : wide_ > 0.05 ? 2 : 4;
+        g_more = wide_ > 0.12 ? 1u : wide_ > 0.05 ? 3u : 15u;
         g_own_tri = tri;
         g_own_uv = uv;
         g_own_found = true;
@@ -3623,7 +3665,9 @@ vec3 drawn(vec3 X, vec3 n, uint tri, vec2 uv, float t) {
     return sqrt(clamp(c * c * light * (1.0 - 0.85 * metal) * frame_block[20].y, 0.0, 1.0));
 }
 
-void main() {
+shared uint sh_any;
+
+void draw_own() {
     camera_from_fit();
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(uvec2(p), pc.size))) {
@@ -3672,6 +3716,27 @@ void main() {
         }
     }
     imageStore(prop_img, p, o);
+    if (o.a > 0.0) {
+        atomicOr(sh_any, 1u);
+    }
+}
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        sh_any = 0u;
+    }
+    barrier();
+    draw_own();
+    barrier();
+    // Its tile on the list, where one of its pixels shows an own object: the
+    // pass with their reflections runs there only. Over the whole screen it
+    // took 6 ms in TSB with not one of them in view.
+    if (gl_LocalInvocationIndex == 0u && sh_any != 0u) {
+        uint at = atomicAdd(own_groups, 1u);
+        if (at < OWN_TILES_MOST) {
+            own_tiles[OWN_TILES_AT + at] = gl_WorkGroupID.x | (gl_WorkGroupID.y << 16);
+        }
+    }
 }
 
 #elif defined(RT) && defined(SUN)
