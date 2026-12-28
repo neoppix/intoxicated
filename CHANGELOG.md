@@ -5,6 +5,8 @@
 - Experimental ray tracing (`--features rt`): reflections, sun shadows and
   indirect light. Reflections also show what the camera has never looked at,
   in games that draw a shadow map of the sun.
+- Reflections remember what a quick look around has shown, also at low frame
+  rates.
 - Build tools: your own shapes and models (GLB, OBJ, STL) in the picture,
   seen by you alone and saved per game.
 - A menu in game on Delete for every effect, a frame rate to hold, a sky of

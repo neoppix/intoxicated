@@ -1006,16 +1006,24 @@ void main() {
             return;
         }
     }
-    if (slots[base + S_PROMOTED] == 0u && !unseen && frame - seen > 1u) {
-        slots[base + S_TAG] = 0u;
-        return;
-    }
     vec3 W[3];
     for (uint k = 0u; k < 3u; ++k) {
         W[k] = uintBitsToFloat(uvec3(slots[base + S_POS + 3u * k], slots[base + S_POS + 3u * k + 1u], slots[base + S_POS + 3u * k + 2u]));
     }
     vec3 a = view_of(W[0]), b = view_of(W[1]), c = view_of(W[2]);
     float distance_ = length((a + b + c) / 3.0);
+    if (slots[base + S_PROMOTED] == 0u && !unseen) {
+        if (slots[base + S_STREAK] >= pc.j && !inside((a + b + c) / 3.0)) {
+            // It stood still for the shorter time (`trace.rs`
+            // `still_frames`) and is not drawn because the camera turned
+            // away: a quick look around is remembered. What stops being
+            // drawn in view had moved on, and gets no such credit.
+            slots[base + S_PROMOTED] = 1u;
+        } else if (frame - seen > 1u) {
+            slots[base + S_TAG] = 0u;
+            return;
+        }
+    }
     float reach = uintBitsToFloat(pc.reach_bits);
     // From before the camera jumped: a lobby come back to, or another map at
     // the same place.

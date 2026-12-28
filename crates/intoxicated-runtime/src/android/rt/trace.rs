@@ -25,7 +25,7 @@
 //! which their compose blends in as it does the march's.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use super::super::depth_capture::{
@@ -527,6 +527,23 @@ fn next_cast_size(size: f32, unseen: u32, others: u32) -> f32 {
     }
 }
 const CAST_SIZE: f32 = 0.02;
+/// devctl's `rt still-frames` and `rt forget`.
+pub(crate) static STILL_FRAMES: AtomicU32 = AtomicU32::new(0);
+pub(crate) static FORGET: AtomicBool = AtomicBool::new(false);
+
+/// Frames in a row a triangle must have been drawn at the same place to be
+/// remembered when the camera turns away from it, from the time between
+/// frames: a tenth of a second. (In view it takes `STABLE`, `build.comp`.)
+/// Twelve for these too, as it was, meant most of a second at 15 frames a
+/// second, and a quick look around was forgotten. Three at least: something
+/// that moves every other frame is no part of the place.
+fn still_frames(frame_us: f32) -> u32 {
+    let asked = STILL_FRAMES.load(Relaxed);
+    if asked != 0 {
+        return asked;
+    }
+    ((100_000.0 / frame_us.max(1.0)).ceil() as u32).clamp(3, 12)
+}
 
 /// The next `emitter_floor`, from how many Neon triangles passed the last
 /// one: about as many as every tile looks at each frame (`LIGHT_CANDIDATES`,
@@ -2182,6 +2199,9 @@ pub(crate) fn record(
     // cache's drops and misses); the rest is kept, cleared once with the
     // cache and the blocks.
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, 0, 16, 0);
+    if FORGET.swap(false, Relaxed) {
+        (f.cmd_fill_buffer)(cmd, g.slots.buffer, 0, SLOT_BYTES * slots() as u64, 0);
+    }
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, 132, 12, 0);
     (f.cmd_fill_buffer)(cmd, g.globals.buffer, 160, 4, 0);
     // `full_rate`: std430 puts the `sky` vec4 before it at 192, so 208.
@@ -2453,7 +2473,7 @@ pub(crate) fn record(
     }
     // (`draw_count` there: the frames in which every shadow's part is seen.)
     let round = if cast > 0 { cap.cast.round.max(1) } else { 0 };
-    dispatch(GATHER, &BuildParams { draw_count: round, k: g.cast_size.to_bits(), ..bp }, slots().div_ceil(256), g.trace_layout);
+    dispatch(GATHER, &BuildParams { draw_count: round, k: g.cast_size.to_bits(), j: still_frames(g.frame_us), ..bp }, slots().div_ceil(256), g.trace_layout);
     if dump_cache {
         // The cache as GATHER left it, for `rt dump-cache`.
         let to_copy = MemoryBarrier { s_type: ST_MEMORY_BARRIER, p_next: std::ptr::null(), src_access_mask: ACCESS_SHADER_WRITE, dst_access_mask: ACCESS_TRANSFER_READ };
@@ -2965,6 +2985,12 @@ mod tests {
         // No room to speak of below the next power of two.
         assert!((20000..=40000).contains(&settle((1 << 17) - 100)), "{}", settle((1 << 17) - 100));
         assert!((8000..=12384).contains(&settle(4000)), "{}", settle(4000));
+    }
+
+    #[test]
+    fn a_place_is_remembered_after_a_tenth_of_a_second() {
+        assert_eq!([240.0, 120.0, 60.0, 30.0, 13.0, 5.0].map(|fps| super::still_frames(1e6 / fps)), [12, 12, 6, 3, 3, 3]);
+        assert_eq!(super::still_frames(0.0), 12);
     }
 
     #[test]

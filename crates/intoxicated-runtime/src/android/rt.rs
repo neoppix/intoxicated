@@ -582,6 +582,17 @@ pub fn control(args: &[&str]) -> Result<String, String> {
             capture::set_casters(*w == "on");
             Ok(format!("casters {w}"))
         }
+        // For measuring: how many frames a thing must stand still to be
+        // remembered (0: by the time), and what is remembered so far.
+        ["still-frames", n] => {
+            let n = n.parse::<u32>().ok().filter(|n| *n <= 1000).ok_or("rt still-frames 0..1000")?;
+            trace::STILL_FRAMES.store(n, std::sync::atomic::Ordering::Relaxed);
+            Ok(format!("still-frames {n}"))
+        }
+        ["forget"] => {
+            trace::FORGET.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok("forgotten".into())
+        }
         [w @ ("on" | "off")] => {
             if !requested() {
                 return Err(format!("the ray-traced reflections are off ({ENV}=1 at start turns them on)"));

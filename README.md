@@ -577,6 +577,14 @@ in The Strongest Battlegrounds nothing was captured. In the room game at
 8.2 ms with it and 6.1 without. devctl `rt casters off` turns it off;
 `cast_taken`, `cast_round` and `cache_unseen` in `rt stats` count it.
 
+What the camera has looked at is remembered once it stood still for a tenth
+of a second (three frames at least), so a quick look around is enough. In a
+glance away and back at about 15 frames a second, The Strongest Battlegrounds
+had about 208,000 triangles remembered afterwards, and 17,000 when it still
+took twelve frames (middle of eight each, in one run, the views not exactly
+the same). Something that paused for that long as the camera turned away can
+stay in reflections until the camera sees its place again.
+
 What to know before turning it on:
 
 - While on it replaces the screen-space reflections entirely.
