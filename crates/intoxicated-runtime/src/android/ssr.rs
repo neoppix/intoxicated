@@ -2748,7 +2748,7 @@ fn record(
             pp.flags |= post::SRC_RESULT;
         }
         if !depth_for_sharpen {
-            pp.flags &= !post::DEPTH_AWARE;
+            pp.flags &= !(post::DEPTH_AWARE | post::SMOOTH_LIGHT);
         }
         post::record_sharpen(g, cmd, set, post_images.ok_or("no sharpen images")?, &pp, lens);
     }
@@ -3862,7 +3862,7 @@ mod tests {
         let sharpen = post::SHARPEN.parse_settings(env);
         assert!(sharpen.on);
         assert_eq!(sharpen.warnings.len(), 1, "{:?}", sharpen.warnings);
-        assert_eq!(sharpen.values, [[2.0; 3], [0.28; 3], [1.0; 3]], "the default for a value it does not take");
+        assert_eq!(sharpen.values, [[2.0; 3], [0.28; 3], [1.0; 3], [1.0; 3]], "the default for a value it does not take");
         assert_eq!(post::LENS.parse_command(&["set", "halo", "0.3"]), Ok(Command::Set("halo", [0.3; 3])));
         assert!(post::SHARPEN.parse_command(&["set", "strength", "4"]).is_err());
     }
@@ -3910,7 +3910,7 @@ mod tests {
         assert_eq!(bloom.values[0], [0.7; 3], "neon");
         let sharpen = post::SHARPEN.parse_settings(env);
         assert!(sharpen.on);
-        assert_eq!(sharpen.values, [[2.0; 3], [0.2; 3], [1.0; 3]], "crunchy, the limit its own");
+        assert_eq!(sharpen.values, [[2.0; 3], [0.2; 3], [1.0; 3], [1.0; 3]], "crunchy, the limit its own");
         let lens = post::LENS.parse_settings(env);
         assert!(lens.on && lens.values[2] == [1.0; 3], "prism");
 

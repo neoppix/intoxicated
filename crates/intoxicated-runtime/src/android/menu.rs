@@ -140,6 +140,7 @@ fn wording(fx: &Effect, k: &Knob) -> (String, Option<(f32, f32)>) {
         ("lens", "halo") => ("Rainbow halo", None),
         ("sharpen", "limit") => ("Most change per pixel", None),
         ("sharpen", "depth_aware") => ("Leave outlines alone", None),
+        ("sharpen", "smooth_light") => ("Even out striped light", None),
         (_, name) => return (nice(name), None),
     };
     (label.into(), range)

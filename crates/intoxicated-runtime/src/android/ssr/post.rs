@@ -325,7 +325,7 @@ const SHARPEN_STRENGTH: f32 = 0.5;
 const SHARPEN_LIMIT: f32 = 0.1;
 
 /// Every knob of the sharpen, in the order `sharpen get` lists them.
-pub(crate) const SHARPEN_KNOBS: [Knob; 3] = [
+pub(crate) const SHARPEN_KNOBS: [Knob; 4] = [
     // How strongly detail is raised; the adaptive part holds it back where
     // contrast is already high.
     knob("strength", "INTOXICATED_SHARPEN_STRENGTH", Kind::Number { min: 0.0, max: 3.0 }, [SHARPEN_STRENGTH; 3], 0),
@@ -333,10 +333,13 @@ pub(crate) const SHARPEN_KNOBS: [Knob; 3] = [
     knob("limit", "INTOXICATED_SHARPEN_LIMIT", Kind::Number { min: 0.0, max: 1.0 }, [SHARPEN_LIMIT; 3], 1),
     // 1: not across depth edges, so outlines get no halo.
     knob("depth_aware", "INTOXICATED_SHARPEN_DEPTH_AWARE", Kind::Switch, [1.0; 3], 2),
+    // 1: the faint stripes the game's light leaves on a plain wall are evened
+    // out.
+    knob("smooth_light", "INTOXICATED_SHARPEN_SMOOTH_LIGHT", Kind::Switch, [1.0; 3], 3),
 ];
 
 static SHARPEN_ON: AtomicBool = AtomicBool::new(false);
-static SHARPEN_VALUES: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static SHARPEN_VALUES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
 pub(crate) const SHARPEN_LOOKS: [Look; 3] = [
     Look { name: "light", description: "Crisper textures without halos round edges.", values: &[] },
@@ -353,7 +356,7 @@ pub(crate) const SHARPEN_LOOKS: [Look; 3] = [
 ];
 
 pub(crate) const SHARPEN_USAGE: &str = "sharpen on|off|stats|get|reset|look <name>|set <name> <value>; names: \
-     strength limit depth_aware; looks: light crisp crunchy";
+     strength limit depth_aware smooth_light; looks: light crisp crunchy";
 
 pub(crate) static SHARPEN: Effect = Effect {
     name: "sharpen",
@@ -414,6 +417,9 @@ pub(crate) const DEPTH_AWARE: u32 = 0x40;
 /// The reflections' trace image holds the ray-traced glow above white
 /// (`ssr.comp` GIAPPLY), which the bloom adds.
 pub(crate) const GLOW: u32 = 0x80;
+/// The sharpen evens out the steps of the game's light on plain walls
+/// (above the mode's four bits).
+pub(crate) const SMOOTH_LIGHT: u32 = 0x1000;
 
 fn value(fx: &Effect, values: &[[f32; 3]], name: &str) -> [f32; 3] {
     fx.knobs.iter().position(|k| k.name == name).map_or([0.0; 3], |i| values[i])
@@ -461,7 +467,8 @@ pub(crate) fn post_params(extent: [u32; 2], v: &PostValues, mode: u32, dt: f32) 
                 1 => AUTOFOCUS,
                 _ => AUTOFOCUS | FOCUS_PAST,
             }
-            | if s("depth_aware") != 0.0 { DEPTH_AWARE } else { 0 },
+            | if s("depth_aware") != 0.0 { DEPTH_AWARE } else { 0 }
+            | if s("smooth_light") != 0.0 { SMOOTH_LIGHT } else { 0 },
         coc_scale: d("strength") * extent[1] as f32 / 1080.0 * 0.5,
         focus_fixed: d("focus_distance") / NEAR_STUDS,
         focus_range: d("focus_range"),
@@ -507,7 +514,7 @@ pub(crate) fn sharpen_changes_nothing(values: &[[f32; 3]]) -> bool {
 
 /// Whether the sharpen with these values reads the depth copy.
 pub(crate) fn sharpen_wants_depth(values: &[[f32; 3]]) -> bool {
-    value(&SHARPEN, values, "depth_aware")[0] != 0.0
+    value(&SHARPEN, values, "depth_aware")[0] != 0.0 || value(&SHARPEN, values, "smooth_light")[0] != 0.0
 }
 
 /// Half of `extent`, rounded up.
@@ -993,7 +1000,7 @@ mod tests {
         let all = PostValues::defaults();
         let (dof, bloom) = (all.dof.clone(), all.bloom.clone());
         let p = post_params([1920, 1080], &all, 1, 0.0);
-        assert_eq!((p.size, p.dst_size, p.flags), ([1920, 1080], [960, 540], (1 << 8) | AUTOFOCUS | FOCUS_PAST | DEPTH_AWARE));
+        assert_eq!((p.size, p.dst_size, p.flags), ([1920, 1080], [960, 540], (1 << 8) | AUTOFOCUS | FOCUS_PAST | DEPTH_AWARE | SMOOTH_LIGHT));
         assert_eq!((p.aberration, p.vignette, p.halo), (ABERRATION, VIGNETTE, HALO));
         assert_eq!((p.sharpen, p.sharpen_limit), (SHARPEN_STRENGTH, SHARPEN_LIMIT));
         assert_eq!(p.far_range, FAR_RANGE);
@@ -1014,6 +1021,9 @@ mod tests {
         let mut other = all.clone();
         other.dof = dof2.clone();
         other.sharpen[SHARPEN_KNOBS.iter().position(|k| k.name == "depth_aware").unwrap()] = [0.0; 3];
+        assert!(sharpen_wants_depth(&other.sharpen), "the evened light needs it too");
+        other.sharpen[SHARPEN_KNOBS.iter().position(|k| k.name == "smooth_light").unwrap()] = [0.0; 3];
+        assert!(!sharpen_wants_depth(&other.sharpen));
         let p = post_params([8, 8], &other, 2, 0.0);
         assert_eq!((p.flags, p.focus_blend), ((2 << 8) | NEAR_BLUR, 1.0));
 

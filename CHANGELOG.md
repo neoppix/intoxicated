@@ -11,7 +11,8 @@
   your own, and an off and on comparison copied to the clipboard.
 - Sharp shadows of whoever walks no longer break up into squares.
 - Reflections no longer wander in blotches over fences far off.
-- Sharpening leaves the faint steps of a wall's light alone.
+- Sharpening evens out the faint stripes the game's light leaves on plain
+  walls (`INTOXICATED_SHARPEN_SMOOTH_LIGHT=0` turns that off).
 - Add a server list with private servers and their settings. A click on an
   experience's servers used to open the browser and leave an empty page in
   the app.

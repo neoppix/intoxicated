@@ -570,6 +570,9 @@ env:
   INTOXICATED_SHARPEN_DEPTH_AWARE=<0|1>
                                      1 not across depth edges, so outlines
                                      get no halo (1)
+  INTOXICATED_SHARPEN_SMOOTH_LIGHT=<0|1>
+                                     1 evens out the faint stripes the game's
+                                     light leaves on plain walls (1)
   INTOXICATED_RT=1                   EXPERIMENTAL ray-traced reflections (in
                                      a client built with the rt feature): the
                                      scene's triangles are captured as the

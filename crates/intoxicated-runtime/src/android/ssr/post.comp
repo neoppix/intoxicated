@@ -124,6 +124,8 @@ const uint SRC_STAGE = 32u;
 const uint DEPTH_AWARE = 64u;
 // The bloom adds the ray-traced glow above white from the trace image.
 const uint GLOW = 128u;
+// SHARPEN evens out the steps of the game's light.
+const uint SMOOTH_LIGHT = 4096u;
 
 // The sky, in near-plane units: far enough to count as infinity.
 const float SKY_Z = 1e7;
@@ -541,6 +543,66 @@ vec4 scene_px(ivec2 p) {
     return src_at(p);
 }
 
+// The game's light on a wide wall comes in steps of two or three of 255
+// levels, which stand on it as stripes, with every effect off too. Evened out:
+// the mean of pairs of pixels opposite each other, up to a twentieth of the
+// picture's height off, which keeps a slope as it is. Only pairs on the
+// pixel's own plane (depth is even along one on the screen) and nearly of its
+// colour count, so edges and pictures stay.
+const float STEP = 4.0 / 255.0;
+
+// 1 where `a` and `b` are the same to a level, each colour for itself: the
+// lens' colour split puts red's step a few pixels beside blue's.
+vec3 alike(vec3 a, vec3 b) {
+    return 1.0 - smoothstep(vec3(1.1 / 255.0), vec3(1.6 / 255.0), abs(a - b));
+}
+
+// 1 where the light around `p` is even or stepped. Of two pixels opposite each
+// other at least one is then like `p`, on a step too, which has its own side.
+// On plaster or grass every pixel is a little different and often neither is:
+// those keep what they have. (`pairs`: how many of the four pairs right beside
+// it are; four more are up to seven pixels off.)
+vec3 evenness(ivec2 p, vec3 c, vec3 pairs) {
+    if (all(lessThan(pairs, vec3(3.0)))) {
+        return vec3(0.0);
+    }
+    const ivec2 away[4] = ivec2[4](ivec2(3, 1), ivec2(-1, 3), ivec2(5, 5), ivec2(-5, 5));
+    for (int k = 0; k < 4; ++k) {
+        pairs += max(alike(scene_px(p + away[k]).rgb, c), alike(scene_px(p - away[k]).rgb, c));
+    }
+    return smoothstep(vec3(6.5), vec3(7.5), pairs);
+}
+
+vec3 without_steps(ivec2 p, vec3 c, float dc) {
+    uint h = (uint(p.x) * 73856093u) ^ (uint(p.y) * 19349663u);
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    float turn = float(h & 0xffffu) / 65536.0;
+    float off = float(h >> 16) / 65536.0;
+    vec3 sum = c;
+    float weights = 1.0;
+    for (int k = 0; k < 4; ++k) {
+        float a = 6.2831853 * (turn + 0.125 * float(k));
+        float r = 0.05 * float(pc.size.y) * (fract(off + 0.618034 * float(k)) * 0.9 + 0.1);
+        ivec2 o = ivec2(round(r * vec2(cos(a), sin(a))));
+        ivec2 q = p + o, s = p - o;
+        if (any(lessThan(min(q, s), ivec2(0))) || any(greaterThanEqual(max(q, s), ivec2(pc.size)))) {
+            continue;
+        }
+        vec3 x = scene_px(q).rgb, y = scene_px(s).rgb;
+        vec3 mean = 0.5 * (x + y);
+        vec3 apart = max(abs(mean - c), 0.25 * max(abs(x - c), abs(y - c)));
+        float w = 1.0 - smoothstep(0.7 * STEP, STEP, max(apart.r, max(apart.g, apart.b)));
+        if (w <= 0.0 || abs(depth_at(q) + depth_at(s) - 2.0 * dc) > 0.004 * dc) {
+            continue;
+        }
+        sum += w * mean;
+        weights += w;
+    }
+    // (Half a level of grain, or 8 bits would make steps again.)
+    return sum / weights + (off - 0.5) / 255.0 * step(1.5, weights);
+}
+
 // in_tex: the staging image when SRC_STAGE says so.
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -550,7 +612,8 @@ void main() {
     vec4 base = scene_px(p);
     vec3 c = base.rgb;
     bool aware = (pc.flags & DEPTH_AWARE) != 0u;
-    float dc = aware ? depth_at(p) : 0.0;
+    bool even = (pc.flags & SMOOTH_LIGHT) != 0u;
+    float dc = aware || even ? depth_at(p) : 0.0;
     // The four sides first, then the corners.
     const ivec2 around[8] = ivec2[8](ivec2(0, -1), ivec2(-1, 0), ivec2(1, 0), ivec2(0, 1),
                                      ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
@@ -559,8 +622,11 @@ void main() {
     vec3 sides = vec3(0.0);
     // The same without the pixel, and as the neighbours really are.
     vec3 near_lo = vec3(1.0), near_hi = vec3(0.0);
+    // Which of them are the pixel's colour, for `evenness`.
+    vec3 like[8];
     for (int k = 0; k < 8; ++k) {
         vec3 s = scene_px(p + around[k]).rgb;
+        like[k] = alike(s, c);
         near_lo = min(near_lo, s);
         near_hi = max(near_hi, s);
         if (aware) {
@@ -597,7 +663,13 @@ void main() {
     // And none is made one: it stays within what is around it, or nearly.
     vec3 least = min(c, near_lo - OVERSHOOT);
     vec3 most = max(c, near_hi + OVERSHOOT);
-    base.rgb = clamp(clamp(c + delta, least, most), 0.0, 1.0);
+    vec3 sharp = clamp(c + delta, least, most);
+    vec3 pairs = max(like[0], like[3]) + max(like[1], like[2]) + max(like[4], like[7]) + max(like[5], like[6]);
+    vec3 flat_ = even && dc > 0.0 ? evenness(p, c, pairs) : vec3(0.0);
+    if (any(greaterThan(flat_, vec3(0.0)))) {
+        sharp = mix(sharp, without_steps(p, c, dc), flat_);
+    }
+    base.rgb = clamp(sharp, 0.0, 1.0);
     imageStore(result_img, p, uvec4(pack(base), 0u, 0u, 0u));
 }
 

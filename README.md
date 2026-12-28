@@ -427,6 +427,12 @@ sharpened:
   across depth edges, so outlines get no halo. Looks: `light` (the default),
   `crisp`, `crunchy`.
 
+`INTOXICATED_SHARPEN_SMOOTH_LIGHT=1` (the default) also evens out the faint
+stripes the game's own light leaves on plain walls. Weak ones can remain near
+corners, and very faint texture is softened a little. At 1280x720 in Prison
+Life the sharpen took 0.42 ms of GPU time per frame with it, 0.11 ms in the
+version before. The figures below are from before it.
+
 devctl takes `lens` and `sharpen` with the same words. At 3362x1349 on an
 RTX 4070 Ti on Timebomb Duels the sharpen took about 0.14 ms of GPU time per
 frame alone and about 0.2 ms after other effects (it copies the scene once
