@@ -148,7 +148,7 @@ for this version. Start with a new checkout directory.
 ```sh
 # Build tools, native X11, native Vulkan loader, epoll for the engine's event
 # loop, and jq (the launcher edits flags.json)
-pkg install git rust cmake pkgconf fontconfig libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq
+pkg install git rust cmake pkgconf fontconfig libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq python3
 
 # Only for Roblox Studio: its dialogs for opening and saving files (or kdialog)
 pkg install zenity
