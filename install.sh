@@ -48,7 +48,7 @@ APKDIR="${XDG_CACHE_HOME:-$HOME/.cache}/intoxicated/apk"
 INSTALL_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/intoxicated/install.conf"
 
 # Built, run, or loaded at run time by the client and the launcher.
-PACKAGES="git rust cmake pkgconf fontconfig libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq"
+PACKAGES="git rust cmake pkgconf fontconfig libepoll-shim libX11 libXi libXinerama libXrandr libxkbcommon vulkan-loader jq python3"
 # For roblox.com's Play button: the link handler and the desktop database.
 # zenity shows Studio's dialogs for opening and saving files.
 DESKTOP_PACKAGES="xdg-utils desktop-file-utils zenity"
